@@ -2412,7 +2412,7 @@ impl EngawaApp {
                 mrect.w,
                 h.min(height.saturating_sub(mrect.y)),
             );
-            view.fill_style(mrect, Style::new().fg(p.text).bg(p.popup));
+            view.cover(mrect, Style::new().fg(p.text).bg(p.popup));
             view.outline(mrect, Line::medium(p.border));
             view.print(
                 mrect.x.saturating_add(2),
@@ -2450,7 +2450,7 @@ impl EngawaApp {
                 _ => return,
             };
             let (mrect, yes, no) = modal_confirm_rects(width, height);
-            view.fill_style(mrect, Style::new().fg(p.text).bg(p.popup));
+            view.cover(mrect, Style::new().fg(p.text).bg(p.popup));
             view.outline(mrect, Line::medium(p.border));
             view.print(
                 mrect.x.saturating_add(2),
@@ -2879,6 +2879,30 @@ mod tests {
             PanelContent::Directory(_)
         ));
         assert!(app.workspace.columns[1].panels.is_empty());
+    }
+
+    #[test]
+    fn modal_covers_underlying_column_divider_rules() {
+        let mut app = EngawaApp::new();
+        app.open_prompt(
+            "Test prompt",
+            "",
+            PromptPurpose::SetFilter { panel: PanelId(1) },
+        );
+        let layout = app.workspace.layout(100, 30, 0);
+        assert_eq!(layout.dividers.len(), 1);
+        let boundary = layout.dividers[0].boundary_x;
+        let (mrect, _) = modal_geometry(100, 30);
+        assert!(boundary > mrect.x && boundary < mrect.right());
+        let check_y = mrect.y + 4;
+        assert!(check_y > mrect.y && check_y < mrect.bottom());
+        let mut screen = Buffer::new(100, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        assert!(
+            screen.vertical_rule(boundary, check_y).is_none(),
+            "divider rule must not show through the modal"
+        );
     }
 
     #[test]
