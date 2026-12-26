@@ -4993,6 +4993,61 @@ mod tests {
         assert!(matches!(text, IpcResponse::Ok(IpcValue::Text(_))));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn scroll_panel_wheel_scrolls_terminal_history() {
+        use canvat::MouseEvent;
+        let mut app = EngawaApp::new();
+        let pid = app
+            .workspace
+            .add_terminal_panel(
+                None,
+                Some("cmd.exe /C \"for /L %i in (1,1,80) do @echo line-%i\"".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let ready = app
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| match &panel.content {
+                    PanelContent::Terminal(terminal) => terminal.has_scrollback(),
+                    _ => false,
+                });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let layout = app.workspace.layout(120, 36, 0);
+        let geom = layout.panel(pid).expect("terminal panel geometry");
+        let m = MouseEvent {
+            x: geom.content.x + 2,
+            y: geom.content.y + 2,
+            x_frac: 0,
+            y_frac: 0,
+            kind: MouseKind::ScrollUp,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 120,
+        };
+        app.scroll_panel(pid, geom, m, -3);
+        let offset = app
+            .workspace
+            .panel(pid)
+            .and_then(|panel| match &panel.content {
+                PanelContent::Terminal(terminal) => Some(terminal.history_offset()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert_eq!(offset, 3);
+    }
+
     #[test]
     fn colleft_and_colright_reorder_columns() {
         let mut app = EngawaApp::new();

@@ -1785,6 +1785,13 @@ impl TerminalPanel {
             .unwrap_or(false)
     }
 
+    pub fn history_offset(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.view_offset)
+            .unwrap_or(0)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -2015,7 +2022,7 @@ impl TerminalPanel {
         let start_virtual = if state.using_alt {
             0
         } else {
-            scrollback_len + emu_rows.saturating_sub(rows).saturating_sub(view_offset)
+            (scrollback_len + emu_rows.saturating_sub(rows)).saturating_sub(view_offset)
         };
         for screen_row in 0..rows {
             if screen_row >= emu_rows {
@@ -2407,6 +2414,45 @@ mod tests {
             encode_key(key(Key::Enter, false, false, false), false),
             Some(vec![b'\r'])
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_render_changes_when_scrolled() {
+        let palette = canvat::Theme::orange().palette;
+        let mut session = TerminalPanel::spawn(
+            Some("cmd.exe /C \"for /L %i in (1,1,80) do @echo line-%i\"".into()),
+            None,
+            50,
+            10,
+            None,
+        )
+        .expect("spawn render terminal");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if session
+                .state
+                .lock()
+                .map(|state| state.scrollback.len() >= 20)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let render = |session: &mut TerminalPanel| {
+            let mut screen = canvat::Buffer::new(50, 10);
+            let mut view = screen.view();
+            session.render(&mut view, Rect::new(0, 0, 50, 10), &palette, true, 0);
+            (0..10)
+                .map(|y| (0..50).map(|x| screen.cell(x, y).ch).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before = render(&mut session);
+        session.scroll(-3);
+        let after = render(&mut session);
+        assert_ne!(before, after);
     }
 
     #[cfg(windows)]
