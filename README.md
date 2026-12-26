@@ -12,6 +12,8 @@ cargo run --release
 
 - 窗口使用 Canvat 的无边框模式（`WindowConfig::borderless(true)`，集成式窗口控件）。
 - 配色固定使用 Canvat 的 `Theme::orange()`（Orange / Claude 暖纸色主题）。
+- 窗口/任务栏图标使用仓库中的 `Engawa.ico`（通过 `WindowConfig::icon_path` 加载；
+  优先查找可执行文件旁边的 `Engawa.ico`，否则回退到源码目录）。
 - 依赖本地同级的 Canvat 源码（`../canvat`）以及纯 Rust 的 R7RS Scheme 实现
   `steel-core` 0.8.3。
 
@@ -44,6 +46,13 @@ cargo run --release
   REPL、任务、搜索与输出面板都会恢复；`colleft` / `colright` 可移动当前列。
 - **IME 组合文本**：`Event::Composition` 会传给当前可编辑的逻辑缓冲区（编辑器、
   REPL 输入、命令栏或模态输入框），逻辑缓冲区在光标处内联绘制预编辑文本并把后缀右移。
+- **REPL 弹出补全**：输入标识符时自动弹出补全列表，或按 `Tab` / `Ctrl+Space`
+  主动打开；候选来自共享 Steel 环境，包括内置过程、宏以及用户通过 `(define ...)`
+  定义的函数和变量。匹配为大小写不敏感的 fuzzy 子序列匹配（例如 `clwd` 可以匹配
+  `columnwidth`），并按连续/单词边界得分排序；用 `↑/↓` / `PageUp/PageDown` 选择，
+  `Tab` / `Enter` 接受，`Esc` 关闭；也支持鼠标点击候选项。
+- **编辑新缓冲区**：`edit` 直接在当前列打开一个空白的 untitled 编辑器面板，不再询问
+  文件路径；`save` 或 `Ctrl+S` 对 untitled 缓冲区会弹出保存路径提示。
 - **IPC / 插件边界**：`src/ipc.rs` 定义请求/响应（列面板、创建/关闭面板、读写缓冲区、
   注册可点击区域、调用命令）与事件队列；`EngawaApp::handle_ipc_request` /
   `drain_ipc_events` 是传输无关的接入点。
@@ -69,7 +78,8 @@ cargo run --release
 | 目录面板 `Enter` / 双击 | 进入目录或打开文本文件 |
 | 目录面板 `Backspace` | 返回上级目录 |
 | REPL `Enter` | 提交求值 |
-| REPL `↑/↓` | 输入历史 |
+| REPL `↑/↓` | 输入历史（补全弹出时移动候选） |
+| REPL `Tab` / `Ctrl+Space` | 打开补全；补全打开时 `Tab` 接受当前候选项 |
 | REPL `Ctrl+L` | 清空输出 |
 
 ### 默认命令栏
@@ -97,7 +107,7 @@ cargo run --release
 | `ren` | 重命名选中项 |
 | `mkdir` | 新建目录 |
 | `touch` | 新建文件并打开编辑器 |
-| `save` | 保存编辑器面板 |
+| `save` | 保存编辑器面板；untitled 缓冲区会提示保存路径 |
 | `hidden` | 显示/隐藏点文件 |
 | `sort` | 在名称 / 大小 / 时间排序间循环 |
 | `filter` | 按名称包含过滤目录面板 |
@@ -105,7 +115,8 @@ cargo run --release
 | `clear` | 目录清过滤、REPL 清输出、任务清已完成项、搜索清结果 |
 | `close` | 关闭面板；在列命令栏中关闭整列（有未保存修改时确认） |
 | `col` | 新增一列 |
-| `dir` / `edit` / `repl` / `tasks` | 在当前列新增对应面板 |
+| `dir` / `repl` / `tasks` | 在当前列新增对应面板 |
+| `edit` | 在当前列直接打开新的空白 untitled 编辑器缓冲区（不询问路径） |
 | `stop` | 中断正在求值的 Scheme（也可在 REPL 中按 `Ctrl+C`） |
 | `bren` | 批量重命名：输入 `{n}` / `{name}` / `{ext}` / `{old}` 模板，先预览再确认 |
 | `hash` | 为选中文件提交 FNV-1a 64 哈希后台任务 |
@@ -221,6 +232,10 @@ UI 绘制测试使用 `canvat::Buffer` 离屏渲染，不需要打开真实窗�
 - 搜索面板按名称包含递归查找，结果点击打开；搜索已并入任务队列，可取消/暂停，但只匹配名称不搜索文件内容。
 - 任务队列默认最多并发 2 个活动任务，其余排队；暂停外部进程会暂停轮询但仍依赖其自身输出结束。
 - 编辑器撤销为轻量快照实现；未提供语法高亮、搜索替换 UI 或编码转换。
+- REPL 补全目前基于共享环境中的全局绑定、内置过程和宏，未解析尚未求值的局部
+  `let` / `lambda` 词法变量；REPL 输入仍为单行。
+- 新建的 untitled 缓冲区随布局保存文本内容，但多个 untitled 面板标题相同；保存时
+  不会覆盖已存在的路径。
 - IPC/插件边界目前是进程内请求/响应类型与事件队列，未附带命名管道/本地套接字传输或动态加载宿主。
 - 搜索面板结果与任务列表状态不随工作空间布局持久化；输出面板文本会随布局保存，过大的外部命令输出可能让状态文件变长。
 - 目录面板一次同步读取整个目录；超大目录首次列目录可能短暂停顿。

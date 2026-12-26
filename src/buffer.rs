@@ -316,6 +316,22 @@ impl LogicalBuffer {
         true
     }
 
+    /// Replace the character range `start..end` with `text` as one undoable
+    /// edit and leave the cursor after the inserted text.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if self.readonly {
+            return false;
+        }
+        let len = self.input.text().chars().count();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        self.push_undo();
+        self.input.select_range(start, end);
+        self.input.insert(text);
+        self.scroll_to_cursor = true;
+        true
+    }
+
     pub fn copy_selection(&self) -> Option<String> {
         self.input.copy_selection()
     }

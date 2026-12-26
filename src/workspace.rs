@@ -86,7 +86,7 @@ impl Panel {
     pub fn path_for_context(&self) -> Option<String> {
         match &self.content {
             PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
-            PanelContent::Editor(ed) => Some(ed.path.display().to_string()),
+            PanelContent::Editor(ed) => ed.path.as_ref().map(|p| p.display().to_string()),
             PanelContent::Search(s) => Some(s.root.display().to_string()),
             _ => None,
         }
@@ -372,6 +372,10 @@ impl Workspace {
     ) -> Result<PanelId, String> {
         let editor = EditorPanel::open(path)?;
         Ok(self.add_panel(column, PanelContent::Editor(editor)))
+    }
+
+    pub fn add_untitled_editor_panel(&mut self, column: Option<ColumnId>) -> PanelId {
+        self.add_panel(column, PanelContent::Editor(EditorPanel::new_untitled()))
     }
 
     pub fn add_repl_panel(&mut self, column: Option<ColumnId>) -> PanelId {
@@ -692,7 +696,10 @@ impl Workspace {
             for panel in &column.panels {
                 let (first, second) = match &panel.content {
                     PanelContent::Directory(dir) => (dir.path.display().to_string(), String::new()),
-                    PanelContent::Editor(ed) => (ed.path.display().to_string(), String::new()),
+                    PanelContent::Editor(ed) => match &ed.path {
+                        Some(path) => (path.display().to_string(), String::new()),
+                        None => (String::new(), ed.buffer.text().to_string()),
+                    },
                     PanelContent::Search(search) => {
                         (search.root.display().to_string(), search.pattern.clone())
                     }
@@ -781,10 +788,18 @@ impl Workspace {
                         .unwrap_or_default();
                     let content = match kind {
                         "directory" => PanelContent::Directory(DirectoryPanel::open(&first)),
-                        "editor" => match EditorPanel::open(&first) {
-                            Ok(editor) => PanelContent::Editor(editor),
-                            Err(_) => continue,
-                        },
+                        "editor" => {
+                            if first.is_empty() {
+                                let mut editor = EditorPanel::new_untitled();
+                                editor.buffer.set_text(&second);
+                                PanelContent::Editor(editor)
+                            } else {
+                                match EditorPanel::open(&first) {
+                                    Ok(editor) => PanelContent::Editor(editor),
+                                    Err(_) => continue,
+                                }
+                            }
+                        }
                         "repl" => PanelContent::Repl(ReplPanel::new()),
                         "tasks" => PanelContent::Tasks(TasksPanel::new()),
                         "search" => {
@@ -1017,6 +1032,12 @@ mod tests {
         ));
         workspace.add_output_panel(Some(left), "note".into(), "hello\nworld".into());
         workspace.add_search_panel(Some(left), dir.clone());
+        let untitled = workspace.add_untitled_editor_panel(Some(left));
+        if let Some(panel) = workspace.panel_mut(untitled)
+            && let PanelContent::Editor(editor) = &mut panel.content
+        {
+            editor.buffer.insert_text("draft text");
+        }
         let serialized = workspace.serialize_persistence();
         let encoded = hex_encode(&serialized);
         let decoded = hex_decode(&encoded).unwrap();
@@ -1026,7 +1047,7 @@ mod tests {
         assert!(restored.restore_persistence(&decoded));
         assert_eq!(restored.columns.len(), 2);
         assert!(restored.columns[0].panels.is_empty());
-        assert_eq!(restored.columns[1].panels.len(), 3);
+        assert_eq!(restored.columns[1].panels.len(), 4);
         assert!(matches!(
             restored.columns[1].panels[0].content,
             PanelContent::Directory(_)
@@ -1045,6 +1066,14 @@ mod tests {
                 assert!(search.done);
             }
             _ => panic!("expected search panel"),
+        }
+        match &restored.columns[1].panels[3].content {
+            PanelContent::Editor(editor) => {
+                assert!(editor.path.is_none());
+                assert_eq!(editor.buffer.text(), "draft text");
+                assert!(editor.is_dirty());
+            }
+            _ => panic!("expected untitled editor panel"),
         }
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(other).unwrap();

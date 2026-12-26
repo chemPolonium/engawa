@@ -40,6 +40,17 @@ struct FileDragState {
     hover_target: Option<PanelId>,
 }
 
+#[derive(Clone, Debug)]
+struct ReplCompletion {
+    panel: PanelId,
+    replace_start: usize,
+    replace_end: usize,
+    prefix: String,
+    items: Vec<String>,
+    selected: usize,
+    explicit: bool,
+}
+
 enum ModalKeyAction {
     None,
     Cancel,
@@ -103,8 +114,8 @@ enum PromptPurpose {
         column: ColumnId,
         dir: PathBuf,
     },
-    OpenEditor {
-        column: ColumnId,
+    SaveEditorAs {
+        panel: PanelId,
         base_dir: PathBuf,
     },
     SetFilter {
@@ -179,6 +190,8 @@ pub struct EngawaApp {
     ipc_events: Vec<IpcEvent>,
     last_saved_layout: Option<String>,
     quit_requested: bool,
+    repl_env: Vec<String>,
+    repl_completion: Option<ReplCompletion>,
 }
 
 impl Default for EngawaApp {
@@ -193,7 +206,10 @@ impl EngawaApp {
         let workspace = Workspace::new(start_dir);
         let tasks = TaskManager::new();
         let scheme = SchemeRuntime::start();
-        let defined: BTreeSet<String> = builtin_names().into_iter().collect();
+        let mut repl_env = builtin_names();
+        repl_env.sort();
+        repl_env.dedup();
+        let defined: BTreeSet<String> = repl_env.iter().cloned().collect();
         Self {
             workspace,
             tasks,
@@ -213,6 +229,8 @@ impl EngawaApp {
             ipc_events: Vec::new(),
             last_saved_layout: None,
             quit_requested: false,
+            repl_env,
+            repl_completion: None,
         }
     }
 
@@ -273,6 +291,7 @@ impl EngawaApp {
     }
 
     fn focus_command_bar(&mut self, target: CommandTarget) {
+        self.repl_completion = None;
         self.workspace.focus_command = Some(target);
         match target {
             CommandTarget::Global => {}
@@ -290,6 +309,13 @@ impl EngawaApp {
     }
 
     fn focus_panel(&mut self, id: PanelId, layout: &WorkspaceLayout) {
+        if self
+            .repl_completion
+            .as_ref()
+            .is_some_and(|comp| comp.panel != id)
+        {
+            self.repl_completion = None;
+        }
         self.workspace.focus_panel = Some(id);
         self.workspace.focus_command = None;
         if let Some(geom) = layout.panel(id)
@@ -372,6 +398,18 @@ impl EngawaApp {
                     if set != self.defined {
                         self.defined = set;
                         defined_changed = true;
+                    }
+                }
+                SchemeEvent::Completions(items) => {
+                    if self.repl_env != items {
+                        self.repl_env = items;
+                        let active = self
+                            .repl_completion
+                            .as_ref()
+                            .map(|comp| (comp.panel, comp.explicit));
+                        if let Some((panel, explicit)) = active {
+                            self.refresh_repl_completion(panel, explicit);
+                        }
                     }
                 }
             }
@@ -683,6 +721,63 @@ impl EngawaApp {
         Err("command requires an editor panel context".into())
     }
 
+    fn editor_base_dir(&self, pid: PanelId) -> PathBuf {
+        if let Some(column_id) = self.workspace.panel_column(pid)
+            && let Some(column) = self.workspace.column(column_id)
+        {
+            for panel in &column.panels {
+                if let PanelContent::Directory(dir) = &panel.content {
+                    return dir.path.clone();
+                }
+            }
+        }
+        self.workspace
+            .first_directory_path()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn save_editor_panel(&mut self, pid: PanelId) -> Result<(), String> {
+        let result = if let Some(panel) = self.workspace.panel_mut(pid)
+            && let PanelContent::Editor(ed) = &mut panel.content
+        {
+            if ed.path.is_some() {
+                let label = ed
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ed.file_name());
+                ed.save().map(|_| Some(label))
+            } else {
+                Ok(None)
+            }
+        } else {
+            Err("not an editor panel".into())
+        };
+        match result {
+            Ok(Some(label)) => {
+                self.set_status(format!("Saved {label}"));
+                Ok(())
+            }
+            Ok(None) => {
+                let base_dir = self.editor_base_dir(pid);
+                self.open_prompt(
+                    "Save untitled buffer as:",
+                    "untitled.txt",
+                    PromptPurpose::SaveEditorAs {
+                        panel: pid,
+                        base_dir,
+                    },
+                );
+                Ok(())
+            }
+            Err(err) => {
+                self.set_error(err.clone());
+                Err(err)
+            }
+        }
+    }
+
     fn execute_action(&mut self, name: &str, context: &InvocationContext) -> Result<(), String> {
         match name {
             "ls" => {
@@ -840,30 +935,7 @@ impl EngawaApp {
             }
             "save" => {
                 let pid = self.editor_context_panel(context)?;
-                let result = if let Some(panel) = self.workspace.panel_mut(pid)
-                    && let PanelContent::Editor(ed) = &mut panel.content
-                {
-                    ed.save()
-                } else {
-                    Err("not an editor panel".into())
-                };
-                match result {
-                    Ok(()) => {
-                        let path = self
-                            .workspace
-                            .panel(pid)
-                            .map(|p| match &p.content {
-                                PanelContent::Editor(ed) => ed.path.display().to_string(),
-                                _ => String::new(),
-                            })
-                            .unwrap_or_default();
-                        self.set_status(format!("Saved {path}"));
-                    }
-                    Err(err) => {
-                        self.set_error(err.clone());
-                        return Err(err);
-                    }
-                }
+                self.save_editor_panel(pid)?;
             }
             "close" => {
                 let pid = if let Some(pid) = Self::context_panel_id(context) {
@@ -914,39 +986,12 @@ impl EngawaApp {
                 let target = self
                     .target_column_for_context(context)
                     .ok_or_else(|| "no target column".to_string())?;
-                let (initial, base_dir) = match context {
-                    InvocationContext::Panel { panel, .. } => {
-                        match self.workspace.panel(PanelId(*panel)).map(|p| &p.content) {
-                            Some(PanelContent::Directory(dir)) => {
-                                let initial = dir
-                                    .cursor_path()
-                                    .or_else(|| Some(dir.path.clone()))
-                                    .unwrap_or_default();
-                                (initial.display().to_string(), dir.path.clone())
-                            }
-                            Some(PanelContent::Editor(ed)) => (
-                                ed.path.display().to_string(),
-                                ed.path.parent().unwrap_or(Path::new(".")).to_path_buf(),
-                            ),
-                            _ => (
-                                String::new(),
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                            ),
-                        }
-                    }
-                    _ => (
-                        String::new(),
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                    ),
-                };
-                self.open_prompt(
-                    "Open file path:",
-                    &initial,
-                    PromptPurpose::OpenEditor {
-                        column: target,
-                        base_dir,
-                    },
-                );
+                let id = self.workspace.add_untitled_editor_panel(Some(target));
+                self.workspace.focus_panel = Some(id);
+                self.workspace.active_column = Some(target);
+                self.workspace.focus_command = None;
+                self.repl_completion = None;
+                self.set_status("Opened new untitled buffer");
             }
             "repl" => {
                 let target = self.target_column_for_context(context);
@@ -1222,6 +1267,7 @@ impl EngawaApp {
     }
 
     fn open_prompt(&mut self, title: &str, initial: &str, purpose: PromptPurpose) {
+        self.repl_completion = None;
         let mut input = LogicalBuffer::editable(true);
         input.set_text(initial);
         let len = input.text().chars().count();
@@ -1440,9 +1486,29 @@ impl EngawaApp {
                         })
                 }
             }
-            PromptPurpose::OpenEditor { column, base_dir } => {
+            PromptPurpose::SaveEditorAs { panel, base_dir } => {
                 let target = resolve_path(&value, Some(&base_dir));
-                self.open_path(&target, Some(column), None)
+                if target.is_dir() {
+                    Err("destination is a directory".to_string())
+                } else if target.exists() {
+                    Err(format!("file already exists: {}", target.display()))
+                } else {
+                    let result = if let Some(editor_panel) = self.workspace.panel_mut(panel)
+                        && let PanelContent::Editor(ed) = &mut editor_panel.content
+                    {
+                        ed.save_as(&target)
+                    } else {
+                        Err("editor panel no longer exists".into())
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.workspace.refresh_directories();
+                            self.set_status(format!("Saved {}", target.display()));
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
             }
             PromptPurpose::SetFilter { panel } => {
                 if let Some(panel) = self.workspace.panel_mut(panel)
@@ -1819,6 +1885,179 @@ impl EngawaApp {
         }
     }
 
+    fn refresh_repl_completion(&mut self, panel: PanelId, explicit: bool) {
+        if self.workspace.focus_panel != Some(panel) || self.workspace.focus_command.is_some() {
+            self.repl_completion = None;
+            return;
+        }
+        let Some((text, cursor)) = self.workspace.panel(panel).and_then(|p| match &p.content {
+            PanelContent::Repl(repl) => Some((repl.input.text().to_string(), repl.input.cursor())),
+            _ => None,
+        }) else {
+            self.repl_completion = None;
+            return;
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let cursor = cursor.min(chars.len());
+        let mut start = cursor;
+        while start > 0 && is_scheme_symbol_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = cursor;
+        while end < chars.len() && is_scheme_symbol_char(chars[end]) {
+            end += 1;
+        }
+        let prefix: String = chars[start..cursor].iter().collect();
+        if prefix.is_empty() && !explicit {
+            self.repl_completion = None;
+            return;
+        }
+        if self.repl_env.is_empty() {
+            self.repl_completion = None;
+            return;
+        }
+        let scored: Vec<(i32, String)> = self
+            .repl_env
+            .iter()
+            .filter_map(|name| {
+                if prefix.is_empty() {
+                    Some((0, name.clone()))
+                } else {
+                    fuzzy_match_indices(name, &prefix).map(|(score, _)| (score, name.clone()))
+                }
+            })
+            .collect();
+        let mut scored = scored;
+        scored.sort_by(|(score_a, name_a), (score_b, name_b)| {
+            score_b.cmp(score_a).then_with(|| name_a.cmp(name_b))
+        });
+        let items: Vec<String> = scored.into_iter().map(|(_, name)| name).collect();
+        if items.is_empty() {
+            self.repl_completion = None;
+            return;
+        }
+        let preserved = self
+            .repl_completion
+            .as_ref()
+            .filter(|c| c.panel == panel && c.prefix == prefix && c.explicit == explicit)
+            .map(|c| c.selected.min(items.len().saturating_sub(1)))
+            .unwrap_or(0);
+        self.repl_completion = Some(ReplCompletion {
+            panel,
+            replace_start: start,
+            replace_end: end,
+            prefix,
+            items,
+            selected: preserved,
+            explicit,
+        });
+    }
+
+    fn move_repl_completion(&mut self, delta: i32) {
+        if let Some(comp) = self.repl_completion.as_mut() {
+            let len = comp.items.len();
+            if len == 0 {
+                return;
+            }
+            let current = comp.selected.min(len - 1) as i32;
+            comp.selected = (current + delta).rem_euclid(len as i32) as usize;
+        }
+    }
+
+    fn accept_repl_completion(&mut self) {
+        let Some(comp) = self.repl_completion.take() else {
+            return;
+        };
+        let Some(item) = comp.items.get(comp.selected).cloned() else {
+            return;
+        };
+        if let Some(panel) = self.workspace.panel_mut(comp.panel)
+            && let PanelContent::Repl(repl) = &mut panel.content
+        {
+            repl.input
+                .replace_range(comp.replace_start, comp.replace_end, &item);
+        }
+    }
+
+    fn handle_repl_completion_key(&mut self, key: KeyEvent) -> bool {
+        let Some(comp) = self.repl_completion.as_ref() else {
+            return false;
+        };
+        let panel = comp.panel;
+        if self.workspace.focus_panel != Some(panel) || self.workspace.focus_command.is_some() {
+            self.repl_completion = None;
+            return false;
+        }
+        match key.key {
+            Key::Up if !key.ctrl && !key.alt => {
+                self.move_repl_completion(-1);
+                true
+            }
+            Key::Down if !key.ctrl && !key.alt => {
+                self.move_repl_completion(1);
+                true
+            }
+            Key::PageUp if !key.ctrl && !key.alt => {
+                self.move_repl_completion(-8);
+                true
+            }
+            Key::PageDown if !key.ctrl && !key.alt => {
+                self.move_repl_completion(8);
+                true
+            }
+            Key::Tab if !key.ctrl && !key.alt => {
+                self.accept_repl_completion();
+                true
+            }
+            Key::Enter if !key.ctrl && !key.alt => {
+                self.accept_repl_completion();
+                true
+            }
+            Key::Esc => {
+                self.repl_completion = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn click_repl_completion(&mut self, geom: PanelGeometry, m: MouseEvent) -> bool {
+        let Some(comp) = self.repl_completion.as_ref() else {
+            return false;
+        };
+        if comp.panel != geom.id {
+            self.repl_completion = None;
+            return false;
+        }
+        let Some((rect, rows, start)) =
+            repl_completion_layout(geom.content, comp.items.len(), comp.selected)
+        else {
+            self.repl_completion = None;
+            return false;
+        };
+        if !rect.contains(m.x, m.y) {
+            self.repl_completion = None;
+            return false;
+        }
+        let Some(row) = m.y.checked_sub(rect.y.saturating_add(1)).map(usize::from) else {
+            return true;
+        };
+        if row < rows {
+            let index = start + row;
+            let can_accept = self
+                .repl_completion
+                .as_ref()
+                .is_some_and(|c| index < c.items.len());
+            if can_accept {
+                if let Some(comp) = self.repl_completion.as_mut() {
+                    comp.selected = index;
+                }
+                self.accept_repl_completion();
+            }
+        }
+        true
+    }
+
     fn modal_key_action(&mut self, ctx: &mut Context, key: KeyEvent) -> ModalKeyAction {
         let Some(modal) = self.modal.as_mut() else {
             return ModalKeyAction::None;
@@ -1852,6 +2091,7 @@ impl EngawaApp {
     fn handle_key(&mut self, ctx: &mut Context, key: KeyEvent) {
         self.ticks = ctx.ticks;
         if self.modal.is_some() {
+            self.repl_completion = None;
             match self.modal_key_action(ctx, key) {
                 ModalKeyAction::Cancel => self.modal = None,
                 ModalKeyAction::SubmitPrompt => self.submit_prompt(ctx),
@@ -1906,27 +2146,24 @@ impl EngawaApp {
             return;
         }
         if key.ctrl && !key.alt && key.is_ctrl('s') {
-            let save_msg: Result<Option<String>, String> =
-                if let Some(pid) = self.workspace.focus_panel {
-                    if let Some(panel) = self.workspace.panel_mut(pid)
-                        && let PanelContent::Editor(ed) = &mut panel.content
-                    {
-                        ed.save()
-                            .map(|_| Some(format!("Saved {}", ed.path.display())))
-                    } else {
-                        let context = self
-                            .workspace
-                            .context_for_panel(pid)
-                            .unwrap_or(InvocationContext::Global);
-                        self.execute_action("save", &context).map(|_| None)
+            if let Some(pid) = self.workspace.focus_panel {
+                let is_editor = matches!(
+                    self.workspace.panel(pid).map(|p| &p.content),
+                    Some(PanelContent::Editor(_))
+                );
+                if is_editor {
+                    if let Err(err) = self.save_editor_panel(pid) {
+                        self.set_error(err);
                     }
                 } else {
-                    Ok(None)
-                };
-            match save_msg {
-                Ok(Some(msg)) => self.set_status(msg),
-                Ok(None) => {}
-                Err(err) => self.set_error(err),
+                    let context = self
+                        .workspace
+                        .context_for_panel(pid)
+                        .unwrap_or(InvocationContext::Global);
+                    if let Err(err) = self.execute_action("save", &context) {
+                        self.set_error(err);
+                    }
+                }
             }
             return;
         }
@@ -2003,6 +2240,9 @@ impl EngawaApp {
             }
             return;
         }
+        if self.handle_repl_completion_key(key) {
+            return;
+        }
 
         let Some(pid) = self.workspace.focus_panel else {
             return;
@@ -2012,6 +2252,8 @@ impl EngawaApp {
         let mut open_dir = false;
         let mut submit_repl = false;
         let mut parent_dir = false;
+        let mut repl_completion_update: Option<bool> = None;
+        let mut close_repl_completion = false;
 
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
@@ -2041,20 +2283,39 @@ impl EngawaApp {
                 PanelContent::Editor(ed) => {
                     let before = ed.buffer.text().to_string();
                     if ed.buffer.handle_key(key, ctx.ticks) && ed.buffer.text() != before {
-                        status_update = Some(format!("{} (modified)", ed.path.display()));
+                        status_update = Some(format!("{} (modified)", ed.file_name()));
                     }
                 }
                 PanelContent::Repl(repl) => match key.key {
-                    Key::Enter if !key.ctrl => submit_repl = true,
+                    Key::Char(' ') if key.ctrl => {
+                        repl_completion_update = Some(true);
+                    }
+                    Key::Tab if !key.ctrl && !key.alt => {
+                        repl_completion_update = Some(true);
+                    }
+                    Key::Enter if !key.ctrl => {
+                        submit_repl = true;
+                        close_repl_completion = true;
+                    }
                     Key::Up if !key.ctrl => {
                         repl.history_prev();
+                        close_repl_completion = true;
                     }
                     Key::Down if !key.ctrl => {
                         repl.history_next();
+                        close_repl_completion = true;
                     }
-                    Key::Char('l') if key.ctrl => repl.clear_output(),
+                    Key::Char('l') if key.ctrl => {
+                        repl.clear_output();
+                        close_repl_completion = true;
+                    }
+                    Key::Esc => {
+                        repl.input.clear_selection();
+                        close_repl_completion = true;
+                    }
                     _ => {
                         repl.input.handle_key(key, ctx.ticks);
+                        repl_completion_update = Some(false);
                     }
                 },
                 PanelContent::Tasks(tasks) => match key.key {
@@ -2103,6 +2364,11 @@ impl EngawaApp {
                     _ => {}
                 },
             }
+        }
+        if close_repl_completion {
+            self.repl_completion = None;
+        } else if let Some(explicit) = repl_completion_update {
+            self.refresh_repl_completion(pid, explicit);
         }
         if let Some(msg) = status_update {
             self.set_status(msg);
@@ -2166,6 +2432,7 @@ impl EngawaApp {
             None => 0,
         };
         if modal_kind != 0 {
+            self.repl_completion = None;
             let width = ctx.width;
             let height = ctx.height;
             if modal_kind == 1 {
@@ -2360,7 +2627,9 @@ impl EngawaApp {
                     .map(|panel| {
                         let path = match &panel.content {
                             PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
-                            PanelContent::Editor(ed) => Some(ed.path.display().to_string()),
+                            PanelContent::Editor(ed) => {
+                                ed.path.as_ref().map(|path| path.display().to_string())
+                            }
                             PanelContent::Search(search) => Some(search.root.display().to_string()),
                             _ => None,
                         };
@@ -2388,15 +2657,15 @@ impl EngawaApp {
                         column,
                         PathBuf::from(path.unwrap_or_else(|| default_root().display().to_string())),
                     ),
-                    "editor" => {
-                        let Some(path) = path else {
-                            return IpcResponse::Err("editor requires path".into());
-                        };
-                        match self.workspace.add_editor_panel(column, PathBuf::from(path)) {
-                            Ok(id) => id,
-                            Err(err) => return IpcResponse::Err(err),
+                    "editor" => match path {
+                        Some(path) => {
+                            match self.workspace.add_editor_panel(column, PathBuf::from(path)) {
+                                Ok(id) => id,
+                                Err(err) => return IpcResponse::Err(err),
+                            }
                         }
-                    }
+                        None => self.workspace.add_untitled_editor_panel(column),
+                    },
                     "repl" => self.workspace.add_repl_panel(column),
                     "tasks" => self.workspace.add_tasks_panel(column),
                     "search" => self.workspace.add_search_panel(
@@ -2615,6 +2884,17 @@ impl EngawaApp {
         }
         if let Some(geom) = layout.panel_at(m.x, m.y)
             && geom.content.contains(m.x, m.y)
+            && let Some(comp) = self.repl_completion.as_ref()
+            && comp.panel == geom.id
+            && let Some((rect, _, _)) =
+                repl_completion_layout(geom.content, comp.items.len(), comp.selected)
+            && rect.contains(m.x, m.y)
+        {
+            ctx.set_cursor(PointerShape::Hand);
+            return;
+        }
+        if let Some(geom) = layout.panel_at(m.x, m.y)
+            && geom.content.contains(m.x, m.y)
             && let Some(panel) = self.workspace.panel(geom.id)
         {
             let hotspot = match &panel.content {
@@ -2733,6 +3013,9 @@ impl EngawaApp {
     fn handle_panel_mouse(&mut self, ctx: &mut Context, geom: PanelGeometry, m: MouseEvent) {
         let pid = geom.id;
         if !matches!(m.kind, MouseKind::Down(MouseButton::Left)) {
+            return;
+        }
+        if self.click_repl_completion(geom, m) {
             return;
         }
         let mut open_cursor = false;
@@ -3080,6 +3363,7 @@ impl EngawaApp {
             }
             return;
         }
+        let mut handled_repl = false;
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
                 PanelContent::Editor(ed) => {
@@ -3087,9 +3371,13 @@ impl EngawaApp {
                 }
                 PanelContent::Repl(repl) => {
                     repl.input.paste_text(&text);
+                    handled_repl = true;
                 }
                 _ => {}
             }
+        }
+        if handled_repl {
+            self.refresh_repl_completion(pid, false);
         }
         self.ticks = ctx.ticks;
     }
@@ -3127,8 +3415,8 @@ impl EngawaApp {
                         PromptPurpose::NewFile { .. } => {
                             "Enter file name  ·  Enter confirm  ·  Esc cancel"
                         }
-                        PromptPurpose::OpenEditor { .. } => {
-                            "Enter file path  ·  Enter open  ·  Esc cancel"
+                        PromptPurpose::SaveEditorAs { .. } => {
+                            "Enter file path  ·  Enter save  ·  Esc cancel"
                         }
                         PromptPurpose::SetFilter { .. } => {
                             "Enter filter text  ·  Enter apply  ·  Esc cancel"
@@ -3302,6 +3590,136 @@ fn confirm_button_rects(mrect: Rect, allow_skip: bool) -> (Rect, Option<Rect>, R
         let no_w = 10.min(available.saturating_sub(yes_w.saturating_add(2)));
         let no = Rect::new(no_x, y, no_w, 1);
         (yes, None, no)
+    }
+}
+
+fn is_scheme_symbol_char(ch: char) -> bool {
+    ch.is_alphanumeric() || "!$%&*+-./:<=>?@^_~".contains(ch)
+}
+
+fn lower_char(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+/// Case-insensitive subsequence match. Returns a relevance score (higher is
+/// better) and the matched character indices in `haystack`.
+fn fuzzy_match_indices(haystack: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    let hay: Vec<char> = haystack.chars().collect();
+    let hay_lower: Vec<char> = hay.iter().map(|ch| lower_char(*ch)).collect();
+    let needle_chars: Vec<char> = needle.chars().map(lower_char).collect();
+    if needle_chars.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let mut indices = Vec::with_capacity(needle_chars.len());
+    let mut search_from = 0usize;
+    let mut previous: Option<usize> = None;
+    let mut score = 0i32;
+    for wanted in needle_chars {
+        let found = (search_from..hay.len()).find(|&idx| hay_lower[idx] == wanted)?;
+        if found == 0 {
+            score += 40;
+        } else {
+            let prev_ch = hay[found - 1];
+            if matches!(prev_ch, '-' | '_' | '.' | '/' | ':' | ' ') {
+                score += 30;
+            } else if prev_ch.is_lowercase() && hay[found].is_uppercase() {
+                score += 20;
+            }
+        }
+        if let Some(prev_idx) = previous {
+            if found == prev_idx + 1 {
+                score += 15;
+            } else {
+                score -= ((found - prev_idx - 1) as i32) * 2;
+            }
+        } else if found > 0 {
+            score -= found as i32;
+        }
+        indices.push(found);
+        previous = Some(found);
+        search_from = found + 1;
+    }
+    score -= ((hay.len() as i32) / 6).min(20);
+    Some((score, indices))
+}
+
+fn repl_completion_layout(
+    content: Rect,
+    item_count: usize,
+    selected: usize,
+) -> Option<(Rect, usize, usize)> {
+    if item_count == 0 || content.h < 4 || content.w < 8 {
+        return None;
+    }
+    let max_rows = usize::from(content.h.saturating_sub(3)).min(8);
+    if max_rows == 0 {
+        return None;
+    }
+    let rows = item_count.min(max_rows);
+    let height = rows as u16 + 2;
+    let width = content.w.saturating_sub(2).min(52);
+    if width < 4 {
+        return None;
+    }
+    let input_y = content.bottom().saturating_sub(1);
+    let y = input_y.saturating_sub(height);
+    let rect = Rect::new(content.x.saturating_add(2), y, width, height);
+    let max_start = item_count.saturating_sub(rows);
+    let start = selected.saturating_sub(rows / 2).min(max_start);
+    Some((rect, rows, start))
+}
+
+fn draw_repl_completion_popup(
+    view: &mut View<'_>,
+    content: Rect,
+    comp: &ReplCompletion,
+    p: &canvat::ThemePalette,
+) {
+    let Some((rect, rows, start)) =
+        repl_completion_layout(content, comp.items.len(), comp.selected)
+    else {
+        return;
+    };
+    let mut pop = view.region(rect);
+    let area = Rect::new(0, 0, rect.w, rect.h);
+    pop.fill_style(area, Style::new().fg(p.text).bg(p.popup));
+    pop.outline(area, Line::thin(p.border));
+    for row in 0..rows {
+        let index = start + row;
+        let Some(item) = comp.items.get(index) else {
+            break;
+        };
+        let selected = index == comp.selected;
+        let row_area = Rect::new(1, (row + 1) as u16, rect.w.saturating_sub(2), 1);
+        let mut row_view = pop.region(row_area);
+        if selected {
+            row_view.fill_style(
+                Rect::new(0, 0, row_area.w, 1),
+                Style::new().fg(p.background).bg(p.primary),
+            );
+            row_view.print(
+                1,
+                0,
+                item,
+                Style::new().fg(p.background).bg(p.primary).bold(),
+            );
+        } else {
+            let matched = fuzzy_match_indices(item, &comp.prefix)
+                .map(|(_, indices)| indices)
+                .unwrap_or_default();
+            let mut used = 0u16;
+            for (index, ch) in item.chars().enumerate() {
+                let style = if matched.contains(&index) {
+                    Style::new().fg(p.accent).bg(p.popup).bold()
+                } else {
+                    Style::new().fg(p.text).bg(p.popup)
+                };
+                let mut buf = [0u8; 4];
+                let text = ch.encode_utf8(&mut buf);
+                used =
+                    used.saturating_add(row_view.print(1u16.saturating_add(used), 0, text, style));
+            }
+        }
     }
 }
 
@@ -3564,6 +3982,12 @@ impl App for EngawaApp {
                                     Style::new().fg(p.muted).bg(p.input),
                                 );
                             }
+                        }
+                        if focused
+                            && let Some(comp) = self.repl_completion.as_ref()
+                            && comp.panel == panel_geom.id
+                        {
+                            draw_repl_completion_popup(view, content, comp, &p);
                         }
                     }
                     PanelContent::Tasks(tasks) => {
@@ -4030,6 +4454,147 @@ mod tests {
         assert_eq!(std::fs::read(dir_b.join("conflict.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(dir_b.join("fresh.txt")).unwrap(), b"fresh");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn edit_action_opens_untitled_editor_without_prompt() {
+        let mut app = EngawaApp::new();
+        let before = app
+            .workspace
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .filter(|panel| matches!(panel.content, PanelContent::Editor(_)))
+            .count();
+        app.execute_action("edit", &InvocationContext::Global)
+            .unwrap();
+        assert!(app.modal.is_none(), "edit must not open a path prompt");
+        let editors: Vec<_> = app
+            .workspace
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .filter_map(|panel| match &panel.content {
+                PanelContent::Editor(editor) => Some(editor),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(editors.len(), before + 1);
+        assert!(editors.last().unwrap().path.is_none());
+        let focused = app.workspace.focus_panel.unwrap();
+        assert!(matches!(
+            app.workspace.panel(focused).map(|p| &p.content),
+            Some(PanelContent::Editor(_))
+        ));
+        app.save_editor_panel(focused).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::SaveEditorAs { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn repl_completion_filters_navigates_accepts_and_renders() {
+        let mut app = EngawaApp::new();
+        app.repl_env = vec![
+            "columnwidth".into(),
+            "define".into(),
+            "display".into(),
+            "displayln".into(),
+            "my-variable".into(),
+            "repl-answer".into(),
+        ];
+        let repl = app.workspace.add_repl_panel(None);
+        app.workspace.focus_panel = Some(repl);
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("my-");
+            state.input.set_cursor(3);
+        }
+        app.refresh_repl_completion(repl, false);
+        let comp = app.repl_completion.as_ref().expect("completion popup");
+        assert_eq!(comp.items, vec!["my-variable".to_string()]);
+        app.accept_repl_completion();
+        let text = match app.workspace.panel(repl).map(|p| &p.content) {
+            Some(PanelContent::Repl(state)) => state.input.text().to_string(),
+            _ => panic!("repl missing"),
+        };
+        assert_eq!(text, "my-variable");
+
+        // Explicit completion shows the full environment and Tab accepts it.
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("re");
+            state.input.set_cursor(2);
+        }
+        app.refresh_repl_completion(repl, false);
+        let comp = app.repl_completion.as_ref().unwrap();
+        assert_eq!(comp.items.first().map(String::as_str), Some("repl-answer"));
+        assert!(comp.items.contains(&"my-variable".to_string()));
+        let tab = KeyEvent {
+            key: Key::Tab,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert!(app.handle_repl_completion_key(tab));
+        let text = match app.workspace.panel(repl).map(|p| &p.content) {
+            Some(PanelContent::Repl(state)) => state.input.text().to_string(),
+            _ => panic!("repl missing"),
+        };
+        assert_eq!(text, "repl-answer");
+
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("");
+        }
+        app.refresh_repl_completion(repl, true);
+        let comp = app.repl_completion.as_ref().unwrap();
+        assert_eq!(comp.items.len(), 6);
+
+        // Fuzzy subsequence completion: "clwd" matches "columnwidth".
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("clwd");
+            state.input.set_cursor(4);
+        }
+        app.refresh_repl_completion(repl, false);
+        let comp = app.repl_completion.as_ref().unwrap();
+        assert_eq!(comp.items.first().map(String::as_str), Some("columnwidth"));
+        assert!(fuzzy_match_indices("columnwidth", "clwd").is_some());
+        assert!(fuzzy_match_indices("columnwidth", "cwdt").is_some());
+        assert!(fuzzy_match_indices("columnwidth", "dc").is_none());
+
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("");
+        }
+        app.refresh_repl_completion(repl, true);
+        let comp = app.repl_completion.as_ref().unwrap();
+
+        // Popup renders and fits above the input row.
+        let content = Rect::new(0, 0, 50, 12);
+        let mut screen = Buffer::new(50, 12);
+        let mut view = screen.view();
+        let p = app.palette().palette;
+        draw_repl_completion_popup(&mut view, content, comp, &p);
+        let rendered: String = (0..12)
+            .map(|y| (0..50).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("define"), "{rendered}");
+        assert!(rendered.contains("repl-answer"), "{rendered}");
+        let (rect, rows, _) = repl_completion_layout(content, comp.items.len(), 0).unwrap();
+        assert_eq!(rows, 6);
+        assert_eq!(rect.bottom(), content.bottom() - 1);
     }
 
     #[test]

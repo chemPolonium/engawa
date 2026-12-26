@@ -125,6 +125,9 @@ pub enum SchemeEvent {
         result: Result<String, String>,
     },
     Defined(Vec<String>),
+    /// Identifiers available for REPL completion: builtins, environment
+    /// bindings (including variables) and macros.
+    Completions(Vec<String>),
 }
 
 enum SchemeRequest {
@@ -573,6 +576,37 @@ fn is_callable(value: &SteelVal) -> bool {
     )
 }
 
+fn collect_completion_candidates(engine: &Engine, builtin_names: &[&str]) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> = builtin_names
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let usable = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('#')
+            && !name.starts_with('%')
+            && !name.starts_with("mangler")
+            && !name.starts_with("__module")
+            && !name.ends_with("__doc__")
+    };
+    for ident in engine.readable_globals(0) {
+        let name = ident.resolve().to_string();
+        if usable(&name) && engine.extract_value(&name).is_ok() {
+            names.insert(name);
+        }
+    }
+    {
+        let macros = engine.in_scope_macros();
+        for ident in macros.keys() {
+            let name = ident.resolve().to_string();
+            if usable(&name) {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn collect_defined(engine: &Engine, builtin_names: &[&str]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for name in builtin_names {
@@ -692,6 +726,8 @@ fn scheme_worker(
 
     let initial_defined = collect_defined(&engine, BUILTIN_NAMES);
     let _ = events.send(SchemeEvent::Defined(initial_defined));
+    let initial_completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
+    let _ = events.send(SchemeEvent::Completions(initial_completions));
     notifier.wake();
 
     while let Ok(request) = request_rx.recv() {
@@ -707,8 +743,10 @@ fn scheme_worker(
                     Err(err) => Err(err.to_string()),
                 };
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
+                let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::EvalDone { context, result });
                 let _ = events.send(SchemeEvent::Defined(defined));
+                let _ = events.send(SchemeEvent::Completions(completions));
                 notifier.wake();
                 controller.resume();
             }
@@ -728,12 +766,14 @@ fn scheme_worker(
                     Err(_) => Err(format!("undefined command: {name}")),
                 };
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
+                let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::InvokeDone {
                     name,
                     context,
                     result,
                 });
                 let _ = events.send(SchemeEvent::Defined(defined));
+                let _ = events.send(SchemeEvent::Completions(completions));
                 notifier.wake();
                 controller.resume();
             }
@@ -815,6 +855,39 @@ mod tests {
         }
         assert_eq!(output, "hello from scheme\n");
         assert_eq!(result.unwrap().unwrap(), "42");
+    }
+
+    #[test]
+    fn completion_candidates_include_environment_variables() {
+        let runtime = SchemeRuntime::start();
+        let _ = wait_for_defined(&runtime, Duration::from_secs(30), |d| {
+            d.contains("displayln") && d.contains("context")
+        });
+        assert!(runtime.eval("(define repl-answer 42)", InvocationContext::Global));
+        let start = Instant::now();
+        let mut found_variable = false;
+        let mut saw_builtin = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            for event in runtime.drain_events() {
+                if let SchemeEvent::Completions(items) = event {
+                    if items.iter().any(|name| name == "context") {
+                        saw_builtin = true;
+                    }
+                    if items.iter().any(|name| name == "repl-answer") {
+                        found_variable = true;
+                    }
+                }
+            }
+            if found_variable && saw_builtin {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_builtin, "builtins should be completion candidates");
+        assert!(
+            found_variable,
+            "environment variables should be completion candidates"
+        );
     }
 
     #[test]

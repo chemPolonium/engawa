@@ -413,7 +413,8 @@ impl DirectoryPanel {
 }
 
 pub struct EditorPanel {
-    pub path: PathBuf,
+    /// `None` for an untitled in-memory buffer created by `edit`.
+    pub path: Option<PathBuf>,
     pub buffer: LogicalBuffer,
     pub saved_text: String,
     pub load_error: Option<String>,
@@ -430,7 +431,7 @@ impl EditorPanel {
         buffer.set_text(&text);
         buffer.set_cursor(0);
         Ok(Self {
-            path,
+            path: Some(path),
             buffer,
             saved_text: text,
             load_error: None,
@@ -446,11 +447,23 @@ impl EditorPanel {
         let mut buffer = LogicalBuffer::editable(false);
         buffer.set_text("");
         Ok(Self {
-            path,
+            path: Some(path),
             buffer,
             saved_text: String::new(),
             load_error: None,
         })
+    }
+
+    /// Create a new empty, untitled editor buffer without touching disk.
+    pub fn new_untitled() -> Self {
+        let mut buffer = LogicalBuffer::editable(false);
+        buffer.set_text("");
+        Self {
+            path: None,
+            buffer,
+            saved_text: String::new(),
+            load_error: None,
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -458,19 +471,36 @@ impl EditorPanel {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("untitled buffer has no file path".into());
+        };
         let text = self.buffer.text().to_string();
-        std::fs::write(&self.path, text.as_bytes())
-            .map_err(|e| format!("save {}: {e}", self.path.display()))?;
+        std::fs::write(&path, text.as_bytes())
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        self.saved_text = text;
+        self.load_error = None;
+        Ok(())
+    }
+
+    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref().to_path_buf();
+        let text = self.buffer.text().to_string();
+        std::fs::write(&path, text.as_bytes())
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        self.path = Some(path);
         self.saved_text = text;
         self.load_error = None;
         Ok(())
     }
 
     pub fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.path.display().to_string())
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            None => "untitled".into(),
+        }
     }
 }
 
@@ -1101,6 +1131,28 @@ mod tests {
             panel.buffer.hotspot_at(1, 1),
             Some(HotspotAction::DirectoryRow(0))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn untitled_editor_saves_as_and_tracks_dirty_state() {
+        let dir = temp_dir("untitled");
+        let target = dir.join("untitled-note.txt");
+        let mut editor = EditorPanel::new_untitled();
+        assert!(editor.path.is_none());
+        assert_eq!(editor.file_name(), "untitled");
+        assert!(!editor.is_dirty());
+        assert!(editor.save().is_err());
+        editor.buffer.insert_text("hello");
+        assert!(editor.is_dirty());
+        editor.save_as(&target).unwrap();
+        assert_eq!(editor.path.as_deref(), Some(target.as_path()));
+        assert_eq!(editor.file_name(), "untitled-note.txt");
+        assert!(!editor.is_dirty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        editor.buffer.insert_text("!");
+        editor.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello!");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
