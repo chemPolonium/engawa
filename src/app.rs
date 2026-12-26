@@ -1,6 +1,6 @@
 //! Canvat application shell: event routing, drawing and command dispatch.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1916,7 +1916,7 @@ impl EngawaApp {
             self.repl_completion = None;
             return;
         }
-        let scored: Vec<(i32, String)> = self
+        let mut scored: Vec<(i32, String)> = self
             .repl_env
             .iter()
             .filter_map(|name| {
@@ -1927,11 +1927,16 @@ impl EngawaApp {
                 }
             })
             .collect();
-        let mut scored = scored;
         scored.sort_by(|(score_a, name_a), (score_b, name_b)| {
-            score_b.cmp(score_a).then_with(|| name_a.cmp(name_b))
+            score_a.cmp(score_b).then_with(|| name_a.cmp(name_b))
         });
-        let items: Vec<String> = scored.into_iter().map(|(_, name)| name).collect();
+        let mut seen = HashSet::new();
+        let items: Vec<String> = scored
+            .into_iter()
+            .filter(|(_, name)| seen.insert(name.to_lowercase()))
+            .take(64)
+            .map(|(_, name)| name)
+            .collect();
         if items.is_empty() {
             self.repl_completion = None;
             return;
@@ -3601,45 +3606,86 @@ fn lower_char(ch: char) -> char {
     ch.to_lowercase().next().unwrap_or(ch)
 }
 
-/// Case-insensitive subsequence match. Returns a relevance score (higher is
-/// better) and the matched character indices in `haystack`.
-fn fuzzy_match_indices(haystack: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
-    let hay: Vec<char> = haystack.chars().collect();
-    let hay_lower: Vec<char> = hay.iter().map(|ch| lower_char(*ch)).collect();
-    let needle_chars: Vec<char> = needle.chars().map(lower_char).collect();
-    if needle_chars.is_empty() {
+fn boundary_at(chars: &[char], index: usize) -> bool {
+    if index == 0 || matches!(chars.get(index), Some('_' | '-' | '.' | '/')) {
+        return true;
+    }
+    if index > 0 && matches!(chars.get(index - 1), Some('_' | '-' | '.' | '/')) {
+        return true;
+    }
+    index > 0
+        && chars.get(index - 1).is_some_and(|ch| ch.is_lowercase())
+        && chars.get(index).is_some_and(|ch| ch.is_uppercase())
+}
+
+/// Fuzzy ranking adapted from roxy-can's script editor:
+/// exact prefix matches rank first, then contiguous substrings, then ordered
+/// subsequences with boundary hits and smaller gaps preferred. Lower score is
+/// better; `None` means no match. Returns matched character indices for
+/// highlighting.
+fn fuzzy_match_indices(candidate: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    if needle.is_empty() {
         return Some((0, Vec::new()));
     }
-    let mut indices = Vec::with_capacity(needle_chars.len());
-    let mut search_from = 0usize;
-    let mut previous: Option<usize> = None;
-    let mut score = 0i32;
-    for wanted in needle_chars {
-        let found = (search_from..hay.len()).find(|&idx| hay_lower[idx] == wanted)?;
-        if found == 0 {
-            score += 40;
-        } else {
-            let prev_ch = hay[found - 1];
-            if matches!(prev_ch, '-' | '_' | '.' | '/' | ':' | ' ') {
-                score += 30;
-            } else if prev_ch.is_lowercase() && hay[found].is_uppercase() {
-                score += 20;
-            }
-        }
-        if let Some(prev_idx) = previous {
-            if found == prev_idx + 1 {
-                score += 15;
-            } else {
-                score -= ((found - prev_idx - 1) as i32) * 2;
-            }
-        } else if found > 0 {
-            score -= found as i32;
-        }
-        indices.push(found);
-        previous = Some(found);
-        search_from = found + 1;
+    let cand_chars: Vec<char> = candidate.chars().collect();
+    let cand_lower: Vec<char> = cand_chars.iter().map(|ch| lower_char(*ch)).collect();
+    let needle_lower: Vec<char> = needle.chars().map(lower_char).collect();
+    if needle_lower.is_empty() {
+        return Some((0, Vec::new()));
     }
-    score -= ((hay.len() as i32) / 6).min(20);
+    if cand_lower.len() < needle_lower.len() {
+        return None;
+    }
+    if needle_lower.len() == 1 {
+        return (cand_lower[0] == needle_lower[0])
+            .then_some(((cand_lower.len() - 1) as i32, vec![0]));
+    }
+    if cand_lower[..needle_lower.len()] == needle_lower[..] {
+        return Some((
+            (cand_lower.len() - needle_lower.len()) as i32,
+            (0..needle_lower.len()).collect(),
+        ));
+    }
+    if let Some(position) = cand_lower
+        .windows(needle_lower.len())
+        .position(|window| window == needle_lower.as_slice())
+    {
+        let boundary = boundary_at(&cand_chars, position);
+        let score = 100 + position as i32 * 4 + (cand_lower.len() - needle_lower.len()) as i32 * 2
+            - if boundary { 25 } else { 0 };
+        return Some((score, (position..position + needle_lower.len()).collect()));
+    }
+    let mut matched = 0usize;
+    let mut first = None;
+    let mut previous = None;
+    let mut gaps = 0i32;
+    let mut boundary_bonus = 0i32;
+    let mut indices = Vec::with_capacity(needle_lower.len());
+    for (index, &ch) in cand_lower.iter().enumerate() {
+        if matched >= needle_lower.len() {
+            break;
+        }
+        if ch != needle_lower[matched] {
+            continue;
+        }
+        if let Some(prev) = previous {
+            gaps += index.saturating_sub(prev + 1) as i32;
+        } else {
+            first = Some(index);
+        }
+        if boundary_at(&cand_chars, index) {
+            boundary_bonus += 1;
+        }
+        previous = Some(index);
+        indices.push(index);
+        matched += 1;
+    }
+    if matched < needle_lower.len() {
+        return None;
+    }
+    let first = first.unwrap_or(0) as i32;
+    let length_penalty = (cand_lower.len() - needle_lower.len()) as i32 * 2;
+    let score = 300 + first * 4 + gaps * 3 + length_penalty - boundary_bonus * 8;
     Some((score, indices))
 }
 
@@ -4568,9 +4614,40 @@ mod tests {
         app.refresh_repl_completion(repl, false);
         let comp = app.repl_completion.as_ref().unwrap();
         assert_eq!(comp.items.first().map(String::as_str), Some("columnwidth"));
-        assert!(fuzzy_match_indices("columnwidth", "clwd").is_some());
-        assert!(fuzzy_match_indices("columnwidth", "cwdt").is_some());
-        assert!(fuzzy_match_indices("columnwidth", "dc").is_none());
+        // roxy-can script-editor fuzzy rules: prefix < contiguous substring <
+        // ordered subsequence; a single char only matches the first char.
+        let score = |candidate: &str, needle: &str| {
+            fuzzy_match_indices(candidate, needle).map(|(score, _)| score)
+        };
+        assert!(score("fread", "fre") < score("fread_s", "fre"));
+        assert!(score("fread_s", "fre") < score("frame", "fre"));
+        assert!(score("EngineStatus", "engs").is_some());
+        assert!(score("_Field_range_", "fre").is_some());
+        assert!(score("ferror", "fre").is_none());
+        assert!(score("cos", "o").is_none());
+        assert!(score("now", "o").is_none());
+        assert!(score("on", "o").is_some());
+        assert!(score("column-width", "clwd").is_some());
+        assert!(score("columnwidth", "cwdt").is_some());
+        assert!(score("columnwidth", "dc").is_none());
+        // Filter-style candidate cap (roxy-can picker limits to 64).
+        app.repl_env = (0..80).map(|index| format!("value-{index:02}")).collect();
+        if let Some(panel) = app.workspace.panel_mut(repl)
+            && let PanelContent::Repl(state) = &mut panel.content
+        {
+            state.input.set_text("value");
+            state.input.set_cursor(5);
+        }
+        app.refresh_repl_completion(repl, false);
+        assert_eq!(app.repl_completion.as_ref().unwrap().items.len(), 64);
+        app.repl_env = vec![
+            "columnwidth".into(),
+            "define".into(),
+            "display".into(),
+            "displayln".into(),
+            "my-variable".into(),
+            "repl-answer".into(),
+        ];
 
         if let Some(panel) = app.workspace.panel_mut(repl)
             && let PanelContent::Repl(state) = &mut panel.content
