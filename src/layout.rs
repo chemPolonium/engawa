@@ -225,6 +225,7 @@ pub fn compute_layout(
     width: u16,
     height: u16,
     controls_width: u16,
+    global_command_width: u16,
     columns: &[LayoutColumn],
 ) -> WorkspaceLayout {
     let controls_w = controls_width.min(width);
@@ -235,14 +236,18 @@ pub fn compute_layout(
     let mode_x = usable_right.saturating_sub(mode_w);
     let mode_button = Rect::new(mode_x, 0, mode_w, u16::from(height > 0));
     let strip_w = mode_x;
-    let min_drag = if strip_w >= 18 { 4 } else { 0 };
-    let global_w = if strip_w > min_drag {
-        // Leave a comfortable drag/status region between the command bar and
-        // the mode toggle.
-        let command_share = (strip_w.saturating_sub(min_drag) * 3) / 5;
-        command_share
-            .max(8.min(strip_w.saturating_sub(min_drag)))
-            .min(strip_w.saturating_sub(min_drag))
+    // The global command bar grows and shrinks with its text content so most
+    // of the title bar remains an empty, draggable caption/status strip.
+    let min_drag = if strip_w >= 10 { 4.min(strip_w / 2) } else { 0 };
+    let max_global_w = strip_w.saturating_sub(min_drag);
+    let min_global_w = if max_global_w > 0 {
+        8.min(max_global_w)
+    } else {
+        0
+    };
+    let desired_global_w = global_command_width.saturating_add(2).max(min_global_w);
+    let global_w = if strip_w > min_drag && max_global_w > 0 {
+        desired_global_w.clamp(min_global_w, max_global_w)
     } else {
         strip_w
     };
@@ -401,11 +406,12 @@ mod tests {
     #[test]
     fn two_columns_fill_workspace_with_boundary_divider() {
         let columns = vec![col(1, 1.0, &[(10, 10)]), col(2, 1.0, &[])];
-        let layout = compute_layout(100, 30, 9, &columns);
+        let layout = compute_layout(100, 30, 9, 28, &columns);
         assert_eq!(layout.columns.len(), 2);
-        // usable width = 100 - 9 controls; 6-cell mode button; 3/5 of the
-        // remaining strip goes to the global command bar.
-        assert_eq!(layout.global_bar, Rect::new(0, 0, 48, 1));
+        // usable width = 100 - 9 controls; 6-cell mode button. The global bar
+        // is content width (28) + 2 padding; the rest is a draggable strip.
+        assert_eq!(layout.global_bar, Rect::new(0, 0, 30, 1));
+        assert_eq!(layout.drag_rect, Rect::new(30, 0, 55, 1));
         assert_eq!(layout.workspace, Rect::new(0, 1, 100, 28));
         assert_eq!(layout.footer, Rect::new(0, 29, 100, 1));
         let left = &layout.columns[0];
@@ -436,7 +442,7 @@ mod tests {
     #[test]
     fn panels_split_column_height_and_respect_minimum_height() {
         let columns = vec![col(1, 1.0, &[(1, 10), (2, 20), (3, 10)])];
-        let layout = compute_layout(80, 40, 9, &columns);
+        let layout = compute_layout(80, 40, 9, 0, &columns);
         let panels = &layout.columns[0].panels;
         assert_eq!(panels.len(), 3);
         let body_h = layout.columns[0].body.h;
@@ -456,7 +462,7 @@ mod tests {
             col(2, 2.0, &[(2, 10)]),
             col(3, 1.0, &[(3, 10)]),
         ];
-        let layout = compute_layout(120, 30, 9, &columns);
+        let layout = compute_layout(120, 30, 9, 0, &columns);
         assert_eq!(layout.columns.len(), 3);
         assert_eq!(layout.dividers.len(), 2);
         let widths: Vec<u16> = layout.columns.iter().map(|c| c.rect.w).collect();
@@ -471,7 +477,7 @@ mod tests {
     #[test]
     fn command_bar_hit_testing_covers_global_column_and_panel_levels() {
         let columns = vec![col(1, 1.0, &[(11, 10)])];
-        let layout = compute_layout(100, 30, 0, &columns);
+        let layout = compute_layout(100, 30, 0, 0, &columns);
         let (hit, _) = layout.command_bar_at(2, 0).unwrap();
         assert_eq!(hit, CommandBarHit::Global);
         let col_rect = layout.columns[0].command_bar;
@@ -490,5 +496,26 @@ mod tests {
                 .id,
             PanelId(11)
         );
+    }
+
+    #[test]
+    fn global_command_bar_width_follows_content_and_leaves_drag_strip() {
+        let columns = vec![col(1, 1.0, &[(1, 10)])];
+        // Short content: bar hugs command text and drag strip fills the rest.
+        let short = compute_layout(120, 30, 9, 10, &columns);
+        // usable = 111, mode = 6 => strip = 105; command = 10 + 2 = 12.
+        assert_eq!(short.global_bar.w, 12);
+        assert_eq!(short.drag_rect.x, 12);
+        assert_eq!(short.drag_rect.right(), short.mode_button.x);
+        assert!(short.drag_rect.w > 80);
+        // Very long content: bar stops before eating the whole caption strip.
+        let long = compute_layout(120, 30, 9, 200, &columns);
+        assert_eq!(long.global_bar.right(), long.drag_rect.x);
+        assert!(long.drag_rect.w >= 4, "drag strip: {:?}", long.drag_rect);
+        assert_eq!(long.drag_rect.right(), long.mode_button.x);
+        // No content: minimum editable width, still plenty of drag area.
+        let empty = compute_layout(120, 30, 9, 0, &columns);
+        assert_eq!(empty.global_bar.w, 8);
+        assert_eq!(empty.drag_rect.x, 8);
     }
 }

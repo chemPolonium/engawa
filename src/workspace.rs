@@ -568,7 +568,14 @@ impl Workspace {
     }
 
     pub fn layout(&self, width: u16, height: u16, controls_width: u16) -> WorkspaceLayout {
-        compute_layout(width, height, controls_width, &self.layout_inputs())
+        let global_width = text_width(self.global_command.text());
+        compute_layout(
+            width,
+            height,
+            controls_width,
+            global_width,
+            &self.layout_inputs(),
+        )
     }
 
     pub fn command_buffer(&self, target: CommandTarget) -> Option<&LogicalBuffer> {
