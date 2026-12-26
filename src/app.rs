@@ -202,19 +202,14 @@ enum DragState {
         snapshot: WorkspaceSnapshot,
         start_geometry: WorkspaceLayout,
     },
-    PanelResize {
+    PanelSwap {
         panel: PanelId,
         column: ColumnId,
-        index: usize,
-        start_y: u16,
-        start_weights: Vec<u16>,
         snapshot: WorkspaceSnapshot,
         start_geometry: WorkspaceLayout,
     },
-    PanelSwap {
-        panel: PanelId,
-        snapshot: WorkspaceSnapshot,
-        start_geometry: WorkspaceLayout,
+    PanelBalance {
+        column: ColumnId,
     },
 }
 
@@ -2242,7 +2237,6 @@ impl EngawaApp {
         if let Some(drag) = self.drag.take() {
             if key.key == Key::Esc {
                 if let DragState::PanelDrag { snapshot, .. }
-                | DragState::PanelResize { snapshot, .. }
                 | DragState::PanelSwap { snapshot, .. } = &drag
                 {
                     self.workspace.restore_layout(snapshot);
@@ -2798,8 +2792,8 @@ impl EngawaApp {
                 if let Some(geom) = layout.grip_at(m.x, m.y) {
                     match gesture {
                         DragGesture::Left => self.begin_panel_drag(geom, &layout, m),
-                        DragGesture::Right => self.begin_panel_resize(geom, &layout, m),
-                        DragGesture::Both => self.begin_panel_swap(geom, &layout, m),
+                        DragGesture::Right => self.begin_panel_swap(geom, &layout, m),
+                        DragGesture::Both => self.begin_panel_balance(geom, &layout),
                     }
                     return;
                 }
@@ -3590,64 +3584,30 @@ impl EngawaApp {
         self.focus_panel(geom.id, layout);
     }
 
-    fn begin_panel_resize(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
-        let Some((ci, pi)) = self.workspace.panel_location(geom.id) else {
+    fn begin_panel_swap(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
+        let Some((ci, _)) = self.workspace.panel_location(geom.id) else {
             return;
         };
         let column = self.workspace.columns[ci].id;
-        let start_weights = self.workspace.column_panel_weights(column);
-        if start_weights.len() < 2 {
-            self.set_status("Only one panel in this column");
-            return;
-        }
-        self.drag = Some(DragState::PanelResize {
-            panel: geom.id,
-            column,
-            index: pi,
-            start_y: m.y,
-            start_weights,
-            snapshot: self.workspace.snapshot_layout(),
-            start_geometry: layout.clone(),
-        });
-        self.focus_panel(geom.id, layout);
-        self.set_status("Right-drag panel grip to resize panel height");
-    }
-
-    fn begin_panel_swap(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
         self.drag = Some(DragState::PanelSwap {
             panel: geom.id,
+            column,
             snapshot: self.workspace.snapshot_layout(),
             start_geometry: layout.clone(),
         });
         self.focus_panel(geom.id, layout);
         let _ = m;
-        self.set_status("Left+right drag panel grip to swap panels");
+        self.set_status("Right-drag panel grip to swap panels");
     }
 
-    fn update_panel_resize(
-        &mut self,
-        column: ColumnId,
-        index: usize,
-        start_weights: &[u16],
-        start_y: u16,
-        py: u16,
-    ) {
-        let len = start_weights.len();
-        if index >= len || len < 2 {
+    fn begin_panel_balance(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout) {
+        let Some((ci, _)) = self.workspace.panel_location(geom.id) else {
             return;
-        }
-        let neighbor = if index + 1 < len {
-            index + 1
-        } else {
-            index - 1
         };
-        let pair = i32::from(start_weights[index]) + i32::from(start_weights[neighbor]);
-        let delta = i32::from(py) - i32::from(start_y);
-        let own = (i32::from(start_weights[index]) + delta).clamp(1, pair.saturating_sub(1).max(1));
-        let mut weights = start_weights.to_vec();
-        weights[index] = own as u16;
-        weights[neighbor] = (pair - own).max(1) as u16;
-        self.workspace.set_column_panels_weights(column, &weights);
+        let column = self.workspace.columns[ci].id;
+        self.drag = Some(DragState::PanelBalance { column });
+        self.focus_panel(geom.id, layout);
+        self.set_status("Release both buttons to balance panel heights");
     }
 
     fn preview_column_move(&mut self, column: ColumnId, start_geometry: &WorkspaceLayout, x: u16) {
@@ -3805,59 +3765,11 @@ impl EngawaApp {
                 }
                 MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                     if gesture == DragGesture::Both {
-                        let panel = *panel;
+                        let column = *source_column;
                         let snapshot = snapshot.clone();
-                        let start_geometry = start_geometry.clone();
-                        self.preview_panel_swap(panel, &snapshot, &start_geometry, (m.x, m.y));
-                        self.drag = Some(DragState::PanelSwap {
-                            panel,
-                            snapshot,
-                            start_geometry,
-                        });
-                    } else {
-                        self.drag = Some(drag);
-                    }
-                }
-                MouseKind::Up(MouseButton::Left)
-                | MouseKind::Up(MouseButton::Right)
-                | MouseKind::Up(MouseButton::Middle)
-                    if release_all =>
-                {
-                    ctx.reset_cursor();
-                }
-                MouseKind::Up(_) => {
-                    self.drag = Some(drag);
-                }
-                _ => {
-                    self.drag = Some(drag);
-                }
-            },
-            DragState::PanelResize {
-                panel,
-                column,
-                index,
-                start_y,
-                start_weights,
-                snapshot,
-                start_geometry,
-            } => match m.kind {
-                MouseKind::Drag(MouseButton::Left)
-                | MouseKind::Drag(MouseButton::Right)
-                | MouseKind::Move => {
-                    self.update_panel_resize(*column, *index, start_weights, *start_y, m.y);
-                    self.drag = Some(drag);
-                }
-                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
-                    if gesture == DragGesture::Both {
-                        let panel = *panel;
-                        let snapshot = snapshot.clone();
-                        let start_geometry = start_geometry.clone();
-                        self.preview_panel_swap(panel, &snapshot, &start_geometry, (m.x, m.y));
-                        self.drag = Some(DragState::PanelSwap {
-                            panel,
-                            snapshot,
-                            start_geometry,
-                        });
+                        self.workspace.restore_layout(&snapshot);
+                        self.drag = Some(DragState::PanelBalance { column });
+                        self.set_status("Release both buttons to balance panel heights");
                     } else {
                         self.drag = Some(drag);
                     }
@@ -3878,6 +3790,7 @@ impl EngawaApp {
             },
             DragState::PanelSwap {
                 panel,
+                column,
                 snapshot,
                 start_geometry,
             } => match m.kind {
@@ -3887,11 +3800,42 @@ impl EngawaApp {
                     self.preview_panel_swap(*panel, snapshot, start_geometry, (m.x, m.y));
                     self.drag = Some(drag);
                 }
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    if gesture == DragGesture::Both {
+                        let column = *column;
+                        let snapshot = snapshot.clone();
+                        self.workspace.restore_layout(&snapshot);
+                        self.drag = Some(DragState::PanelBalance { column });
+                        self.set_status("Release both buttons to balance panel heights");
+                    } else {
+                        self.drag = Some(drag);
+                    }
+                }
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
                 | MouseKind::Up(MouseButton::Middle)
                     if release_all =>
                 {
+                    ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
+            DragState::PanelBalance { column } => match m.kind {
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    self.drag = Some(drag);
+                }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
+                    self.workspace.equalize_panels(*column);
+                    self.set_status("Balanced panel heights");
                     ctx.reset_cursor();
                 }
                 MouseKind::Up(_) => {
@@ -3959,7 +3903,16 @@ impl EngawaApp {
                 self.workspace.move_panel(panel, source_column, pass_index);
                 return;
             }
-            let _ = (start_x, start_y);
+            // Pointer is still inside this panel's slot: left-drag adjusts
+            // the boundary above the panel (when there is one), matching the
+            // original resize-stack grip behavior.
+            if source_index > 0 {
+                let delta = i32::from(py) - i32::from(start_y);
+                self.workspace
+                    .resize_panel_boundary(source_column, source_index, delta);
+            } else {
+                let _ = start_x;
+            }
         }
     }
 
@@ -4485,7 +4438,6 @@ impl App for EngawaApp {
                 self.mouse_buttons = 0;
                 if let Some(drag) = self.drag.take()
                     && let DragState::PanelDrag { snapshot, .. }
-                    | DragState::PanelResize { snapshot, .. }
                     | DragState::PanelSwap { snapshot, .. } = drag
                 {
                     self.workspace.restore_layout(&snapshot);
@@ -5029,6 +4981,33 @@ mod tests {
         assert_eq!(app.workspace.panel_location(left_panel).unwrap().0, 1);
         assert_eq!(app.workspace.columns[0].panels.len(), 0);
         assert!(app.workspace.panel(right_panel).is_some());
+    }
+
+    #[test]
+    fn panel_drag_preview_resizes_stack_within_same_slot() {
+        let mut app = EngawaApp::new();
+        let left = app.workspace.columns[0].id;
+        let second = app.workspace.add_repl_panel(Some(left));
+        let before = app.workspace.column_panel_weights(left);
+        assert_eq!(before.len(), 2);
+        let layout = app.workspace.layout(120, 34, 0);
+        let snapshot = app.workspace.snapshot_layout();
+        let geom = layout.panel(second).unwrap();
+        let start_y = geom.grip.y;
+        assert!(before[1] > 5);
+        app.preview_panel_drag(
+            second,
+            left,
+            1,
+            (geom.grip.x, start_y),
+            &snapshot,
+            &layout,
+            (geom.grip.x, start_y + 4),
+        );
+        let after = app.workspace.column_panel_weights(left);
+        assert_eq!(after[0], before[0] + 4);
+        assert_eq!(after[1], before[1] - 4);
+        assert_eq!(app.workspace.panel_location(second), Some((0, 1)));
     }
 
     #[test]

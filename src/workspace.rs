@@ -574,6 +574,14 @@ impl Workspace {
         }
     }
 
+    pub fn equalize_panels(&mut self, column: ColumnId) {
+        if let Some(column) = self.column_mut(column) {
+            for panel in &mut column.panels {
+                panel.weight = 1;
+            }
+        }
+    }
+
     /// Resize the divider between column `index` and `index + 1` by
     /// `delta_cells` (positive moves the divider right). Restores `start_weights`
     /// first so callers can apply an absolute drag delta from drag start.
@@ -1170,6 +1178,17 @@ mod tests {
                 .iter()
                 .all(|c| (c.weight - 1.0).abs() < 1e-6)
         );
+        let third = workspace.add_repl_panel(Some(left_col));
+        if let Some(panel) = workspace.panel_mut(third) {
+            panel.weight = 1;
+        }
+        if let Some(panel) = workspace.panel_mut(second) {
+            panel.weight = 4;
+        }
+        workspace.equalize_panels(left_col);
+        let weights = workspace.column_panel_weights(left_col);
+        assert!(weights.len() >= 2);
+        assert!(weights.iter().all(|&w| w == 1));
         assert_eq!(workspace.column(left_col).map(|c| c.id), Some(left_col));
         std::fs::remove_dir_all(dir).unwrap();
     }
