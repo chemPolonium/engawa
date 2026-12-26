@@ -1813,17 +1813,8 @@ impl TerminalPanel {
                 } else {
                     cell.ch.to_string()
                 };
-                let cursor_style = terminal_cell_style(cell.style);
-                view.print(
-                    cx,
-                    cy,
-                    &glyph,
-                    Style::new()
-                        .fg(cursor_style.fg)
-                        .bg(cursor_style.bg)
-                        .reversed()
-                        .with_mods(cursor_style.mods.union(canvat::Mods::BOLD)),
-                );
+                let cursor_style = terminal_cursor_style(cell.style);
+                view.print(cx, cy, &glyph, cursor_style);
             }
         }
     }
@@ -1849,6 +1840,15 @@ fn terminal_cell_style(style: TermStyle) -> Style {
         out = out.reversed();
     }
     out
+}
+
+fn terminal_cursor_style(cell_style: TermStyle) -> Style {
+    let base = terminal_cell_style(cell_style);
+    Style::new().fg(base.fg).bg(base.bg).with_mods(
+        base.mods
+            .union(canvat::Mods::BOLD)
+            .union(canvat::Mods::REVERSED),
+    )
 }
 
 fn terminal_program_name(command_line: &str) -> String {
@@ -2038,6 +2038,13 @@ mod tests {
         assert_eq!(emu.view_offset, 1);
         emu.reset_view();
         assert_eq!(emu.view_offset, 0);
+    }
+
+    #[test]
+    fn terminal_cursor_keeps_reverse_video_modifier() {
+        let style = terminal_cursor_style(TermStyle::default());
+        assert!(style.mods.contains(canvat::Mods::REVERSED));
+        assert!(style.mods.contains(canvat::Mods::BOLD));
     }
 
     #[test]
