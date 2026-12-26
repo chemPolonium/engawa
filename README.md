@@ -91,7 +91,7 @@ cargo run --release
 | 终端面板输入 | 键盘输入直通 PTY；`Shift`/`Ctrl`/`Alt` 组合键、方向键、功能键按终端序列编码 |
 | 终端 `Ctrl+Shift+C` | 复制终端选中文本到系统剪贴板（无选区时复制屏幕文本）；鼠标左键拖动选择，`Shift`+拖动可覆盖开启的鼠标上报 |
 | 终端 `Ctrl+Shift+W` / `Ctrl+Shift+Q` | 关闭终端面板 / 退出应用（避免抢占终端的 `Ctrl+W`/`Ctrl+Q`） |
-| 终端滚轮 | 未开启鼠标上报时滚动回滚缓冲；开启后发送鼠标滚轮序列 |
+| 终端滚轮 / `Shift+PageUp` / `Shift+PageDown` | 滚动终端回滚历史（最多保留 2000 行）；`Ctrl+Shift+Home` / `Ctrl+Shift+End` 跳到顶部/底部。未开启鼠标上报时滚轮滚动历史；开启鼠标上报时用 `Shift`+滚轮滚动历史，否则发送鼠标滚轮序列 |
 
 ### 默认命令栏
 

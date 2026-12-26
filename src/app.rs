@@ -2192,6 +2192,29 @@ impl EngawaApp {
             )
         {
             self.repl_completion = None;
+            if key.shift && !key.alt {
+                let scroll_action = match key.key {
+                    Key::PageUp if !key.ctrl => Some(0),
+                    Key::PageDown if !key.ctrl => Some(1),
+                    Key::Home if key.ctrl => Some(2),
+                    Key::End if key.ctrl => Some(3),
+                    _ => None,
+                };
+                if let Some(action) = scroll_action {
+                    if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Terminal(terminal) = &mut panel.content
+                    {
+                        match action {
+                            0 => terminal.scroll_page(true),
+                            1 => terminal.scroll_page(false),
+                            2 => terminal.scroll_to_top(),
+                            3 => terminal.scroll_to_bottom(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+            }
             if key.ctrl && key.shift && key.is_ctrl('c') {
                 let (text, selected) = self
                     .workspace
@@ -3127,7 +3150,7 @@ impl EngawaApp {
                     output.buffer.scroll_by(delta);
                 }
                 PanelContent::Terminal(terminal) => {
-                    if terminal.mouse_reporting() {
+                    if terminal.mouse_reporting() && !m.shift {
                         terminal.handle_mouse(m, geom.content);
                     } else {
                         terminal.scroll(delta);

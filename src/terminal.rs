@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use canvat::{
-    Color, Key, KeyEvent, MouseButton, MouseEvent, MouseKind, Rect, RepaintHandle, Style,
-    ThemePalette, View, char_width,
+    Color, Key, KeyEvent, MouseButton, MouseEvent, MouseKind, Rect, RepaintHandle, ScrollState,
+    Style, ThemePalette, View, char_width,
 };
 
 const SCROLLBACK_LIMIT: usize = 2000;
@@ -233,6 +233,21 @@ impl TerminalEmulator {
     }
 
     pub fn reset_view(&mut self) {
+        self.view_offset = 0;
+    }
+
+    pub fn scroll_page(&mut self, up: bool) {
+        let rows = self.rows.max(1) as i32;
+        self.scroll_by(if up { -rows } else { rows });
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        if !self.using_alt {
+            self.view_offset = self.scrollback.len();
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
         self.view_offset = 0;
     }
 
@@ -1716,6 +1731,31 @@ impl TerminalPanel {
         }
     }
 
+    pub fn scroll_page(&self, up: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.scroll_page(up);
+        }
+    }
+
+    pub fn scroll_to_top(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.scroll_to_top();
+        }
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.scroll_to_bottom();
+        }
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.using_alt)
+            .unwrap_or(false)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -2004,6 +2044,15 @@ impl TerminalPanel {
                 view.print(cx, cy, &glyph, cursor_style);
             }
         }
+        // Scrollback scrollbar on the right edge.
+        if !state.using_alt && scrollback_len > 0 && rect.w > 1 {
+            let mut scroll = ScrollState::with_len(scrollback_len + emu_rows);
+            scroll.set_viewport(rect.h);
+            scroll.scroll_to(start_virtual);
+            let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
+            let style = palette.scrollbar_style();
+            scroll.draw_scrollbar(view, lane, &style);
+        }
     }
 }
 
@@ -2223,7 +2272,11 @@ mod tests {
         assert_eq!(line_text(&emu.scrollback[0]), "12345");
         emu.scroll_by(-1);
         assert_eq!(emu.view_offset, 1);
-        emu.reset_view();
+        emu.scroll_page(true);
+        assert_eq!(emu.view_offset, 2);
+        emu.scroll_to_top();
+        assert_eq!(emu.view_offset, 2);
+        emu.scroll_to_bottom();
         assert_eq!(emu.view_offset, 0);
     }
 
@@ -2291,6 +2344,47 @@ mod tests {
         assert_eq!(
             encode_key(key(Key::Enter, false, false, false), false),
             Some(vec![b'\r'])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_scrollback_supports_wheel_scrolling() {
+        let session = TerminalPanel::spawn(
+            Some("cmd.exe /C \"for /L %i in (1,1,80) do @echo line-%i\"".into()),
+            None,
+            80,
+            10,
+            None,
+        )
+        .expect("spawn scrollback terminal");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if session
+                .state
+                .lock()
+                .map(|state| state.scrollback.len() >= 20)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            session.plain_text().contains("line-1"),
+            "early history should be present"
+        );
+        session.scroll(-3);
+        assert_eq!(
+            session.state.lock().unwrap().view_offset,
+            3,
+            "wheel up should scroll into history"
+        );
+        session.scroll(3);
+        assert_eq!(
+            session.state.lock().unwrap().view_offset,
+            0,
+            "wheel down should return to bottom"
         );
     }
 
