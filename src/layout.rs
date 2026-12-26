@@ -56,6 +56,8 @@ pub struct ColumnGeometry {
     pub index: usize,
     pub rect: Rect,
     pub command_bar: Rect,
+    /// Top-right resize square of the column header.
+    pub grip: Rect,
     pub body: Rect,
     pub panels: Vec<PanelGeometry>,
 }
@@ -120,6 +122,13 @@ impl WorkspaceLayout {
 
     pub fn divider_at(&self, x: u16, y: u16) -> Option<DividerGeometry> {
         self.dividers.iter().copied().find(|d| d.hit.contains(x, y))
+    }
+
+    /// Column whose top-right resize square contains `(x, y)`.
+    pub fn column_grip_at(&self, x: u16, y: u16) -> Option<&ColumnGeometry> {
+        self.columns
+            .iter()
+            .find(|column| !column.grip.is_empty() && column.grip.contains(x, y))
     }
 
     /// Panel whose top-right drag square contains `(x, y)`.
@@ -321,6 +330,11 @@ pub fn compute_layout(
     for (index, (column, rect)) in columns.iter().zip(column_rects.iter().copied()).enumerate() {
         let has_cmd = rect.h > 0 && rect.w > 0;
         let command_bar = Rect::new(rect.x, rect.y, rect.w, u16::from(has_cmd));
+        let grip = if has_cmd {
+            Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1)
+        } else {
+            Rect::default()
+        };
         let body = Rect::new(
             rect.x,
             rect.y.saturating_add(u16::from(has_cmd)),
@@ -377,6 +391,7 @@ pub fn compute_layout(
             index,
             rect,
             command_bar,
+            grip,
             body,
             panels,
         });
@@ -423,8 +438,11 @@ mod tests {
         assert_eq!(layout.dividers[0].boundary_x, right.rect.x);
         assert!(layout.divider_at(right.rect.x, 5).is_some());
         assert!(layout.divider_at(right.rect.x - 1, 5).is_some());
-        // Column command bars and panel header layout.
+        // Column command bars, resize grips and panel header layout.
         assert_eq!(left.command_bar, Rect::new(0, 1, left.rect.w, 1));
+        assert_eq!(left.grip, Rect::new(left.rect.right() - 1, 1, 1, 1));
+        assert!(layout.column_grip_at(left.rect.right() - 1, 1).is_some());
+        assert!(layout.column_grip_at(right.rect.right() - 1, 1).is_some());
         let panel = layout.columns[0].panels[0];
         assert_eq!(panel.rect.x, left.rect.x);
         assert_eq!(panel.rect.y, left.rect.y + 1);

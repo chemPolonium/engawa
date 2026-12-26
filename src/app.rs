@@ -159,6 +159,7 @@ enum ConfirmPurpose {
 enum DragState {
     ColumnResize {
         index: usize,
+        direction: i32,
         start_x: u16,
         start_weights: Vec<f32>,
         workspace_width: u16,
@@ -2690,15 +2691,20 @@ impl EngawaApp {
                     });
                     return;
                 }
-                // Panel drag squares take precedence over the nearby column
-                // divider hit zone.
+                // Panel drag squares take precedence over the column grip.
                 if let Some(geom) = layout.grip_at(m.x, m.y) {
                     self.begin_panel_drag(geom, &layout, m);
                     return;
                 }
-                if let Some(divider) = layout.divider_at(m.x, m.y) {
+                if let Some(column) = layout.column_grip_at(m.x, m.y)
+                    && self.workspace.columns.len() > 1
+                {
+                    let last = self.workspace.columns.len().saturating_sub(1);
+                    let index = column.index.min(last.saturating_sub(1));
+                    let direction = if column.index == last { -1 } else { 1 };
                     self.drag = Some(DragState::ColumnResize {
-                        index: divider.index,
+                        index,
+                        direction,
                         start_x: m.x,
                         start_weights: self.workspace.column_weights(),
                         workspace_width: layout.workspace.w,
@@ -3054,7 +3060,7 @@ impl EngawaApp {
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
-        if layout.divider_at(m.x, m.y).is_some() {
+        if layout.column_grip_at(m.x, m.y).is_some() {
             ctx.set_cursor(PointerShape::ResizeHorizontal);
             return;
         }
@@ -3112,6 +3118,19 @@ impl EngawaApp {
                 ctx.set_cursor(PointerShape::Hand);
                 return;
             }
+            if matches!(&panel.content, PanelContent::Terminal(_))
+                && m.x == geom.content.right().saturating_sub(1)
+                && self
+                    .workspace
+                    .panel(geom.id)
+                    .is_some_and(|panel| match &panel.content {
+                        PanelContent::Terminal(terminal) => terminal.has_scrollback(),
+                        _ => false,
+                    })
+            {
+                ctx.set_cursor(PointerShape::Arrow);
+                return;
+            }
             let editable = match &panel.content {
                 PanelContent::Editor(_) => true,
                 PanelContent::Repl(_) => m.y == geom.content.bottom().saturating_sub(1),
@@ -3150,7 +3169,7 @@ impl EngawaApp {
                     output.buffer.scroll_by(delta);
                 }
                 PanelContent::Terminal(terminal) => {
-                    if terminal.mouse_reporting() && !m.shift {
+                    if terminal.alternate_screen() && terminal.mouse_reporting() && !m.shift {
                         terminal.handle_mouse(m, geom.content);
                     } else {
                         terminal.scroll(delta);
@@ -3395,11 +3414,12 @@ impl EngawaApp {
         match &mut drag {
             DragState::ColumnResize {
                 index,
+                direction,
                 start_x,
                 start_weights,
                 workspace_width,
             } => {
-                let delta = i32::from(m.x) - i32::from(*start_x);
+                let delta = (i32::from(m.x) - i32::from(*start_x)) * *direction;
                 match m.kind {
                     MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
                         self.workspace.resize_column_divider(
@@ -4164,6 +4184,14 @@ impl App for EngawaApp {
                     p.status_bar,
                     col_focused_cmd,
                     self.ticks,
+                );
+            }
+            if !col_geom.grip.is_empty() {
+                view.print(
+                    col_geom.grip.x,
+                    col_geom.grip.y,
+                    "█",
+                    Style::new().fg(p.accent).bg(p.status_bar).bold(),
                 );
             }
             if col_geom.panels.is_empty() && col_geom.body.h > 0 {

@@ -105,6 +105,7 @@ pub struct TerminalEmulator {
     exited: bool,
     selection: Option<TermSelection>,
     selecting: bool,
+    scrollbar_dragging: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +149,7 @@ impl TerminalEmulator {
             exited: false,
             selection: None,
             selecting: false,
+            scrollbar_dragging: false,
         }
     }
 
@@ -251,6 +253,21 @@ impl TerminalEmulator {
         self.view_offset = 0;
     }
 
+    fn scroll_to_scrollbar_position(&mut self, local_y: usize, viewport_height: usize) {
+        if self.using_alt || self.scrollback.is_empty() {
+            return;
+        }
+        let max_start = self.scrollback.len();
+        let viewport = viewport_height.max(1);
+        let start = if viewport <= 1 {
+            max_start
+        } else {
+            let fraction = local_y.min(viewport - 1) as f32 / (viewport - 1) as f32;
+            (fraction * max_start as f32).round() as usize
+        };
+        self.view_offset = max_start.saturating_sub(start);
+    }
+
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.view_offset = 0;
@@ -271,6 +288,10 @@ impl TerminalEmulator {
     fn clear_selection(&mut self) {
         self.selection = None;
         self.selecting = false;
+    }
+
+    fn clear_scrollbar_drag(&mut self) {
+        self.scrollbar_dragging = false;
     }
 
     fn selection_position(&self, screen_row: usize, col: usize) -> (usize, usize) {
@@ -578,6 +599,7 @@ impl TerminalEmulator {
         self.view_offset = 0;
         self.scrollback.clear();
         self.clear_selection();
+        self.clear_scrollbar_drag();
     }
 
     fn save_cursor(&mut self) {
@@ -1756,6 +1778,13 @@ impl TerminalPanel {
             .unwrap_or(false)
     }
 
+    pub fn has_scrollback(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.using_alt && !state.scrollback.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -1777,6 +1806,7 @@ impl TerminalPanel {
         if let Ok(mut state) = self.state.lock() {
             state.reset_view();
             state.clear_selection();
+            state.clear_scrollbar_drag();
         }
         if let Ok(input) = self.input.lock() {
             input.write(bytes);
@@ -1843,10 +1873,38 @@ impl TerminalPanel {
         }
         let local_col = m.x.saturating_sub(content.x) as usize;
         let local_row = m.y.saturating_sub(content.y) as usize;
+        let is_scrollbar_col = content.w > 1 && m.x == content.right().saturating_sub(1);
         let (reporting, mode, sgr) = {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
+            if state.scrollbar_dragging {
+                match m.kind {
+                    MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
+                        state.scroll_to_scrollbar_position(local_row, content.h as usize);
+                        return true;
+                    }
+                    MouseKind::Up(MouseButton::Left) => {
+                        state.scrollbar_dragging = false;
+                        return true;
+                    }
+                    MouseKind::Down(MouseButton::Left) => {}
+                    _ => {}
+                }
+            }
+            let has_scrollback = !state.using_alt && !state.scrollback.is_empty();
+            if has_scrollback
+                && is_scrollbar_col
+                && matches!(
+                    m.kind,
+                    MouseKind::Down(MouseButton::Left) | MouseKind::Drag(MouseButton::Left)
+                )
+            {
+                state.clear_selection();
+                state.scrollbar_dragging = true;
+                state.scroll_to_scrollbar_position(local_row, content.h as usize);
+                return true;
+            }
             let reporting = state.mouse_reporting() && !m.shift;
             if state.selecting || !reporting {
                 match m.kind {
@@ -2277,6 +2335,10 @@ mod tests {
         emu.scroll_to_top();
         assert_eq!(emu.view_offset, 2);
         emu.scroll_to_bottom();
+        assert_eq!(emu.view_offset, 0);
+        emu.scroll_to_scrollbar_position(0, 2);
+        assert_eq!(emu.view_offset, 2);
+        emu.scroll_to_scrollbar_position(1, 2);
         assert_eq!(emu.view_offset, 0);
     }
 
