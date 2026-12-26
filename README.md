@@ -89,7 +89,7 @@ cargo run --release
 | REPL `Tab` / `Ctrl+Space` | 打开补全；补全打开时 `Tab` 接受当前候选项 |
 | REPL `Ctrl+L` | 清空输出 |
 | 终端面板输入 | 键盘输入直通 PTY；`Shift`/`Ctrl`/`Alt` 组合键、方向键、功能键按终端序列编码 |
-| 终端 `Ctrl+Shift+C` | 复制终端屏幕文本到系统剪贴板 |
+| 终端 `Ctrl+Shift+C` | 复制终端选中文本到系统剪贴板（无选区时复制屏幕文本）；鼠标左键拖动选择，`Shift`+拖动可覆盖开启的鼠标上报 |
 | 终端 `Ctrl+Shift+W` / `Ctrl+Shift+Q` | 关闭终端面板 / 退出应用（避免抢占终端的 `Ctrl+W`/`Ctrl+Q`） |
 | 终端滚轮 | 未开启鼠标上报时滚动回滚缓冲；开启后发送鼠标滚轮序列 |
 

@@ -2193,16 +2193,20 @@ impl EngawaApp {
         {
             self.repl_completion = None;
             if key.ctrl && key.shift && key.is_ctrl('c') {
-                let text = self
+                let (text, selected) = self
                     .workspace
                     .panel(pid)
                     .and_then(|panel| match &panel.content {
-                        PanelContent::Terminal(terminal) => Some(terminal.plain_text()),
+                        PanelContent::Terminal(terminal) => Some(terminal.copy_text()),
                         _ => None,
                     })
                     .unwrap_or_default();
                 ctx.set_clipboard(text);
-                self.set_status("Copied terminal screen");
+                self.set_status(if selected {
+                    "Copied terminal selection"
+                } else {
+                    "Copied terminal screen"
+                });
                 return;
             }
             if key.ctrl && key.shift && key.is_ctrl('w') {
@@ -2599,7 +2603,6 @@ impl EngawaApp {
             && let Some(geom) = layout.panel(pid)
             && let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Terminal(terminal) = &mut panel.content
-            && terminal.mouse_reporting()
         {
             terminal.handle_mouse(m, geom.content);
             return;

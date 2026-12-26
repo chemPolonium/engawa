@@ -103,6 +103,16 @@ pub struct TerminalEmulator {
     responses: Vec<u8>,
     title: String,
     exited: bool,
+    selection: Option<TermSelection>,
+    selecting: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TermSelection {
+    anchor_line: usize,
+    anchor_col: usize,
+    focus_line: usize,
+    focus_col: usize,
 }
 
 impl TerminalEmulator {
@@ -136,6 +146,8 @@ impl TerminalEmulator {
             responses: Vec::new(),
             title: String::new(),
             exited: false,
+            selection: None,
+            selecting: false,
         }
     }
 
@@ -232,11 +244,128 @@ impl TerminalEmulator {
     pub fn clear(&mut self) {
         self.scrollback.clear();
         self.view_offset = 0;
+        self.selection = None;
+        self.selecting = false;
         if !self.using_alt {
             self.main_screen = vec![vec![Cell::default(); self.cols]; self.rows];
             self.cursor_x = 0;
             self.cursor_y = 0;
         }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    fn selection_position(&self, screen_row: usize, col: usize) -> (usize, usize) {
+        let row = screen_row.min(self.rows.saturating_sub(1));
+        let col = col.min(self.cols.saturating_sub(1));
+        let line = if self.using_alt {
+            row
+        } else {
+            self.scrollback
+                .len()
+                .saturating_add(row)
+                .saturating_sub(self.view_offset)
+        };
+        (line, col)
+    }
+
+    fn begin_selection(&mut self, line: usize, col: usize) {
+        self.selection = Some(TermSelection {
+            anchor_line: line,
+            anchor_col: col,
+            focus_line: line,
+            focus_col: col,
+        });
+        self.selecting = true;
+    }
+
+    fn update_selection(&mut self, line: usize, col: usize) {
+        if self.selecting
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.focus_line = line;
+            selection.focus_col = col;
+        }
+    }
+
+    fn finish_selection(&mut self) {
+        self.selecting = false;
+        if let Some(selection) = self.selection
+            && selection.anchor_line == selection.focus_line
+            && selection.anchor_col == selection.focus_col
+        {
+            self.selection = None;
+        }
+    }
+
+    fn selection_bounds(&self) -> Option<((usize, usize), (usize, usize))> {
+        let selection = self.selection?;
+        let anchor = (selection.anchor_line, selection.anchor_col);
+        let focus = (selection.focus_line, selection.focus_col);
+        if anchor <= focus {
+            Some((anchor, focus))
+        } else {
+            Some((focus, anchor))
+        }
+    }
+
+    fn selection_cols(&self, line: usize) -> Option<(usize, usize)> {
+        let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
+        if line < start_line || line > end_line || self.cols == 0 {
+            return None;
+        }
+        let start = if line == start_line { start_col } else { 0 }.min(self.cols.saturating_sub(1));
+        let end = if line == end_line {
+            end_col
+        } else {
+            self.cols.saturating_sub(1)
+        }
+        .min(self.cols.saturating_sub(1));
+        Some((start, end))
+    }
+
+    fn line_cells(&self, line: usize) -> Option<&[Cell]> {
+        if self.using_alt {
+            return self.alt_screen.get(line).map(Vec::as_slice);
+        }
+        if line < self.scrollback.len() {
+            return self.scrollback.get(line).map(Vec::as_slice);
+        }
+        self.main_screen
+            .get(line.saturating_sub(self.scrollback.len()))
+            .map(Vec::as_slice)
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
+        let mut lines = Vec::new();
+        for line in start_line..=end_line {
+            let Some(cells) = self.line_cells(line) else {
+                continue;
+            };
+            let start = if line == start_line { start_col } else { 0 };
+            let end = if line == end_line {
+                end_col
+            } else {
+                cells.len().saturating_sub(1)
+            };
+            let mut text = String::new();
+            for cell in cells
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start).saturating_add(1))
+            {
+                if cell.ch != '\0' {
+                    text.push(cell.ch);
+                }
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        let joined = lines.join("\n");
+        (!joined.is_empty()).then_some(joined)
     }
 
     pub fn plain_text(&self) -> String {
@@ -433,6 +562,7 @@ impl TerminalEmulator {
         self.mouse_sgr = false;
         self.view_offset = 0;
         self.scrollback.clear();
+        self.clear_selection();
     }
 
     fn save_cursor(&mut self) {
@@ -725,6 +855,7 @@ impl TerminalEmulator {
     }
 
     fn switch_alt(&mut self, enable: bool, save_cursor: bool) {
+        self.clear_selection();
         if enable && !self.using_alt {
             if save_cursor {
                 self.alt_saved_cursor = (self.cursor_x, self.cursor_y);
@@ -1605,9 +1736,22 @@ impl TerminalPanel {
         }
         if let Ok(mut state) = self.state.lock() {
             state.reset_view();
+            state.clear_selection();
         }
         if let Ok(input) = self.input.lock() {
             input.write(bytes);
+        }
+    }
+
+    /// Return selected text if any, otherwise the visible/scrollback screen.
+    pub fn copy_text(&self) -> (String, bool) {
+        let Ok(state) = self.state.lock() else {
+            return (String::new(), false);
+        };
+        if let Some(selected) = state.selected_text() {
+            (selected, true)
+        } else {
+            (state.plain_text(), false)
         }
     }
 
@@ -1654,15 +1798,49 @@ impl TerminalPanel {
     }
 
     pub fn handle_mouse(&self, m: MouseEvent, content: Rect) -> bool {
-        let (mode, sgr) = match self.state.lock() {
-            Ok(state) => (state.mouse_mode(), state.mouse_sgr()),
-            Err(_) => return false,
-        };
-        if mode == 0 || content.is_empty() {
+        if content.is_empty() {
             return false;
         }
-        let col = m.x.saturating_sub(content.x).saturating_add(1);
-        let row = m.y.saturating_sub(content.y).saturating_add(1);
+        let local_col = m.x.saturating_sub(content.x) as usize;
+        let local_row = m.y.saturating_sub(content.y) as usize;
+        let (reporting, mode, sgr) = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let reporting = state.mouse_reporting() && !m.shift;
+            if state.selecting || !reporting {
+                match m.kind {
+                    MouseKind::Down(MouseButton::Left) => {
+                        let (line, col) = state.selection_position(local_row, local_col);
+                        state.begin_selection(line, col);
+                        return true;
+                    }
+                    MouseKind::Drag(MouseButton::Left) => {
+                        if state.selecting {
+                            let (line, col) = state.selection_position(local_row, local_col);
+                            state.update_selection(line, col);
+                            return true;
+                        }
+                    }
+                    MouseKind::Up(MouseButton::Left) if state.selecting => {
+                        let (line, col) = state.selection_position(local_row, local_col);
+                        state.update_selection(line, col);
+                        state.finish_selection();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if !reporting {
+                return false;
+            }
+            (reporting, state.mouse_mode(), state.mouse_sgr())
+        };
+        if !reporting {
+            return false;
+        }
+        let col = local_col.saturating_add(1) as u16;
+        let row = local_row.saturating_add(1) as u16;
         let (button, press) = match m.kind {
             MouseKind::Down(MouseButton::Left) => (0u8, true),
             MouseKind::Down(MouseButton::Middle) => (1u8, true),
@@ -1736,25 +1914,27 @@ impl TerminalPanel {
         let emu_cols = state.cols;
         let view_offset = state.view_offset.min(state.scrollback.len());
         let scrollback_len = state.scrollback.len();
+        let start_virtual = if state.using_alt {
+            0
+        } else {
+            scrollback_len + emu_rows.saturating_sub(rows).saturating_sub(view_offset)
+        };
         for screen_row in 0..rows {
             if screen_row >= emu_rows {
                 break;
             }
-            let line: Option<&Vec<Cell>> = if view_offset == 0 || state.using_alt {
+            let virtual_line = start_virtual + screen_row;
+            let line: Option<&Vec<Cell>> = if state.using_alt {
                 state.active_screen().get(screen_row)
+            } else if virtual_line < scrollback_len {
+                state.scrollback.get(virtual_line)
             } else {
-                let start =
-                    scrollback_len + emu_rows.saturating_sub(rows).saturating_sub(view_offset);
-                let index = start + screen_row;
-                if index < scrollback_len {
-                    state.scrollback.get(index)
-                } else {
-                    state.active_screen().get(index - scrollback_len)
-                }
+                state.active_screen().get(virtual_line - scrollback_len)
             };
             let Some(line) = line else {
                 continue;
             };
+            let selected_cols = state.selection_cols(virtual_line);
             let y = rect.y + screen_row as u16;
             let mut col = 0usize;
             let mut run = String::new();
@@ -1771,7 +1951,14 @@ impl TerminalPanel {
                     col += 1;
                     continue;
                 }
-                let style = terminal_cell_style(cell.style);
+                let mut style = terminal_cell_style(cell.style);
+                if let Some((sel_start, sel_end)) = selected_cols
+                    && col >= sel_start
+                    && col <= sel_end
+                {
+                    style.fg = palette.strong;
+                    style.bg = palette.accent_bg;
+                }
                 if run_style != Some(style) {
                     if let Some(prev) = run_style.take() {
                         flush(view, run_start, &run, prev);
@@ -2038,6 +2225,19 @@ mod tests {
         assert_eq!(emu.view_offset, 1);
         emu.reset_view();
         assert_eq!(emu.view_offset, 0);
+    }
+
+    #[test]
+    fn emulator_extracts_selected_text_and_clears_on_click() {
+        let mut emu = TerminalEmulator::new(10, 4);
+        emu.feed(b"hello\r\nworld");
+        emu.begin_selection(0, 1);
+        emu.update_selection(1, 2);
+        emu.finish_selection();
+        assert_eq!(emu.selected_text().as_deref(), Some("ello\nwor"));
+        emu.begin_selection(3, 4);
+        emu.finish_selection();
+        assert_eq!(emu.selected_text(), None);
     }
 
     #[test]
