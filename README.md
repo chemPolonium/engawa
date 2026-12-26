@@ -202,3 +202,6 @@ UI 绘制测试使用 `canvat::Buffer` 离屏渲染，不需要打开真实窗�
 - 编辑器与 REPL 的 `LogicalBuffer` 自绘光标暂未接入 Canvat 的 IME 组合文本绘制
   （`Event::Composition` 目前忽略）。
 - 依赖本地同级 Canvat 路径；发布前可改为固定 git rev 或 crates.io 版本。
+- 体积主要来自 `steel-core` Scheme 编译器/VM/数值库与内嵌 prelude；`canvat` 仅约
+  200 KiB 代码。`[profile.release]` 已启用 `opt-level = "z"`、thin LTO、单 codegen
+  unit、panic=abort 与 strip，可把 exe 从约 8.3 MB 压到约 3.4 MB。
