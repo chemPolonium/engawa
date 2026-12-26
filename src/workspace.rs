@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use canvat::{Rect, text_width};
+use canvat::{Rect, RepaintHandle, text_width};
 
 use crate::buffer::LogicalBuffer;
 use crate::commands::InvocationContext;
@@ -16,6 +16,7 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{DirectoryPanel, EditorPanel, OutputPanel, ReplPanel, SearchPanel, TasksPanel};
+use crate::terminal::TerminalPanel;
 
 #[allow(clippy::large_enum_variant)]
 pub enum PanelContent {
@@ -25,6 +26,7 @@ pub enum PanelContent {
     Tasks(TasksPanel),
     Search(SearchPanel),
     Output(OutputPanel),
+    Terminal(TerminalPanel),
 }
 
 impl PanelContent {
@@ -36,6 +38,7 @@ impl PanelContent {
             PanelContent::Tasks(_) => "tasks",
             PanelContent::Search(_) => "search",
             PanelContent::Output(_) => "output",
+            PanelContent::Terminal(_) => "terminal",
         }
     }
 
@@ -75,6 +78,7 @@ impl Panel {
             PanelContent::Tasks(_) => "Tasks".into(),
             PanelContent::Search(s) => format!("Search {}", s.root.display()),
             PanelContent::Output(output) => format!("Out {}", output.title),
+            PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
         }
     }
 
@@ -88,6 +92,7 @@ impl Panel {
             PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
             PanelContent::Editor(ed) => ed.path.as_ref().map(|p| p.display().to_string()),
             PanelContent::Search(s) => Some(s.root.display().to_string()),
+            PanelContent::Terminal(t) => Some(t.cwd().display().to_string()),
             _ => None,
         }
     }
@@ -100,6 +105,7 @@ impl Panel {
             "tasks" => "clear close",
             "search" => "find close",
             "output" => "close",
+            "terminal" => "clear close",
             _ => "close",
         }
     }
@@ -116,7 +122,7 @@ impl Column {
     fn new(id: ColumnId) -> Self {
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
-        command.set_text("dir edit repl tasks find colleft colright close");
+        command.set_text("dir edit repl tasks find term colleft colright close");
         Self {
             id,
             weight: 1.0,
@@ -205,7 +211,7 @@ impl Workspace {
         let start_dir = start_dir.as_ref().to_path_buf();
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
-        global_command.set_text("col dir edit repl tasks find run hash cmp");
+        global_command.set_text("col dir edit repl tasks find run hash cmp term");
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),
@@ -397,6 +403,17 @@ impl Workspace {
         text: String,
     ) -> PanelId {
         self.add_panel(column, PanelContent::Output(OutputPanel::new(title, text)))
+    }
+
+    pub fn add_terminal_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        command_line: Option<String>,
+        cwd: Option<PathBuf>,
+        repaint: Option<RepaintHandle>,
+    ) -> Result<PanelId, String> {
+        let terminal = TerminalPanel::spawn(command_line, cwd, 80, 24, repaint)?;
+        Ok(self.add_panel(column, PanelContent::Terminal(terminal)))
     }
 
     pub fn remove_panel(&mut self, id: PanelId) -> Option<Panel> {
@@ -706,6 +723,10 @@ impl Workspace {
                     PanelContent::Output(output) => {
                         (output.buffer.text().to_string(), output.title.clone())
                     }
+                    PanelContent::Terminal(terminal) => (
+                        terminal.cwd().display().to_string(),
+                        terminal.command_line().to_string(),
+                    ),
                     _ => (String::new(), String::new()),
                 };
                 lines.push(format!(
@@ -722,6 +743,10 @@ impl Workspace {
     }
 
     pub fn restore_persistence(&mut self, data: &str) -> bool {
+        self.restore_persistence_with(data, None)
+    }
+
+    pub fn restore_persistence_with(&mut self, data: &str, repaint: Option<RepaintHandle>) -> bool {
         let mut lines = data.lines();
         if lines.next() != Some("engawa-layout-v1") {
             return false;
@@ -810,6 +835,22 @@ impl Workspace {
                             PanelContent::Search(search)
                         }
                         "output" => PanelContent::Output(OutputPanel::new(second, first)),
+                        "terminal" => {
+                            let command = if second.trim().is_empty() {
+                                None
+                            } else {
+                                Some(second)
+                            };
+                            let cwd = if first.trim().is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(first))
+                            };
+                            match TerminalPanel::spawn(command, cwd, 80, 24, repaint.clone()) {
+                                Ok(terminal) => PanelContent::Terminal(terminal),
+                                Err(_) => continue,
+                            }
+                        }
                         _ => continue,
                     };
                     let mut command = LogicalBuffer::editable(true);

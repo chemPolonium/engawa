@@ -353,6 +353,7 @@ fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
     action!("cmp");
     action!("paste");
     action!("run");
+    action!("term");
     action!("colleft");
     action!("colright");
 
@@ -667,6 +668,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "cmp",
     "paste",
     "run",
+    "term",
     "colleft",
     "colright",
     "context",

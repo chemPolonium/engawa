@@ -12,8 +12,9 @@ cargo run --release
 
 - 窗口使用 Canvat 的无边框模式（`WindowConfig::borderless(true)`，集成式窗口控件）。
 - 配色固定使用 Canvat 的 `Theme::orange()`（Orange / Claude 暖纸色主题）。
-- 窗口/任务栏图标使用仓库中的 `Engawa.ico`（通过 `WindowConfig::icon_path` 加载；
-  优先查找可执行文件旁边的 `Engawa.ico`，否则回退到源码目录）。
+- 窗口/任务栏图标在构建时由 `build.rs` 调用 Windows SDK 的 `rc.exe` 将 `Engawa.ico`
+  编译为资源并链接进 exe，运行时通过 `WindowConfig::icon_resource(1)` 加载；不再依赖
+  可执行文件旁边的 `.ico` 文件。
 - 依赖本地同级的 Canvat 源码（`../canvat`）以及纯 Rust 的 R7RS Scheme 实现
   `steel-core` 0.8.3。
 
@@ -55,6 +56,10 @@ cargo run --release
   关闭；也支持鼠标点击候选项。
 - **编辑新缓冲区**：`edit` 直接在当前列打开一个空白的 untitled 编辑器面板，不再询问
   文件路径；`save` 或 `Ctrl+S` 对 untitled 缓冲区会弹出保存路径提示。
+- **终端协议面板**：`term` 在 Windows 上通过 ConPTY 启动真实终端程序（默认 `cmd.exe`），
+  内建 VT/ANSI 模拟器支持光标移动、擦除、SGR 颜色、滚动区域、回滚缓冲、备用屏幕、
+  OSC 标题、DA/DSR 应答、应用方向键、bracketed paste 与基础鼠标上报；可直接运行
+  `vim`/`nvim`、`less`、`htop` 等基于终端协议的工具。
 - **IPC / 插件边界**：`src/ipc.rs` 定义请求/响应（列面板、创建/关闭面板、读写缓冲区、
   注册可点击区域、调用命令）与事件队列；`EngawaApp::handle_ipc_request` /
   `drain_ipc_events` 是传输无关的接入点。
@@ -83,19 +88,24 @@ cargo run --release
 | REPL `↑/↓` | 输入历史（补全弹出时移动候选） |
 | REPL `Tab` / `Ctrl+Space` | 打开补全；补全打开时 `Tab` 接受当前候选项 |
 | REPL `Ctrl+L` | 清空输出 |
+| 终端面板输入 | 键盘输入直通 PTY；`Shift`/`Ctrl`/`Alt` 组合键、方向键、功能键按终端序列编码 |
+| 终端 `Ctrl+Shift+C` | 复制终端屏幕文本到系统剪贴板 |
+| 终端 `Ctrl+Shift+W` / `Ctrl+Shift+Q` | 关闭终端面板 / 退出应用（避免抢占终端的 `Ctrl+W`/`Ctrl+Q`） |
+| 终端滚轮 | 未开启鼠标上报时滚动回滚缓冲；开启后发送鼠标滚轮序列 |
 
 ### 默认命令栏
 
 为了适配窄列，命令名保持简短。默认内容为：
 
-- 全局：`col dir edit repl tasks find run hash cmp`
-- 列：`dir edit repl tasks find colleft colright close`
+- 全局：`col dir edit repl tasks find run hash cmp term`
+- 列：`dir edit repl tasks find term colleft colright close`
 - 目录面板：`up cp mv rm ren bren mkdir touch ls paste`
 - 编辑器面板：`save close`
 - REPL 面板：`stop clear close`
 - 任务面板：`clear close`
 - 搜索面板：`find close`
 - 输出面板：`close`
+- 终端面板：`clear close`
 
 全部内置命令均可自行编辑进任意命令栏（不区分大小写以外的形式限制，只支持函数名）：
 
@@ -126,6 +136,7 @@ cargo run --release
 | `paste` | 把内部文件剪贴板粘贴到当前目录面板（剪切时移动） |
 | `run` | 提示输入命令并用系统 shell 在后台运行，输出进入输出面板 |
 | `colleft` / `colright` | 把当前列向左/右移动一位 |
+| `term` | 在当前列打开终端协议面板（Windows ConPTY，默认启动 `cmd.exe`） |
 
 `cp`/`mv` 默认填入另一个目录面板路径（若存在）；目标文件已存在时弹出覆盖确认，
 可选择全部覆盖、跳过已存在文件（逐文件跳过，继续复制其余文件）或取消。
@@ -148,7 +159,7 @@ UI 线程从不执行 Scheme 代码；Scheme 调用宿主 API 时通过请求/�
 ```
 ls up open cp mv rm ren bren mkdir touch save close
 col dir edit repl tasks find hidden sort filter clear stop
-hash cmp paste run colleft colright
+hash cmp paste run term colleft colright
 ```
 
 带参数的内置过程：
@@ -196,8 +207,10 @@ hash cmp paste run colleft colright
 | `src/fs_ops.rs` | 同步文件原语：冲突检查、分块复制进度、取消/暂停、递归复制/删除、哈希、比较、递归搜索、目录列举 |
 | `src/tasks.rs` | 后台任务队列：最大并发 2 的排队调度、复制/移动/删除/哈希/比较/搜索/外部进程任务、进度、取消、暂停/恢复 |
 | `src/ipc.rs` | 传输无关的 IPC/插件请求、响应与事件类型 |
+| `src/terminal.rs` | Windows ConPTY PTY 后端、VT/ANSI 终端模拟器、键盘/粘贴/鼠标输入编码与终端面板 |
 | `src/scheme.rs` | Steel Scheme 工作线程、宿主请求桥、内置过程注册、中断与已定义过程枚举 |
 | `src/app.rs` | Canvat `App`：事件路由、命令栏编辑/使用状态、提示与确认模态框、拖动预览、文件剪贴板与拖放、IME、布局持久化、IPC 处理、绘制与模态框 |
+| `build.rs` | 构建时调用 `rc.exe` 将 `Engawa.ico` 编译并链接为 exe 图标资源 |
 
 ### 关键技术选择
 
@@ -242,6 +255,10 @@ UI 绘制测试使用 `canvat::Buffer` 离屏渲染，不需要打开真实窗�
 - 搜索面板结果与任务列表状态不随工作空间布局持久化；输出面板文本会随布局保存，过大的外部命令输出可能让状态文件变长。
 - 目录面板一次同步读取整个目录；超大目录首次列目录可能短暂停顿。
 - 目录/Explorer 拖放复制当前只做复制，移动请使用文件剪贴板剪切+粘贴或 `mv`/`paste`。
+- 终端协议后端目前仅实现 Windows ConPTY；Unix 伪终端尚未接入。VT 模拟器覆盖常见
+  CLI/TUI 所需子集，尚未支持终端文本选区、OSC 52 剪贴板、六宫格/Kitty 图形协议。
+- 终端面板采用网格原生渲染而非 `LogicalBuffer`；其进程在关闭面板时终止，布局恢复会
+  重新启动记录的终端命令。
 - 依赖本地同级 Canvat 路径；发布前可改为固定 git rev 或 crates.io 版本。
 - 体积主要来自 `steel-core` Scheme 编译器/VM/数值库与内嵌 prelude；`canvat` 仅约
   200 KiB 代码。当前接受默认 release 配置形成的大约 8 MB 体积，不额外定制体积优化。

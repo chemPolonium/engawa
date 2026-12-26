@@ -10,6 +10,7 @@ pub mod layout;
 pub mod panels;
 pub mod scheme;
 pub mod tasks;
+pub mod terminal;
 pub mod workspace;
 
 pub use app::{CommandMode, EngawaApp};

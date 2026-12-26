@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use canvat::{
     App, Context, Event, Key, KeyEvent, Line, MouseButton, MouseEvent, MouseKind, PointerShape,
-    Rect, Style, Theme, View, text_width,
+    Rect, RepaintHandle, Style, Theme, View, text_width,
 };
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
@@ -18,6 +18,7 @@ use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
 use crate::tasks::{TaskKind, TaskManager, TaskStatus};
+use crate::terminal::default_shell_command;
 use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
 
 #[derive(Clone)]
@@ -192,6 +193,7 @@ pub struct EngawaApp {
     quit_requested: bool,
     repl_env: Vec<String>,
     repl_completion: Option<ReplCompletion>,
+    repaint: Option<RepaintHandle>,
 }
 
 impl Default for EngawaApp {
@@ -231,6 +233,7 @@ impl EngawaApp {
             quit_requested: false,
             repl_env,
             repl_completion: None,
+            repaint: None,
         }
     }
 
@@ -1136,6 +1139,10 @@ impl EngawaApp {
                             search.rebuild();
                             message = "Search results cleared";
                         }
+                        PanelContent::Terminal(terminal) => {
+                            terminal.clear();
+                            message = "Terminal cleared";
+                        }
                         PanelContent::Editor(_) | PanelContent::Output(_) => {
                             return Err("clear is not available in this panel".into());
                         }
@@ -1235,6 +1242,35 @@ impl EngawaApp {
                     _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 };
                 self.open_prompt("Command:", "", PromptPurpose::RunCommand { cwd });
+            }
+            "term" => {
+                let target = self
+                    .target_column_for_context(context)
+                    .ok_or_else(|| "no target column".to_string())?;
+                let cwd = match context {
+                    InvocationContext::Panel {
+                        path: Some(path), ..
+                    } => {
+                        let path = PathBuf::from(path);
+                        if path.is_dir() {
+                            path
+                        } else {
+                            path.parent().map(Path::to_path_buf).unwrap_or_else(|| {
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                            })
+                        }
+                    }
+                    _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                };
+                let id = self
+                    .workspace
+                    .add_terminal_panel(Some(target), None, Some(cwd), self.repaint.clone())
+                    .map_err(|err| format!("open terminal: {err}"))?;
+                self.workspace.focus_panel = Some(id);
+                self.workspace.active_column = Some(target);
+                self.workspace.focus_command = None;
+                self.repl_completion = None;
+                self.set_status(format!("Opened terminal ({})", default_shell_command()));
             }
             "colleft" | "colright" => {
                 let col = self
@@ -2119,6 +2155,57 @@ impl EngawaApp {
             self.drag = Some(drag);
             return;
         }
+        if self.workspace.focus_command.is_none()
+            && let Some(pid) = self.workspace.focus_panel
+            && matches!(
+                self.workspace.panel(pid).map(|p| &p.content),
+                Some(PanelContent::Terminal(_))
+            )
+        {
+            self.repl_completion = None;
+            if key.ctrl && key.shift && key.is_ctrl('c') {
+                let text = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::Terminal(terminal) => Some(terminal.plain_text()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                ctx.set_clipboard(text);
+                self.set_status("Copied terminal screen");
+                return;
+            }
+            if key.ctrl && key.shift && key.is_ctrl('w') {
+                self.request_close_panel(pid);
+                return;
+            }
+            if key.ctrl && key.shift && key.is_ctrl('q') {
+                let dirty = self
+                    .workspace
+                    .columns
+                    .iter()
+                    .flat_map(|c| c.panels.iter())
+                    .any(|p| matches!(&p.content, PanelContent::Editor(ed) if ed.is_dirty()));
+                if dirty {
+                    self.modal = Some(Modal::Confirm {
+                        title: "Unsaved changes".into(),
+                        message: "There are editors with unsaved changes. Quit anyway?".into(),
+                        purpose: ConfirmPurpose::CloseApp,
+                        allow_skip: false,
+                    });
+                } else {
+                    ctx.quit();
+                }
+                return;
+            }
+            if let Some(panel) = self.workspace.panel_mut(pid)
+                && let PanelContent::Terminal(terminal) = &mut panel.content
+            {
+                terminal.handle_key(key);
+            }
+            return;
+        }
         if key.ctrl && !key.alt && key.is_ctrl('q') {
             let dirty = self
                 .workspace
@@ -2368,6 +2455,7 @@ impl EngawaApp {
                     }
                     _ => {}
                 },
+                PanelContent::Terminal(_) => {}
             }
         }
         if close_repl_completion {
@@ -2472,6 +2560,19 @@ impl EngawaApp {
         }
         if self.drag.is_some() {
             self.handle_drag_mouse(ctx, m);
+            return;
+        }
+        let layout = self.layout(ctx);
+        if !matches!(
+            m.kind,
+            MouseKind::Down(MouseButton::Left) | MouseKind::ScrollUp | MouseKind::ScrollDown
+        ) && let Some(pid) = self.workspace.focus_panel
+            && let Some(geom) = layout.panel(pid)
+            && let Some(panel) = self.workspace.panel_mut(pid)
+            && let PanelContent::Terminal(terminal) = &mut panel.content
+            && terminal.mouse_reporting()
+        {
+            terminal.handle_mouse(m, geom.content);
             return;
         }
         if self.file_drag.is_some() || self.pending_file_drag.is_some() {
@@ -2636,6 +2737,9 @@ impl EngawaApp {
                                 ed.path.as_ref().map(|path| path.display().to_string())
                             }
                             PanelContent::Search(search) => Some(search.root.display().to_string()),
+                            PanelContent::Terminal(terminal) => {
+                                Some(terminal.cwd().display().to_string())
+                            }
                             _ => None,
                         };
                         PanelInfo {
@@ -2682,6 +2786,15 @@ impl EngawaApp {
                         title.unwrap_or_else(|| "output".into()),
                         path.unwrap_or_default(),
                     ),
+                    "terminal" => match self.workspace.add_terminal_panel(
+                        column,
+                        path,
+                        None,
+                        self.repaint.clone(),
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => return IpcResponse::Err(err),
+                    },
                     other => return IpcResponse::Err(format!("unknown panel kind: {other}")),
                 };
                 IpcResponse::Ok(IpcValue::PanelIds(vec![id.0]))
@@ -2694,12 +2807,31 @@ impl EngawaApp {
                 self.workspace.remove_panel(id);
                 IpcResponse::Ok(IpcValue::Void)
             }
-            IpcRequest::ReadBuffer { panel } => match self.ipc_panel_buffer(PanelId(panel)) {
-                Some(buffer) => IpcResponse::Ok(IpcValue::Text(buffer.text().to_string())),
-                None => IpcResponse::Err(format!("panel has no readable buffer: {panel}")),
-            },
+            IpcRequest::ReadBuffer { panel } => {
+                if let Some(panel_ref) = self.workspace.panel(PanelId(panel))
+                    && let PanelContent::Terminal(terminal) = &panel_ref.content
+                {
+                    return IpcResponse::Ok(IpcValue::Text(terminal.plain_text()));
+                }
+                match self.ipc_panel_buffer(PanelId(panel)) {
+                    Some(buffer) => IpcResponse::Ok(IpcValue::Text(buffer.text().to_string())),
+                    None => IpcResponse::Err(format!("panel has no readable buffer: {panel}")),
+                }
+            }
             IpcRequest::WriteBuffer { panel, text } => {
                 let id = PanelId(panel);
+                if self
+                    .workspace
+                    .panel(id)
+                    .is_some_and(|panel| matches!(panel.content, PanelContent::Terminal(_)))
+                {
+                    if let Some(panel) = self.workspace.panel_mut(id)
+                        && let PanelContent::Terminal(terminal) = &mut panel.content
+                    {
+                        terminal.paste(&text);
+                    }
+                    return IpcResponse::Ok(IpcValue::Void);
+                }
                 let Some(panel_ref) = self.workspace.panel_mut(id) else {
                     return IpcResponse::Err(format!("panel not found: {panel}"));
                 };
@@ -2773,6 +2905,7 @@ impl EngawaApp {
             PanelContent::Tasks(tasks) => Some(&tasks.buffer),
             PanelContent::Search(search) => Some(&search.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
+            PanelContent::Terminal(_) => None,
         }
     }
 
@@ -2785,6 +2918,7 @@ impl EngawaApp {
             PanelContent::Tasks(tasks) => Some(&mut tasks.buffer),
             PanelContent::Search(search) => Some(&mut search.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
+            PanelContent::Terminal(_) => None,
         }
     }
 
@@ -2908,7 +3042,7 @@ impl EngawaApp {
                 PanelContent::Tasks(tasks) => tasks.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Search(search) => search.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
-                PanelContent::Repl(_) => None,
+                PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
             if matches!(
                 hotspot,
@@ -2926,6 +3060,7 @@ impl EngawaApp {
             let editable = match &panel.content {
                 PanelContent::Editor(_) => true,
                 PanelContent::Repl(_) => m.y == geom.content.bottom().saturating_sub(1),
+                PanelContent::Terminal(_) => true,
                 _ => false,
             };
             if editable {
@@ -2958,6 +3093,13 @@ impl EngawaApp {
                 }
                 PanelContent::Output(output) => {
                     output.buffer.scroll_by(delta);
+                }
+                PanelContent::Terminal(terminal) => {
+                    if terminal.mouse_reporting() {
+                        terminal.handle_mouse(m, geom.content);
+                    } else {
+                        terminal.scroll(delta);
+                    }
                 }
             }
         }
@@ -3102,6 +3244,9 @@ impl EngawaApp {
                     {
                         ipc_region = Some(command);
                     }
+                }
+                PanelContent::Terminal(terminal) => {
+                    let _ = terminal.handle_mouse(m, geom.content);
                 }
             }
         }
@@ -3358,6 +3503,18 @@ impl EngawaApp {
         let Some(pid) = self.workspace.focus_panel else {
             return;
         };
+        if matches!(
+            self.workspace.panel(pid).map(|p| &p.content),
+            Some(PanelContent::Terminal(_))
+        ) {
+            if let Some(panel) = self.workspace.panel_mut(pid)
+                && let PanelContent::Terminal(terminal) = &mut panel.content
+            {
+                terminal.paste(&text);
+            }
+            self.ticks = ctx.ticks;
+            return;
+        }
         if matches!(
             self.workspace.panel(pid).map(|p| &p.content),
             Some(PanelContent::Directory(_))
@@ -3788,12 +3945,15 @@ impl App for EngawaApp {
         self.ticks = ctx.ticks;
         if !self.initialized {
             let handle = ctx.repaint_handle();
+            self.repaint = Some(handle.clone());
             self.scheme.set_repaint_handle(handle.clone());
             self.tasks.set_repaint_handle(handle);
             self.initialized = true;
             if let Some(encoded) = ctx.state_value("layout").map(str::to_owned)
                 && let Some(data) = crate::workspace::hex_decode(&encoded)
-                && self.workspace.restore_persistence(&data)
+                && self
+                    .workspace
+                    .restore_persistence_with(&data, self.repaint.clone())
             {
                 self.last_saved_layout = Some(data);
             }
@@ -4066,6 +4226,15 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::Terminal(terminal) => {
+                        terminal.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            focused && self.modal.is_none(),
+                            self.ticks,
+                        );
+                    }
                 }
                 if self
                     .file_drag
@@ -4239,7 +4408,15 @@ mod tests {
             }
         }
         // Also check every panel kind default bar text.
-        for kind in ["directory", "editor", "repl", "tasks", "search", "output"] {
+        for kind in [
+            "directory",
+            "editor",
+            "repl",
+            "tasks",
+            "search",
+            "output",
+            "terminal",
+        ] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
                 "directory" => "up cp mv rm ren bren mkdir touch ls paste",
@@ -4247,6 +4424,7 @@ mod tests {
                 "repl" => "stop clear close",
                 "tasks" => "clear close",
                 "search" => "find close",
+                "terminal" => "clear close",
                 _ => "close",
             };
             buf.set_text(default);
@@ -4672,6 +4850,21 @@ mod tests {
         let (rect, rows, _) = repl_completion_layout(content, comp.items.len(), 0).unwrap();
         assert_eq!(rows, 6);
         assert_eq!(rect.bottom(), content.bottom() - 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn term_action_opens_terminal_panel() {
+        let mut app = EngawaApp::new();
+        app.execute_action("term", &InvocationContext::Global)
+            .unwrap();
+        let focused = app.workspace.focus_panel.expect("terminal focused");
+        assert!(matches!(
+            app.workspace.panel(focused).map(|panel| &panel.content),
+            Some(PanelContent::Terminal(_))
+        ));
+        let text = app.handle_ipc_request(IpcRequest::ReadBuffer { panel: focused.0 });
+        assert!(matches!(text, IpcResponse::Ok(IpcValue::Text(_))));
     }
 
     #[test]
