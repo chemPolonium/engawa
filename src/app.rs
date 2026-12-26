@@ -2967,7 +2967,7 @@ mod tests {
         for kind in ["directory", "editor", "repl", "tasks", "search"] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
-                "directory" => "cp mv rm ren mkdir touch ls",
+                "directory" => "up cp mv rm ren mkdir touch ls",
                 "editor" => "save close",
                 "repl" => "stop clear close",
                 "tasks" => "clear close",

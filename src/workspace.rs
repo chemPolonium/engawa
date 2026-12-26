@@ -91,7 +91,7 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "cp mv rm ren mkdir touch ls",
+            "directory" => "up cp mv rm ren mkdir touch ls",
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
