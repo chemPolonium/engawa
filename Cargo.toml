@@ -6,9 +6,3 @@ edition = "2024"
 [dependencies]
 canvat = { path = "../canvat" }
 steel-core = "0.8.3"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = true
