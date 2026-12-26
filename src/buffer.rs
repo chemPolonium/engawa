@@ -40,6 +40,8 @@ pub enum HotspotAction {
     Command { name: String },
     DirectoryRow(usize),
     TaskAction { id: u64, action: TaskHotspot },
+    SearchResult(String),
+    IpcRegion { command: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +91,7 @@ pub struct LogicalBuffer {
     decorations: Vec<Decoration>,
     selected_rows: BTreeSet<usize>,
     pub cursor_row: Option<usize>,
+    composition: String,
     view_row: usize,
     view_col: usize,
     scroll_to_cursor: bool,
@@ -114,6 +117,7 @@ impl LogicalBuffer {
             decorations: Vec::new(),
             selected_rows: BTreeSet::new(),
             cursor_row: None,
+            composition: String::new(),
             view_row: 0,
             view_col: 0,
             scroll_to_cursor: false,
@@ -139,6 +143,7 @@ impl LogicalBuffer {
             decorations: Vec::new(),
             selected_rows: BTreeSet::new(),
             cursor_row: None,
+            composition: String::new(),
             view_row: 0,
             view_col: 0,
             scroll_to_cursor: true,
@@ -177,6 +182,7 @@ impl LogicalBuffer {
         self.decorations.clear();
         self.selected_rows.clear();
         self.cursor_row = None;
+        self.composition.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.view_row = 0;
@@ -393,10 +399,31 @@ impl LogicalBuffer {
         self.decorations = decorations;
     }
 
+    pub fn add_hotspot(&mut self, hotspot: BufferHotspot) {
+        self.hotspots.push(hotspot);
+    }
+
     pub fn clear_annotations(&mut self) {
         self.spans.clear();
         self.hotspots.clear();
         self.decorations.clear();
+    }
+
+    pub fn set_composition(&mut self, text: impl Into<String>) {
+        self.composition = text.into();
+        self.scroll_to_cursor = true;
+    }
+
+    pub fn clear_composition(&mut self) {
+        self.composition.clear();
+    }
+
+    pub fn composition(&self) -> Option<&str> {
+        if self.composition.is_empty() {
+            None
+        } else {
+            Some(&self.composition)
+        }
     }
 
     pub fn set_selected_rows(&mut self, rows: BTreeSet<usize>) {
@@ -551,7 +578,9 @@ impl LogicalBuffer {
         let char_idx = pointer_char?;
         self.hotspots
             .iter()
-            .find(|h| char_idx >= h.start && char_idx < h.end && h.end <= line_end.max(line_start))
+            .find(|h| {
+                char_idx >= h.start && char_idx < h.end && h.end <= line_end.max(line_start) + 1
+            })
             .map(|h| h.action.clone())
     }
 
@@ -729,6 +758,13 @@ impl LogicalBuffer {
         let content_w = content.w;
         let view_col = self.view_col;
         let view_col_limit = view_col.saturating_add(content_w as usize);
+        let preedit_active = !self.readonly && focused && !self.composition.is_empty();
+        let preedit_width = if preedit_active {
+            canvat::text_width(&self.composition)
+        } else {
+            0
+        };
+        let cursor_char = self.cursor();
         for screen_row in 0..content.h {
             let line_idx = self.view_row + screen_row as usize;
             let Some(line) = lines.get(line_idx) else {
@@ -769,7 +805,10 @@ impl LogicalBuffer {
                 if usize::from(display_col) <= view_col {
                     continue;
                 }
-                let x = start_usize.saturating_sub(view_col) as u16;
+                let mut x = start_usize.saturating_sub(view_col) as u16;
+                if preedit_active && line_idx == cursor_line && char_idx >= cursor_char {
+                    x = x.saturating_add(preedit_width);
+                }
                 if run_style != Some(style)
                     || (!run_text.is_empty()
                         && run_x.saturating_add(canvat::text_width(&run_text)) != x)
@@ -829,32 +868,48 @@ impl LogicalBuffer {
             }
         }
 
-        // Edit cursor.
+        // Edit cursor and IME composition preedit.
         if !self.readonly && focused {
-            let elapsed = ticks.saturating_sub(self.last_activity_tick);
-            let visible = (elapsed / 6).is_multiple_of(2);
-            if visible
-                && cursor_line >= self.view_row
+            let cursor_screen = if cursor_line >= self.view_row
                 && cursor_line < self.view_row + content.h as usize
                 && usize::from(cursor_col) >= self.view_col
                 && usize::from(cursor_col) < self.view_col.saturating_add(content_w as usize)
             {
-                let cx = content.x + (usize::from(cursor_col) - self.view_col) as u16;
-                let cy = content.y + (cursor_line - self.view_row) as u16;
-                let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
-                let ranges = self.line_ranges();
-                let (line_start, _line_end) = ranges.get(cursor_line).copied().unwrap_or((0, 0));
-                let (_, cursor_char_col) = self.line_col_of_char(&ranges, self.cursor());
-                let line = self.line(cursor_line).unwrap_or("");
-                let glyph = line.chars().nth(cursor_char_col).unwrap_or(' ');
-                let mut buf = [0u8; 4];
-                let text = if glyph == '\n' {
-                    " "
+                Some((
+                    content.x + (usize::from(cursor_col) - self.view_col) as u16,
+                    content.y + (cursor_line - self.view_row) as u16,
+                ))
+            } else {
+                None
+            };
+            let elapsed = ticks.saturating_sub(self.last_activity_tick);
+            let visible = (elapsed / 6).is_multiple_of(2);
+            if let Some((cx, cy)) = cursor_screen {
+                if visible && self.composition.is_empty() {
+                    let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
+                    let ranges = self.line_ranges();
+                    let (_, cursor_char_col) = self.line_col_of_char(&ranges, self.cursor());
+                    let line = self.line(cursor_line).unwrap_or("");
+                    let glyph = line.chars().nth(cursor_char_col).unwrap_or(' ');
+                    let mut buf = [0u8; 4];
+                    let text = if glyph == '\n' {
+                        " "
+                    } else {
+                        glyph.encode_utf8(&mut buf)
+                    };
+                    view.print(cx, cy, text, cursor_style);
+                }
+                if !self.composition.is_empty() {
+                    let preedit_style = Style::new()
+                        .fg(palette.accent)
+                        .bg(palette.popup)
+                        .underline();
+                    view.print(cx, cy, &self.composition, preedit_style);
+                    let max_x = content.right().saturating_sub(1);
+                    view.set_ime_position(cx.saturating_add(preedit_width).min(max_x), cy);
                 } else {
-                    glyph.encode_utf8(&mut buf)
-                };
-                let _ = line_start;
-                view.print(cx, cy, text, cursor_style);
+                    view.set_ime_position(cx, cy);
+                }
             }
         }
 
@@ -882,6 +937,29 @@ impl LogicalBuffer {
 mod tests {
     use super::*;
     use canvat::{Buffer, Theme};
+
+    #[test]
+    fn composition_preedit_renders_inline_at_cursor() {
+        let mut buf = LogicalBuffer::editable(false);
+        buf.set_text("ab");
+        buf.set_cursor(1);
+        buf.set_composition("XY");
+        assert_eq!(buf.composition(), Some("XY"));
+        let mut screen = Buffer::new(20, 3);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 20, 2),
+            &Theme::orange().palette,
+            Color::hex(0xFFFFFF),
+            true,
+            0,
+        );
+        let row: String = (0..4).map(|x| screen.cell(x, 0).ch).collect();
+        assert_eq!(row, "aXYb", "composition should be previewed at cursor");
+        buf.clear_composition();
+        assert_eq!(buf.composition(), None);
+    }
 
     #[test]
     fn editing_insert_delete_selection_and_undo() {

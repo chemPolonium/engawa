@@ -387,6 +387,130 @@ pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareResult {
+    Identical { size: u64 },
+    Different { offset: u64 },
+}
+
+/// Stream a file while computing a stable FNV-1a 64-bit digest.
+pub fn hash_file_with_progress(
+    path: &Path,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64),
+) -> Result<String, FsError> {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut file = File::open(path).map_err(|_| FsError::NotFound(path.to_path_buf()))?;
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut hash = FNV_OFFSET;
+    let mut read_total = 0u64;
+    loop {
+        control.wait_if_paused()?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for byte in &buf[..n] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        read_total += n as u64;
+        progress(read_total);
+    }
+    Ok(format!("fnv1a64:{hash:016x}"))
+}
+
+/// Compare two files chunk by chunk, reporting the first differing byte offset.
+pub fn compare_files_with_progress(
+    left: &Path,
+    right: &Path,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64),
+) -> Result<CompareResult, FsError> {
+    let mut a = File::open(left).map_err(|_| FsError::NotFound(left.to_path_buf()))?;
+    let mut b = File::open(right).map_err(|_| FsError::NotFound(right.to_path_buf()))?;
+    let size_a = fs::metadata(left).map(|m| m.len()).unwrap_or(0);
+    let size_b = fs::metadata(right).map(|m| m.len()).unwrap_or(0);
+    let mut buf_a = vec![0u8; COPY_CHUNK];
+    let mut buf_b = vec![0u8; COPY_CHUNK];
+    let mut compared = 0u64;
+    loop {
+        control.wait_if_paused()?;
+        let n_a = read_up_to(&mut a, &mut buf_a)?;
+        let n_b = read_up_to(&mut b, &mut buf_b)?;
+        let n = n_a.min(n_b);
+        for index in 0..n {
+            if buf_a[index] != buf_b[index] {
+                return Ok(CompareResult::Different {
+                    offset: compared + index as u64,
+                });
+            }
+        }
+        compared += n as u64;
+        progress(compared);
+        if n_a == 0 || n_b == 0 {
+            if size_a == size_b && n_a == n_b {
+                return Ok(CompareResult::Identical { size: size_a });
+            }
+            return Ok(CompareResult::Different { offset: compared });
+        }
+        if n_a != n_b {
+            return Ok(CompareResult::Different { offset: compared });
+        }
+    }
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, FsError> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Recursively search file/directory names containing `pattern`
+/// (case-insensitive), reporting progress and honoring cancellation/pause.
+pub fn search_name_with_progress(
+    root: &Path,
+    pattern: &str,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64, u64, &[PathBuf]),
+) -> Result<Vec<PathBuf>, FsError> {
+    let needle = pattern.to_lowercase();
+    let mut results = Vec::new();
+    let mut scanned = 0u64;
+    let total = count_entries(root);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        control.wait_if_paused()?;
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            control.wait_if_paused()?;
+            scanned += 1;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !needle.is_empty() && name.to_lowercase().contains(&needle) {
+                results.push(path.clone());
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(path);
+            }
+            if scanned.is_multiple_of(32) {
+                progress(scanned, total, &results);
+            }
+        }
+    }
+    progress(scanned, total, &results);
+    Ok(results)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
     pub path: PathBuf,
@@ -488,6 +612,54 @@ mod tests {
         delete_path_with_progress(&dst, &control, &mut |n| removed = n).unwrap();
         assert!(removed >= 4);
         assert!(!dst.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hash_and_compare_detect_identical_and_different_files() {
+        let dir = temp_dir("hashcompare");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"hello").unwrap();
+        fs::write(&b, b"hello").unwrap();
+        fs::write(dir.join("c.txt"), b"hallo").unwrap();
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        let hash = hash_file_with_progress(&a, &control, &mut progress).unwrap();
+        assert_eq!(hash, "fnv1a64:a430d84680aabd0b");
+        assert_eq!(
+            compare_files_with_progress(&a, &b, &control, &mut progress).unwrap(),
+            CompareResult::Identical { size: 5 }
+        );
+        assert_eq!(
+            compare_files_with_progress(&a, &dir.join("c.txt"), &control, &mut progress).unwrap(),
+            CompareResult::Different { offset: 1 }
+        );
+        assert_eq!(
+            compare_files_with_progress(&a, &dir.join("larger.txt"), &control, &mut progress)
+                .unwrap_err(),
+            FsError::NotFound(dir.join("larger.txt"))
+        );
+        fs::write(dir.join("larger.txt"), b"hello!").unwrap();
+        assert_eq!(
+            compare_files_with_progress(&a, &dir.join("larger.txt"), &control, &mut progress)
+                .unwrap(),
+            CompareResult::Different { offset: 5 }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_name_recurses_and_reports_matches() {
+        let dir = temp_dir("search");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("find-me.txt"), b"a").unwrap();
+        fs::write(dir.join("sub/find-me-too.txt"), b"b").unwrap();
+        fs::write(dir.join("other.txt"), b"c").unwrap();
+        let control = TaskControl::new();
+        let results =
+            search_name_with_progress(&dir, "FIND-ME", &control, &mut |_, _, _| {}).unwrap();
+        assert_eq!(results.len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

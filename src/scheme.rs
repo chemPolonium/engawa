@@ -82,6 +82,17 @@ pub enum HostPayload {
     SelectedPaths {
         context: InvocationContext,
     },
+    HashPath {
+        path: String,
+    },
+    ComparePaths {
+        left: String,
+        right: String,
+    },
+    RunCommand {
+        command: String,
+        context: InvocationContext,
+    },
 }
 
 pub struct HostRequest {
@@ -334,6 +345,13 @@ fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
     action!("filter");
     action!("clear");
     action!("stop");
+    action!("bren");
+    action!("hash");
+    action!("cmp");
+    action!("paste");
+    action!("run");
+    action!("colleft");
+    action!("colright");
 
     {
         let bridge = Arc::clone(&bridge);
@@ -451,6 +469,31 @@ fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
                 other => Err(format!("unexpected host reply: {other:?}")),
             }
         });
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn("fs-hash", move |path: String| -> Result<i64, String> {
+            parse_int_reply(bridge.request(HostPayload::HashPath { path })?)
+        });
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "fs-compare",
+            move |left: String, right: String| -> Result<i64, String> {
+                parse_int_reply(bridge.request(HostPayload::ComparePaths { left, right })?)
+            },
+        );
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "run-command",
+            move |command: String| -> Result<i64, String> {
+                let context = bridge.current_context();
+                parse_int_reply(bridge.request(HostPayload::RunCommand { command, context })?)
+            },
+        );
     }
 
     // Route REPL output into the UI instead of the process console.
@@ -585,6 +628,13 @@ const BUILTIN_NAMES: &[&str] = &[
     "filter",
     "clear",
     "stop",
+    "bren",
+    "hash",
+    "cmp",
+    "paste",
+    "run",
+    "colleft",
+    "colright",
     "context",
     "notify",
     "open-path",
@@ -593,6 +643,9 @@ const BUILTIN_NAMES: &[&str] = &[
     "fs-move",
     "fs-move-overwrite",
     "fs-delete",
+    "fs-hash",
+    "fs-compare",
+    "run-command",
     "task-cancel",
     "task-status",
     "selected-paths",

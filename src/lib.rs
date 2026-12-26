@@ -5,6 +5,7 @@ pub mod app;
 pub mod buffer;
 pub mod commands;
 pub mod fs_ops;
+pub mod ipc;
 pub mod layout;
 pub mod panels;
 pub mod scheme;

@@ -4,7 +4,9 @@
 //! a task panel never cancels a task; tasks keep running and call the notifier
 //! to wake the UI when progress changes.
 
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,8 +14,9 @@ use std::time::{Duration, Instant};
 use canvat::RepaintHandle;
 
 use crate::fs_ops::{
-    FsError, TaskControl, check_destination_conflict, copy_path_with_progress, count_entries,
-    delete_path_with_progress, total_size,
+    CompareResult, FsError, TaskControl, check_destination_conflict, compare_files_with_progress,
+    copy_path_with_progress, count_entries, delete_path_with_progress, hash_file_with_progress,
+    search_name_with_progress, total_size,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +25,9 @@ pub enum TaskKind {
     Move,
     Delete,
     Hash,
+    Compare,
     Search,
+    Process,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +101,21 @@ impl TaskRecord {
     }
 }
 
+type JobFn = Box<
+    dyn FnOnce(
+            &Arc<TaskManager>,
+            u64,
+            &TaskControl,
+            &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<String, FsError>
+        + Send,
+>;
+
 struct TaskInner {
     tasks: Vec<TaskRecord>,
+    jobs: std::collections::HashMap<u64, JobFn>,
     next_id: u64,
+    max_concurrent: usize,
 }
 
 pub struct TaskManager {
@@ -109,10 +126,16 @@ pub struct TaskManager {
 
 impl TaskManager {
     pub fn new() -> Arc<Self> {
+        Self::with_max_concurrent(2)
+    }
+
+    pub fn with_max_concurrent(max_concurrent: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(TaskInner {
                 tasks: Vec::new(),
+                jobs: std::collections::HashMap::new(),
                 next_id: 1,
+                max_concurrent: max_concurrent.max(1),
             }),
             notifier: Mutex::new(None),
             wake_counter: AtomicU64::new(0),
@@ -187,7 +210,7 @@ impl TaskManager {
         }
     }
 
-    fn spawn_worker<F>(self: &Arc<Self>, id: u64, control: TaskControl, f: F)
+    fn spawn_worker<F>(self: &Arc<Self>, id: u64, _control: TaskControl, f: F)
     where
         F: FnOnce(
                 &Arc<TaskManager>,
@@ -198,15 +221,66 @@ impl TaskManager {
             + Send
             + 'static,
     {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.jobs.insert(id, Box::new(f));
+        }
+        self.dispatch();
+    }
+
+    fn dispatch(self: &Arc<Self>) {
+        let mut ready: Vec<(u64, TaskControl, JobFn)> = Vec::new();
+        if let Ok(mut inner) = self.inner.lock() {
+            loop {
+                let running = inner
+                    .tasks
+                    .iter()
+                    .filter(|task| {
+                        matches!(
+                            task.status,
+                            TaskStatus::Running | TaskStatus::Paused | TaskStatus::Cancelling
+                        )
+                    })
+                    .count();
+                if running >= inner.max_concurrent {
+                    break;
+                }
+                let next_id = inner
+                    .tasks
+                    .iter()
+                    .find(|task| {
+                        task.status == TaskStatus::Queued && inner.jobs.contains_key(&task.id)
+                    })
+                    .map(|task| task.id);
+                let Some(id) = next_id else {
+                    break;
+                };
+                let Some(job) = inner.jobs.remove(&id) else {
+                    break;
+                };
+                let Some(control) = inner
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map(|task| task.control.clone())
+                else {
+                    break;
+                };
+                if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == id) {
+                    task.status = TaskStatus::Running;
+                }
+                ready.push((id, control, job));
+            }
+        }
+        for (id, control, job) in ready {
+            self.start_job(id, control, job);
+        }
+    }
+
+    fn start_job(self: &Arc<Self>, id: u64, control: TaskControl, job: JobFn) {
         let manager = Arc::clone(self);
         std::thread::Builder::new()
             .name(format!("engawa-task-{id}"))
             .spawn(move || {
-                if control.is_paused() {
-                    manager.update(id, |task| task.status = TaskStatus::Paused);
-                } else {
-                    manager.update(id, |task| task.status = TaskStatus::Running);
-                }
                 manager.notify();
                 let mut last_wake = Instant::now();
                 let manager_for_progress = Arc::clone(&manager);
@@ -226,7 +300,7 @@ impl TaskManager {
                         manager_for_progress.notify();
                     }
                 };
-                let result = f(&manager, id, &control, &mut progress);
+                let result = job(&manager, id, &control, &mut progress);
                 match result {
                     Ok(message) => {
                         manager.update(id, |task| {
@@ -251,6 +325,7 @@ impl TaskManager {
                     }
                 }
                 manager.notify();
+                manager.dispatch();
             })
             .expect("spawn task worker");
     }
@@ -358,15 +433,198 @@ impl TaskManager {
         Ok(id)
     }
 
-    pub fn cancel(&self, id: u64) -> bool {
-        let mut found = false;
-        self.update(id, |task| {
-            if task.status.active() && !task.status.finished() {
-                task.control.cancel();
-                task.status = TaskStatus::Cancelling;
-                found = true;
+    pub fn spawn_hash(self: &Arc<Self>, path: PathBuf) -> Result<u64, String> {
+        if !path.is_file() {
+            return Err(format!("not a file: {}", path.display()));
+        }
+        let total = total_size(&path).unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = format!("hash {name}");
+        let (id, control) = self.create_task(TaskKind::Hash, label, total, TaskUnit::Bytes);
+        let worker_path = path.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+            hash_file_with_progress(&worker_path, ctrl, &mut |done| progress(done, None))
+        });
+        self.notify();
+        Ok(id)
+    }
+
+    pub fn spawn_compare(self: &Arc<Self>, left: PathBuf, right: PathBuf) -> Result<u64, String> {
+        if !left.is_file() {
+            return Err(format!("not a file: {}", left.display()));
+        }
+        if !right.is_file() {
+            return Err(format!("not a file: {}", right.display()));
+        }
+        let total = total_size(&left)
+            .unwrap_or(0)
+            .max(total_size(&right).unwrap_or(0));
+        let left_name = left
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| left.display().to_string());
+        let right_name = right
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| right.display().to_string());
+        let label = format!("cmp {left_name} {right_name}");
+        let (id, control) = self.create_task(TaskKind::Compare, label, total, TaskUnit::Bytes);
+        let worker_left = left.clone();
+        let worker_right = right.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+            let result =
+                compare_files_with_progress(&worker_left, &worker_right, ctrl, &mut |done| {
+                    progress(done, None)
+                })?;
+            Ok(match result {
+                CompareResult::Identical { size } => format!("identical ({size} bytes)"),
+                CompareResult::Different { offset } => {
+                    format!("differ at byte offset {offset}")
+                }
+            })
+        });
+        self.notify();
+        Ok(id)
+    }
+
+    pub fn spawn_search(
+        self: &Arc<Self>,
+        root: PathBuf,
+        pattern: String,
+        results: Arc<Mutex<Vec<String>>>,
+    ) -> Result<u64, String> {
+        if !root.is_dir() {
+            return Err(format!("not a directory: {}", root.display()));
+        }
+        let label = format!("find \"{pattern}\" in {}", root.display());
+        let (id, control) = self.create_task(TaskKind::Search, label, 0, TaskUnit::Items);
+        let worker_root = root.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+            let found = search_name_with_progress(
+                &worker_root,
+                &pattern,
+                ctrl,
+                &mut |scanned, total, paths| {
+                    if let Ok(mut guard) = results.lock() {
+                        *guard = paths.iter().map(|p| p.display().to_string()).collect();
+                    }
+                    progress(scanned, Some(total));
+                },
+            )?;
+            Ok(format!("{} match(es)", found.len()))
+        });
+        self.notify();
+        Ok(id)
+    }
+
+    pub fn spawn_process(
+        self: &Arc<Self>,
+        command_line: String,
+        cwd: Option<PathBuf>,
+    ) -> Result<u64, String> {
+        if command_line.trim().is_empty() {
+            return Err("empty command".into());
+        }
+        let label = format!("run {command_line}");
+        let (id, control) = self.create_task(TaskKind::Process, label, 0, TaskUnit::Items);
+        let worker_command = command_line.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, _progress| {
+            let mut command = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&worker_command);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(&worker_command);
+                c
+            };
+            if let Some(dir) = &cwd {
+                command.current_dir(dir);
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .map_err(|err| FsError::Io(format!("spawn failed: {err}")))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| FsError::Io("no stdout pipe".into()))?;
+            let mut stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| FsError::Io("no stderr pipe".into()))?;
+            let out_thread = std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stdout.read_to_end(&mut buffer);
+                buffer
+            });
+            let err_thread = std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stderr.read_to_end(&mut buffer);
+                buffer
+            });
+            loop {
+                if ctrl.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(FsError::Cancelled);
+                }
+                if ctrl.is_paused() {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                if let Some(status) = child.try_wait()? {
+                    let out = out_thread.join().unwrap_or_default();
+                    let err = err_thread.join().unwrap_or_default();
+                    let mut message = format!("exit {}", status.code().unwrap_or(-1));
+                    let stdout_text = String::from_utf8_lossy(&out);
+                    let stderr_text = String::from_utf8_lossy(&err);
+                    if !stdout_text.trim().is_empty() {
+                        message.push('\n');
+                        message.push_str(stdout_text.trim_end());
+                    }
+                    if !stderr_text.trim().is_empty() {
+                        message.push('\n');
+                        message.push_str(stderr_text.trim_end());
+                    }
+                    return Ok(message);
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
         });
+        self.notify();
+        Ok(id)
+    }
+
+    pub fn cancel(&self, id: u64) -> bool {
+        let mut found = false;
+        let mut queued_cancelled = false;
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(task) = inner.tasks.iter_mut().find(|t| t.id == id) {
+                if task.status == TaskStatus::Queued {
+                    task.control.cancel();
+                    task.status = TaskStatus::Cancelled;
+                    task.message = Some("cancelled".into());
+                    found = true;
+                    queued_cancelled = true;
+                } else if task.status.active() && !task.status.finished() {
+                    task.control.cancel();
+                    task.status = TaskStatus::Cancelling;
+                    found = true;
+                }
+            }
+            if queued_cancelled {
+                inner.jobs.remove(&id);
+            }
+        }
         if found {
             self.notify();
         }
@@ -376,7 +634,7 @@ impl TaskManager {
     pub fn set_paused(&self, id: u64, paused: bool) -> bool {
         let mut found = false;
         self.update(id, |task| {
-            if matches!(task.status, TaskStatus::Queued | TaskStatus::Running) && paused {
+            if task.status == TaskStatus::Running && paused {
                 task.control.set_paused(true);
                 task.status = TaskStatus::Paused;
                 found = true;
@@ -404,6 +662,8 @@ impl TaskManager {
         };
         let before = inner.tasks.len();
         inner.tasks.retain(|t| !t.status.finished());
+        let active: std::collections::HashSet<u64> = inner.tasks.iter().map(|t| t.id).collect();
+        inner.jobs.retain(|id, _| active.contains(id));
         before - inner.tasks.len()
     }
 
@@ -535,6 +795,101 @@ mod tests {
         }
         let rec = manager.wait_for(id, Duration::from_secs(5)).unwrap();
         assert_eq!(rec.status, TaskStatus::Done);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queue_limits_concurrency_and_cancels_queued_tasks() {
+        let manager = TaskManager::with_max_concurrent(1);
+        let slow = if cfg!(windows) {
+            "ping -n 3 127.0.0.1 > nul"
+        } else {
+            "sleep 2"
+        };
+        let first = manager.spawn_process(slow.into(), None).unwrap();
+        let second = manager.spawn_process("echo second".into(), None).unwrap();
+        let snap = manager.snapshot();
+        assert_eq!(
+            snap.iter().find(|t| t.id == first).unwrap().status,
+            TaskStatus::Running
+        );
+        assert_eq!(
+            snap.iter().find(|t| t.id == second).unwrap().status,
+            TaskStatus::Queued
+        );
+        assert!(manager.cancel(second));
+        assert_eq!(manager.get(second).unwrap().status, TaskStatus::Cancelled);
+        let first_done = manager.wait_for(first, Duration::from_secs(15)).unwrap();
+        assert_eq!(first_done.status, TaskStatus::Done);
+        assert_eq!(manager.get(second).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn hash_compare_search_and_process_tasks_report_results() {
+        let dir = temp_dir("kinds");
+        let a = dir.join("alpha.txt");
+        let b = dir.join("beta.txt");
+        fs::write(&a, b"same content").unwrap();
+        fs::write(&b, b"same content").unwrap();
+        fs::write(dir.join("find-needle.txt"), b"x").unwrap();
+        let manager = TaskManager::new();
+
+        let hash_id = manager.spawn_hash(a.clone()).unwrap();
+        let hash = manager.wait_for(hash_id, Duration::from_secs(10)).unwrap();
+        assert_eq!(hash.status, TaskStatus::Done);
+        assert!(
+            hash.message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("fnv1a64:")),
+            "{:?}",
+            hash.message
+        );
+
+        let cmp_id = manager.spawn_compare(a.clone(), b.clone()).unwrap();
+        let cmp = manager.wait_for(cmp_id, Duration::from_secs(10)).unwrap();
+        assert_eq!(cmp.status, TaskStatus::Done);
+        assert_eq!(cmp.message.as_deref(), Some("identical (12 bytes)"));
+
+        fs::write(&b, b"different").unwrap();
+        let cmp_id = manager.spawn_compare(a.clone(), b.clone()).unwrap();
+        let cmp = manager.wait_for(cmp_id, Duration::from_secs(10)).unwrap();
+        assert_eq!(cmp.status, TaskStatus::Done);
+        assert!(
+            cmp.message
+                .as_deref()
+                .is_some_and(|m| m.contains("differ at byte offset")),
+            "{:?}",
+            cmp.message
+        );
+
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let search_id = manager
+            .spawn_search(dir.clone(), "find-needle".into(), Arc::clone(&results))
+            .unwrap();
+        let search = manager
+            .wait_for(search_id, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(search.status, TaskStatus::Done);
+        assert!(
+            results
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("find-needle.txt")),
+            "search results: {:?}",
+            results.lock().unwrap()
+        );
+
+        let process_id = manager
+            .spawn_process("echo hello-task".into(), Some(dir.clone()))
+            .unwrap();
+        let process = manager
+            .wait_for(process_id, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(process.status, TaskStatus::Done, "{:?}", process.message);
+        let message = process.message.unwrap_or_default();
+        assert!(message.contains("exit 0"), "{message}");
+        assert!(message.contains("hello-task"), "{message}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

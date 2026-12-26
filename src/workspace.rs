@@ -15,7 +15,7 @@ use crate::layout::{
     ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
     compute_layout,
 };
-use crate::panels::{DirectoryPanel, EditorPanel, ReplPanel, SearchPanel, TasksPanel};
+use crate::panels::{DirectoryPanel, EditorPanel, OutputPanel, ReplPanel, SearchPanel, TasksPanel};
 
 #[allow(clippy::large_enum_variant)]
 pub enum PanelContent {
@@ -24,6 +24,7 @@ pub enum PanelContent {
     Repl(ReplPanel),
     Tasks(TasksPanel),
     Search(SearchPanel),
+    Output(OutputPanel),
 }
 
 impl PanelContent {
@@ -34,6 +35,7 @@ impl PanelContent {
             PanelContent::Repl(_) => "repl",
             PanelContent::Tasks(_) => "tasks",
             PanelContent::Search(_) => "search",
+            PanelContent::Output(_) => "output",
         }
     }
 
@@ -72,6 +74,7 @@ impl Panel {
             PanelContent::Repl(_) => "Scheme REPL".into(),
             PanelContent::Tasks(_) => "Tasks".into(),
             PanelContent::Search(s) => format!("Search {}", s.root.display()),
+            PanelContent::Output(output) => format!("Out {}", output.title),
         }
     }
 
@@ -91,11 +94,12 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "up cp mv rm ren mkdir touch ls",
+            "directory" => "up cp mv rm ren bren mkdir touch ls paste",
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
             "search" => "find close",
+            "output" => "close",
             _ => "close",
         }
     }
@@ -112,7 +116,7 @@ impl Column {
     fn new(id: ColumnId) -> Self {
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
-        command.set_text("dir edit repl tasks close");
+        command.set_text("dir edit repl tasks find colleft colright close");
         Self {
             id,
             weight: 1.0,
@@ -201,7 +205,7 @@ impl Workspace {
         let start_dir = start_dir.as_ref().to_path_buf();
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
-        global_command.set_text("col dir edit repl tasks find");
+        global_command.set_text("col dir edit repl tasks find run hash cmp");
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),
@@ -382,6 +386,15 @@ impl Workspace {
         self.add_panel(column, PanelContent::Search(SearchPanel::new(root)))
     }
 
+    pub fn add_output_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        title: String,
+        text: String,
+    ) -> PanelId {
+        self.add_panel(column, PanelContent::Output(OutputPanel::new(title, text)))
+    }
+
     pub fn remove_panel(&mut self, id: PanelId) -> Option<Panel> {
         let (ci, pi) = self.panel_location(id)?;
         let column_id = self.columns[ci].id;
@@ -494,6 +507,19 @@ impl Workspace {
             return false;
         }
         col.panels.swap(a, b);
+        true
+    }
+
+    pub fn move_column(&mut self, id: ColumnId, target_index: usize) -> bool {
+        let Some(from) = self.column_index(id) else {
+            return false;
+        };
+        let to = target_index.min(self.columns.len().saturating_sub(1));
+        if from == to {
+            return false;
+        }
+        let column = self.columns.remove(from);
+        self.columns.insert(to, column);
         true
     }
 
@@ -640,6 +666,174 @@ impl Workspace {
         }
     }
 
+    pub fn update_search_panels(&mut self, tasks: &[crate::tasks::TaskRecord]) {
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Search(search) = &mut panel.content
+                && let Some(task_id) = search.task_id
+                && let Some(record) = tasks.iter().find(|task| task.id == task_id)
+            {
+                search.sync_from_task(record);
+            }
+        }
+    }
+
+    pub fn serialize_persistence(&self) -> String {
+        let mut lines = vec!["engawa-layout-v1".to_string()];
+        lines.push(format!(
+            "global\t{}",
+            hex_encode(self.global_command.text())
+        ));
+        for column in &self.columns {
+            lines.push(format!(
+                "column\t{}\t{}",
+                hex_encode(&column.weight.to_string()),
+                hex_encode(column.command.text())
+            ));
+            for panel in &column.panels {
+                let (first, second) = match &panel.content {
+                    PanelContent::Directory(dir) => (dir.path.display().to_string(), String::new()),
+                    PanelContent::Editor(ed) => (ed.path.display().to_string(), String::new()),
+                    PanelContent::Search(search) => {
+                        (search.root.display().to_string(), search.pattern.clone())
+                    }
+                    PanelContent::Output(output) => {
+                        (output.buffer.text().to_string(), output.title.clone())
+                    }
+                    _ => (String::new(), String::new()),
+                };
+                lines.push(format!(
+                    "panel\t{}\t{}\t{}\t{}\t{}",
+                    panel.content.kind_name(),
+                    panel.weight,
+                    hex_encode(panel.command.text()),
+                    hex_encode(&first),
+                    hex_encode(&second)
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn restore_persistence(&mut self, data: &str) -> bool {
+        let mut lines = data.lines();
+        if lines.next() != Some("engawa-layout-v1") {
+            return false;
+        }
+        let mut global_text: Option<String> = None;
+        let mut columns: Vec<Column> = Vec::new();
+        let mut next_column_id = 1u64;
+        let mut next_panel_id = 1u64;
+        let mut current_column: Option<Column> = None;
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.first().copied() {
+                Some("global") => {
+                    if let Some(Some(text)) = fields.get(1).map(|s| hex_decode(s)) {
+                        global_text = Some(text);
+                    }
+                }
+                Some("column") => {
+                    if let Some(previous) = current_column.take() {
+                        columns.push(previous);
+                    }
+                    let weight = fields
+                        .get(1)
+                        .and_then(|s| hex_decode(s))
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(1.0)
+                        .max(0.05);
+                    let command_text = fields
+                        .get(2)
+                        .and_then(|s| hex_decode(s))
+                        .unwrap_or_default();
+                    let mut command = LogicalBuffer::editable(true);
+                    command.set_show_scrollbar(false);
+                    command.set_text(command_text);
+                    current_column = Some(Column {
+                        id: ColumnId(next_column_id),
+                        weight,
+                        command,
+                        panels: Vec::new(),
+                    });
+                    next_column_id += 1;
+                }
+                Some("panel") => {
+                    let Some(column) = current_column.as_mut() else {
+                        continue;
+                    };
+                    let kind = fields.get(1).copied().unwrap_or("");
+                    let weight = fields
+                        .get(2)
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(20)
+                        .max(4);
+                    let command_text = fields
+                        .get(3)
+                        .and_then(|s| hex_decode(s))
+                        .unwrap_or_default();
+                    let first = fields
+                        .get(4)
+                        .and_then(|s| hex_decode(s))
+                        .unwrap_or_default();
+                    let second = fields
+                        .get(5)
+                        .and_then(|s| hex_decode(s))
+                        .unwrap_or_default();
+                    let content = match kind {
+                        "directory" => PanelContent::Directory(DirectoryPanel::open(&first)),
+                        "editor" => match EditorPanel::open(&first) {
+                            Ok(editor) => PanelContent::Editor(editor),
+                            Err(_) => continue,
+                        },
+                        "repl" => PanelContent::Repl(ReplPanel::new()),
+                        "tasks" => PanelContent::Tasks(TasksPanel::new()),
+                        "search" => {
+                            let mut search = SearchPanel::new(PathBuf::from(&first));
+                            search.pattern = second;
+                            search.done = true;
+                            search.rebuild();
+                            PanelContent::Search(search)
+                        }
+                        "output" => PanelContent::Output(OutputPanel::new(second, first)),
+                        _ => continue,
+                    };
+                    let mut command = LogicalBuffer::editable(true);
+                    command.set_show_scrollbar(false);
+                    command.set_text(command_text);
+                    column.panels.push(Panel {
+                        id: PanelId(next_panel_id),
+                        weight,
+                        command,
+                        content,
+                    });
+                    next_panel_id += 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(previous) = current_column.take() {
+            columns.push(previous);
+        }
+        if columns.is_empty() {
+            return false;
+        }
+        if let Some(text) = global_text {
+            self.global_command.set_text(text);
+        }
+        self.columns = columns;
+        self.next_column_id = next_column_id;
+        self.next_panel_id = next_panel_id;
+        self.active_column = self.columns.first().map(|c| c.id);
+        self.focus_panel = self
+            .columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .map(|p| p.id)
+            .next();
+        self.focus_command = None;
+        true
+    }
+
     pub fn panel_ids(&self) -> Vec<PanelId> {
         self.columns
             .iter()
@@ -662,6 +856,30 @@ impl Workspace {
         None
     }
 
+    pub fn first_directory_path(&self) -> Option<PathBuf> {
+        self.columns.iter().find_map(|column| {
+            column.panels.iter().find_map(|panel| match &panel.content {
+                PanelContent::Directory(dir) => Some(dir.path.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    pub fn clear_compositions(&mut self) {
+        self.global_command.clear_composition();
+        for column in &mut self.columns {
+            column.command.clear_composition();
+            for panel in &mut column.panels {
+                panel.command.clear_composition();
+                match &mut panel.content {
+                    PanelContent::Editor(ed) => ed.buffer.clear_composition(),
+                    PanelContent::Repl(repl) => repl.input.clear_composition(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn focus_panel_mut(&mut self) -> Option<&mut Panel> {
         self.focus_panel.and_then(|id| self.panel_mut(id))
     }
@@ -674,6 +892,29 @@ pub fn panel_at(layout: &WorkspaceLayout, x: u16, y: u16) -> Option<PanelId> {
 
 pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     rect.contains(x, y)
+}
+
+pub(crate) fn hex_encode(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) fn hex_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -759,6 +1000,54 @@ mod tests {
         assert!(workspace.remove_column(left_id));
         assert!(!workspace.remove_column(workspace.columns[0].id));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn columns_reorder_and_layout_persists_roundtrip() {
+        let dir = temp_dir("persist");
+        let other = temp_dir("persist-other");
+        let mut workspace = Workspace::new(&dir);
+        let left = workspace.columns[0].id;
+        assert!(workspace.move_column(left, 1));
+        assert_eq!(workspace.columns.len(), 2);
+        assert!(workspace.columns[0].panels.is_empty());
+        assert!(matches!(
+            workspace.columns[1].panels[0].content,
+            PanelContent::Directory(_)
+        ));
+        workspace.add_output_panel(Some(left), "note".into(), "hello\nworld".into());
+        workspace.add_search_panel(Some(left), dir.clone());
+        let serialized = workspace.serialize_persistence();
+        let encoded = hex_encode(&serialized);
+        let decoded = hex_decode(&encoded).unwrap();
+        assert_eq!(decoded, serialized);
+
+        let mut restored = Workspace::new(&other);
+        assert!(restored.restore_persistence(&decoded));
+        assert_eq!(restored.columns.len(), 2);
+        assert!(restored.columns[0].panels.is_empty());
+        assert_eq!(restored.columns[1].panels.len(), 3);
+        assert!(matches!(
+            restored.columns[1].panels[0].content,
+            PanelContent::Directory(_)
+        ));
+        match &restored.columns[1].panels[1].content {
+            PanelContent::Output(out) => {
+                assert_eq!(out.title, "note");
+                assert_eq!(out.buffer.text(), "hello\nworld");
+            }
+            _ => panic!("expected output panel"),
+        }
+        match &restored.columns[1].panels[2].content {
+            PanelContent::Search(search) => {
+                assert_eq!(search.root, dir);
+                assert_eq!(search.pattern, "");
+                assert!(search.done);
+            }
+            _ => panic!("expected search panel"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
     }
 
     #[test]

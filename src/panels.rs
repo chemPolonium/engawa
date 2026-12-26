@@ -4,14 +4,15 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use canvat::{Style, Theme};
 
 use crate::buffer::{
     BufferHotspot, BufferSpan, Decoration, HotspotAction, LogicalBuffer, TaskHotspot,
 };
-use crate::fs_ops::{self, DirEntry, FsError, format_size};
-use crate::tasks::{TaskRecord, TaskStatus, TaskUnit};
+use crate::fs_ops::{self, DirEntry, format_size};
+use crate::tasks::{TaskKind, TaskRecord, TaskStatus, TaskUnit};
 
 fn palette() -> Theme {
     Theme::orange()
@@ -607,29 +608,30 @@ impl TasksPanel {
         for record in tasks {
             let row = text.lines().count();
             let status_text = format!("[{:<10}]", record.status.label());
-            let progress = if record.status == TaskStatus::Failed {
-                String::new()
-            } else if record.unit == TaskUnit::Bytes {
-                format!(
-                    "{:>5.1}% {} / {}",
-                    record.ratio() * 100.0,
-                    format_size(record.done),
-                    if record.total > 0 {
-                        format_size(record.total)
-                    } else {
-                        "-".into()
-                    }
-                )
-            } else if record.total > 0 {
-                format!(
-                    "{:>5.1}% {}/{} items",
-                    record.ratio() * 100.0,
-                    record.done.min(record.total),
-                    record.total
-                )
-            } else {
-                format!("{} items", record.done)
-            };
+            let progress =
+                if record.status == TaskStatus::Failed || record.kind == TaskKind::Process {
+                    String::new()
+                } else if record.unit == TaskUnit::Bytes {
+                    format!(
+                        "{:>5.1}% {} / {}",
+                        record.ratio() * 100.0,
+                        format_size(record.done),
+                        if record.total > 0 {
+                            format_size(record.total)
+                        } else {
+                            "-".into()
+                        }
+                    )
+                } else if record.total > 0 {
+                    format!(
+                        "{:>5.1}% {}/{} items",
+                        record.ratio() * 100.0,
+                        record.done.min(record.total),
+                        record.total
+                    )
+                } else {
+                    format!("{} items", record.done)
+                };
             let mut controls = String::new();
             if record.status.active() {
                 if record.status == TaskStatus::Paused {
@@ -641,8 +643,22 @@ impl TasksPanel {
                     controls.push_str(" [cancel]");
                 }
             }
+            let message_suffix = if record.status == TaskStatus::Done
+                && matches!(
+                    record.kind,
+                    TaskKind::Hash | TaskKind::Compare | TaskKind::Search | TaskKind::Process
+                ) {
+                record
+                    .message
+                    .as_deref()
+                    .and_then(|m| m.lines().next())
+                    .map(|line| format!("  {line}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             text.push_str(&format!(
-                "#{:<3} {status_text} {:<}{}{}{}",
+                "#{:<3} {status_text} {:<}{}{}{}{}",
                 record.id,
                 record.label,
                 if progress.is_empty() {
@@ -651,6 +667,7 @@ impl TasksPanel {
                     format!("  {progress}")
                 },
                 controls,
+                message_suffix,
                 "\n"
             ));
             let line_text = text.split('\n').nth(row).unwrap_or("").to_string();
@@ -728,7 +745,21 @@ impl TasksPanel {
     }
 }
 
-/// Search panel backed by a background directory scan task.
+/// Static text output panel (for external command results and similar output).
+pub struct OutputPanel {
+    pub title: String,
+    pub buffer: LogicalBuffer,
+}
+
+impl OutputPanel {
+    pub fn new(title: String, text: String) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_text(&text);
+        Self { title, buffer }
+    }
+}
+
+/// Dynamic search panel backed by a TaskManager search task.
 pub struct SearchPanel {
     pub root: PathBuf,
     pub pattern: String,
@@ -739,6 +770,7 @@ pub struct SearchPanel {
     pub task_id: Option<u64>,
     pub done: bool,
     pub error: Option<String>,
+    pub shared_results: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl SearchPanel {
@@ -755,6 +787,7 @@ impl SearchPanel {
             task_id: None,
             done: false,
             error: None,
+            shared_results: None,
         }
     }
 
@@ -767,15 +800,76 @@ impl SearchPanel {
         self.done = false;
         self.error = None;
         self.task_id = None;
+        self.shared_results = None;
         self.rebuild();
+    }
+
+    pub fn attach_task(&mut self, task_id: u64, shared_results: Arc<Mutex<Vec<String>>>) {
+        self.task_id = Some(task_id);
+        self.shared_results = Some(shared_results);
+        self.done = false;
+        self.error = None;
+        self.scanned = 0;
+        self.total = 0;
+        self.results.clear();
+        self.rebuild();
+    }
+
+    pub fn sync_from_task(&mut self, record: &TaskRecord) {
+        if self.task_id != Some(record.id) {
+            return;
+        }
+        let mut changed = false;
+        if self.scanned != record.done {
+            self.scanned = record.done;
+            changed = true;
+        }
+        if record.total > 0 && self.total != record.total {
+            self.total = record.total;
+            changed = true;
+        }
+        let finished = record.status.finished();
+        if self.done != finished {
+            self.done = finished;
+            changed = true;
+        }
+        if record.status == TaskStatus::Failed {
+            let error = record.message.clone();
+            if self.error != error {
+                self.error = error;
+                changed = true;
+            }
+        } else if record.status == TaskStatus::Cancelled && self.error.is_none() {
+            self.error = Some("cancelled".into());
+            changed = true;
+        }
+        if let Some(shared) = &self.shared_results {
+            let results: Vec<PathBuf> = shared
+                .lock()
+                .map(|paths| paths.iter().map(PathBuf::from).collect())
+                .unwrap_or_default();
+            if results != self.results {
+                self.results = results;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
     }
 
     pub fn rebuild(&mut self) {
         let p = palette().palette;
         let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut hotspots = Vec::new();
         if let Some(err) = &self.error {
             text.push_str(&format!("ERROR: {err}\n"));
+            let end = text.chars().count().saturating_sub(1);
+            spans.push(BufferSpan::new(0, end, Style::new().fg(p.error)));
             self.buffer.set_text(&text);
+            self.buffer.set_spans(spans);
+            self.buffer.set_hotspots(hotspots);
             return;
         }
         text.push_str(&format!(
@@ -788,68 +882,146 @@ impl SearchPanel {
             }
         ));
         if self.pattern.is_empty() {
-            text.push_str("Use `search` to enter a name pattern.\n");
+            text.push_str("Use `find` to enter a name pattern.\n");
         } else if !self.done {
-            text.push_str(&format!("searching... {} entries scanned\n", self.scanned));
+            text.push_str(&format!(
+                "searching... {}/{} entries scanned\n",
+                self.scanned, self.total
+            ));
         } else if self.results.is_empty() {
             text.push_str("(no matches)\n");
         } else {
-            for pth in &self.results {
-                text.push_str(&format!("{}\n", pth.display()));
+            for path in &self.results {
+                let line_start = text.chars().count();
+                let display = path.display().to_string();
+                text.push_str(&display);
+                let line_end = text.chars().count();
+                text.push('\n');
+                spans.push(BufferSpan::new(
+                    line_start,
+                    line_end,
+                    Style::new().fg(p.accent).underline(),
+                ));
+                hotspots.push(BufferHotspot::new(
+                    line_start,
+                    line_end,
+                    HotspotAction::SearchResult(display),
+                ));
             }
         }
-        let spans = vec![BufferSpan::new(
-            0,
-            text.chars().count(),
-            Style::new().fg(p.text),
-        )];
         let prev_view_row = self.buffer.view_row();
         self.buffer.set_text(&text);
         self.buffer.set_spans(spans);
+        self.buffer.set_hotspots(hotspots);
         self.buffer.set_view_row(prev_view_row);
     }
 }
 
-/// Recursively scan `root` for entries whose name contains `pattern`
-/// (case-insensitive). Used by the search worker.
-pub fn scan_search(
-    root: &Path,
+/// Build old -> new paths for batch rename. Supported placeholders:
+/// `{n}` (1-based index), `{name}` (stem), `{ext}` (extension with dot),
+/// `{old}` (old full file name).
+pub fn build_batch_rename_pairs(
+    paths: &[PathBuf],
     pattern: &str,
-    mut on_progress: impl FnMut(u64, u64, &[PathBuf]),
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<Vec<PathBuf>, FsError> {
-    let needle = pattern.to_lowercase();
-    let mut results = Vec::new();
-    let mut scanned = 0u64;
-    let total = fs_ops::count_entries(root);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if cancelled() {
-            return Err(FsError::Cancelled);
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if paths.is_empty() {
+        return Err("no files selected".into());
+    }
+    if pattern.trim().is_empty() {
+        return Err("rename pattern cannot be empty".into());
+    }
+    let mut pairs = Vec::new();
+    let mut seen_targets = BTreeSet::new();
+    for (index, path) in paths.iter().enumerate() {
+        let old_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let new_name = pattern
+            .replace("{n}", &(index + 1).to_string())
+            .replace("{name}", &stem)
+            .replace("{ext}", &ext)
+            .replace("{old}", &old_name);
+        if new_name.is_empty()
+            || new_name.contains('/')
+            || new_name.contains('\\')
+            || new_name == "."
+            || new_name == ".."
+        {
+            return Err(format!("invalid target name: {new_name:?}"));
         }
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            if cancelled() {
-                return Err(FsError::Cancelled);
-            }
-            scanned += 1;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !needle.is_empty() && name.to_lowercase().contains(&needle) {
-                results.push(path.clone());
-            }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                stack.push(path);
-            }
-            if scanned.is_multiple_of(64) {
-                on_progress(scanned, total, &results);
-            }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let target = parent.join(&new_name);
+        if !seen_targets.insert(target.clone()) {
+            return Err(format!("duplicate target name: {new_name}"));
+        }
+        if target != *path {
+            pairs.push((path.clone(), target));
         }
     }
-    on_progress(scanned, total, &results);
-    Ok(results)
+    if pairs.is_empty() {
+        return Err("pattern does not change any file name".into());
+    }
+    // Targets may name another source that is moved in the same batch (chains
+    // are applied through temporary names), but must not hit an unrelated
+    // existing path or a source that stays in place.
+    let moved_sources: BTreeSet<PathBuf> = pairs.iter().map(|(src, _)| src.clone()).collect();
+    for (_, target) in &pairs {
+        if target.exists() && !moved_sources.contains(target) {
+            return Err(format!("destination already exists: {}", target.display()));
+        }
+    }
+    Ok(pairs)
+}
+
+/// Apply a prepared batch rename using a temporary suffix for conflict-safe
+/// swaps (for example swapping a.txt and b.txt).
+pub fn apply_batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let temp_paths: Vec<PathBuf> = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, (src, _))| {
+            let parent = src.parent().unwrap_or(Path::new("."));
+            parent.join(format!(".engawa-rename-{}-{index}.tmp", std::process::id()))
+        })
+        .collect();
+    for (index, ((src, _), temp)) in pairs.iter().zip(temp_paths.iter()).enumerate() {
+        if let Err(err) = std::fs::rename(src, temp) {
+            for (temp, (orig, _)) in temp_paths.iter().zip(pairs.iter()).take(index) {
+                if temp.exists() {
+                    let _ = std::fs::rename(temp, orig);
+                }
+            }
+            return Err(format!("rename {}: {err}", src.display()));
+        }
+    }
+    for (index, ((_, dst), temp)) in pairs.iter().zip(temp_paths.iter()).enumerate() {
+        if let Err(err) = std::fs::rename(temp, dst) {
+            for ((orig, old_dst), _) in pairs.iter().zip(temp_paths.iter()).take(index) {
+                if old_dst.exists() {
+                    let _ = std::fs::rename(old_dst, orig);
+                }
+            }
+            for ((orig, _), temp) in pairs.iter().zip(temp_paths.iter()).skip(index) {
+                if temp.exists() {
+                    let _ = std::fs::rename(temp, orig);
+                }
+            }
+            return Err(format!("rename to {}: {err}", dst.display()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1023,18 +1195,79 @@ mod tests {
     }
 
     #[test]
-    fn background_search_finds_matching_names() {
-        let dir = temp_dir("search");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("find-me.txt"), b"a").unwrap();
-        std::fs::write(dir.join("sub/find-me-too.txt"), b"b").unwrap();
-        std::fs::write(dir.join("other.txt"), b"c").unwrap();
-        let results = scan_search(&dir, "find-me", |_, _, _| {}, || false).unwrap();
-        let count = results
-            .iter()
-            .filter(|p| p.ends_with("find-me.txt") || p.ends_with("find-me-too.txt"))
-            .count();
-        assert_eq!(count, 2);
+    fn search_panel_builds_clickable_result_hotspots() {
+        let dir = temp_dir("searchpanel");
+        let file = dir.join("find-me.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut panel = SearchPanel::new(dir.clone());
+        panel.start(dir.clone(), "find-me".into());
+        panel.results = vec![file.clone()];
+        panel.done = true;
+        panel.rebuild();
+        let text = panel.buffer.text().to_string();
+        assert!(text.contains("find-me.txt"));
+        let mut screen = canvat::Buffer::new(120, 10);
+        let mut view = screen.view();
+        let theme = palette();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, 120, 10),
+            &theme.palette,
+            theme.palette.panel,
+            false,
+            0,
+        );
+        assert_eq!(
+            panel.buffer.hotspot_at(2, 2),
+            Some(HotspotAction::SearchResult(file.display().to_string()))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_rename_handles_placeholders_conflicts_and_swaps() {
+        let dir = temp_dir("batch");
+        let a = dir.join("alpha.txt");
+        let b = dir.join("beta.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let pairs = build_batch_rename_pairs(&[a.clone(), b.clone()], "{name}_{n}{ext}").unwrap();
+        assert_eq!(pairs[0].1, dir.join("alpha_1.txt"));
+        assert_eq!(pairs[1].1, dir.join("beta_2.txt"));
+        // Conflict with an existing unrelated target.
+        std::fs::write(dir.join("alpha_1.txt"), b"existing").unwrap();
+        assert!(build_batch_rename_pairs(&[a.clone(), b.clone()], "{name}_{n}{ext}").is_err());
+        std::fs::remove_file(dir.join("alpha_1.txt")).unwrap();
+        // Swap two names safely.
+        let pairs = build_batch_rename_pairs(&[a.clone(), b.clone()], "{n}.txt").unwrap();
+        assert_eq!(pairs[0].1, dir.join("1.txt"));
+        apply_batch_rename(&pairs).unwrap();
+        assert!(dir.join("1.txt").exists());
+        assert!(dir.join("2.txt").exists());
+        // Chain rename: chain.txt -> chain.txt.bak while
+        // chain.txt.bak -> chain.txt.bak.bak (target is another source).
+        let c1 = dir.join("chain.txt");
+        let c2 = dir.join("chain.txt.bak");
+        std::fs::write(&c1, b"one").unwrap();
+        std::fs::write(&c2, b"two").unwrap();
+        let chained = build_batch_rename_pairs(&[c1, c2], "{old}.bak").unwrap();
+        assert_eq!(chained[0].1, dir.join("chain.txt.bak"));
+        apply_batch_rename(&chained).unwrap();
+        assert_eq!(std::fs::read(dir.join("chain.txt.bak")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(dir.join("chain.txt.bak.bak")).unwrap(),
+            b"two"
+        );
+        // A pattern that keeps files unchanged and collides fails.
+        assert!(
+            build_batch_rename_pairs(
+                &[dir.join("chain.txt.bak"), dir.join("chain.txt.bak.bak")],
+                "{old}"
+            )
+            .is_err()
+        );
+        // Placeholder validation.
+        assert!(build_batch_rename_pairs(&[a], "bad/name").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -38,6 +38,15 @@ cargo run --release
 - **列分隔线**：使用 Canvat 边界规则像素级绘制，不占用字符格；在分隔线附近按下拖动
   可调整列宽。
 - **滚动条**：位于各面板内容右侧，使用 Canvat 矢量滚动条。
+- **布局持久化与列重排**：列顺序、列宽、面板权重、面板命令栏与全局命令栏通过
+  Canvat `Context::state_value` 保存到 `WindowConfig::state_path`（Windows 下为
+  `%LOCALAPPDATA%\engawa\state.txt`，与窗口位置/尺寸共用状态文件）。目录、编辑器、
+  REPL、任务、搜索与输出面板都会恢复；`colleft` / `colright` 可移动当前列。
+- **IME 组合文本**：`Event::Composition` 会传给当前可编辑的逻辑缓冲区（编辑器、
+  REPL 输入、命令栏或模态输入框），逻辑缓冲区在光标处内联绘制预编辑文本并把后缀右移。
+- **IPC / 插件边界**：`src/ipc.rs` 定义请求/响应（列面板、创建/关闭面板、读写缓冲区、
+  注册可点击区域、调用命令）与事件队列；`EngawaApp::handle_ipc_request` /
+  `drain_ipc_events` 是传输无关的接入点。
 - **底部状态栏**：显示状态消息、活动后台任务数及快捷键提示。
 
 ### 快捷键
@@ -49,8 +58,9 @@ cargo run --release
 | `Ctrl+S` | 保存当前聚焦的编辑器面板 |
 | `Ctrl+W` | 关闭当前聚焦面板（有未保存修改时确认） |
 | `Ctrl+Q` | 退出（有未保存修改时确认） |
-| `Ctrl+C` / `Ctrl+X` | 复制/剪切编辑器、命令栏或 REPL 输入选区；REPL 无选区且正在求值时发送中断 |
-| `Ctrl+V` | 粘贴（由 Canvat 窗口后端投递 `Event::Paste`） |
+| `Ctrl+C` / `Ctrl+X` | 复制/剪切编辑器、命令栏或 REPL 输入选区；在目录面板中复制/剪切选中文件；REPL 无选区且正在求值时发送中断 |
+| 目录面板拖放 | 将选中项拖到另一个目录面板即复制到该目录；也处理 Explorer 拖入的 `FilesDropped` 路径 |
+| `Ctrl+V` | 粘贴文本（由 Canvat 窗口后端投递 `Event::Paste`）；目录面板聚焦时粘贴内部文件剪贴板（剪切则移动） |
 | `Ctrl+Z` / `Ctrl+Y` | 编辑器撤销 / 重做 |
 | 目录面板 `↑/↓/PageUp/PageDown/Home/End` | 移动光标 |
 | 目录面板 `Shift+方向键` | 范围选择 |
@@ -66,13 +76,14 @@ cargo run --release
 
 为了适配窄列，命令名保持简短。默认内容为：
 
-- 全局：`col dir edit repl tasks find`
-- 列：`dir edit repl tasks close`
-- 目录面板：`up cp mv rm ren mkdir touch ls`
+- 全局：`col dir edit repl tasks find run hash cmp`
+- 列：`dir edit repl tasks find colleft colright close`
+- 目录面板：`up cp mv rm ren bren mkdir touch ls paste`
 - 编辑器面板：`save close`
 - REPL 面板：`stop clear close`
 - 任务面板：`clear close`
 - 搜索面板：`find close`
+- 输出面板：`close`
 
 全部内置命令均可自行编辑进任意命令栏（不区分大小写以外的形式限制，只支持函数名）：
 
@@ -96,9 +107,19 @@ cargo run --release
 | `col` | 新增一列 |
 | `dir` / `edit` / `repl` / `tasks` | 在当前列新增对应面板 |
 | `stop` | 中断正在求值的 Scheme（也可在 REPL 中按 `Ctrl+C`） |
+| `bren` | 批量重命名：输入 `{n}` / `{name}` / `{ext}` / `{old}` 模板，先预览再确认 |
+| `hash` | 为选中文件提交 FNV-1a 64 哈希后台任务 |
+| `cmp` | 对选中的两个文件提交逐字节比较任务，报告相同或首个差异偏移 |
+| `paste` | 把内部文件剪贴板粘贴到当前目录面板（剪切时移动） |
+| `run` | 提示输入命令并用系统 shell 在后台运行，输出进入输出面板 |
+| `colleft` / `colright` | 把当前列向左/右移动一位 |
 
-`cp`/`mv` 默认填入另一个目录面板路径（若存在）；目标文件已存在时弹出覆盖确认。
+`cp`/`mv` 默认填入另一个目录面板路径（若存在）；目标文件已存在时弹出覆盖确认，
+可选择全部覆盖、跳过已存在文件（逐文件跳过，继续复制其余文件）或取消。
 `rm` 先弹出确认对话框；`ren` / `mkdir` / `touch` 弹出输入提示并刷新目录。
+批量重命名在两个阶段内安全完成（支持名字互换），并在应用前展示前几项预览。
+`hash` / `cmp` / `run` 的结果显示在任务面板和状态栏；`run` 结束时自动打开输出面板。
+搜索面板的结果行可点击打开文件或目录。
 
 ## 共享 Scheme 内核
 
@@ -112,8 +133,9 @@ UI 线程从不执行 Scheme 代码；Scheme 调用宿主 API 时通过请求/�
 零参数、按当前调用上下文执行的内置过程（与用户定义的命令使用同一套公开 API）：
 
 ```
-ls up open cp mv rm ren mkdir touch save close
+ls up open cp mv rm ren bren mkdir touch save close
 col dir edit repl tasks find hidden sort filter clear stop
+hash cmp paste run colleft colright
 ```
 
 带参数的内置过程：
@@ -127,7 +149,10 @@ col dir edit repl tasks find hidden sort filter clear stop
 (fs-move "src" "dst")
 (fs-move-overwrite "src" "dst")
 (fs-delete "path")             ; 提交后台递归删除任务（程序化调用不弹确认框）
-(task-cancel 3)                ; 取消任务，返回是否找到活动任务
+(fs-hash "path")               ; 提交哈希任务，返回任务编号
+(fs-compare "a" "b")           ; 提交比较任务，返回任务编号
+(run-command "cmd /c dir")     ; 在调用上下文的工作目录后台运行外部程序，返回任务编号
+(task-cancel 3)                ; 取消任务（活动或排队中），返回是否找到
 (task-status 3)                ; 返回状态字符串
 (selected-paths)               ; 返回当前目录面板选中路径列表
 (selected-path)                ; 返回第一条选中路径
@@ -154,19 +179,21 @@ col dir edit repl tasks find hidden sort filter clear stop
 | `src/workspace.rs` | 工作空间模型：列、面板、聚焦、显式上下文、增删/移动/缩放、布局快照恢复 |
 | `src/buffer.rs` | 统一逻辑字符缓冲区：封装 Canvat `TextInputState` 编辑核心，叠加语义样式区间、可执行热点、行选择、向量装饰与自绘渲染 |
 | `src/commands.rs` | 命令栏词法切分（仅函数名）、已定义/未定义标记、执行上下文表示 |
-| `src/panels.rs` | 目录、编辑器、REPL、任务、搜索面板状态及对应逻辑缓冲区内容生成 |
-| `src/fs_ops.rs` | 同步文件原语：冲突检查、分块复制进度、取消/暂停、递归复制/删除、目录列举 |
-| `src/tasks.rs` | 后台任务队列：任务句柄、进度、取消、暂停/恢复、独立于任务面板的共享状态 |
+| `src/panels.rs` | 目录、编辑器、REPL、任务、搜索、输出面板状态及对应逻辑缓冲区内容生成；批量重命名计划/回滚 |
+| `src/fs_ops.rs` | 同步文件原语：冲突检查、分块复制进度、取消/暂停、递归复制/删除、哈希、比较、递归搜索、目录列举 |
+| `src/tasks.rs` | 后台任务队列：最大并发 2 的排队调度、复制/移动/删除/哈希/比较/搜索/外部进程任务、进度、取消、暂停/恢复 |
+| `src/ipc.rs` | 传输无关的 IPC/插件请求、响应与事件类型 |
 | `src/scheme.rs` | Steel Scheme 工作线程、宿主请求桥、内置过程注册、中断与已定义过程枚举 |
-| `src/app.rs` | Canvat `App`：事件路由、命令栏编辑/使用状态、提示与确认模态框、拖动预览、绘制与模态框 |
+| `src/app.rs` | Canvat `App`：事件路由、命令栏编辑/使用状态、提示与确认模态框、拖动预览、文件剪贴板与拖放、IME、布局持久化、IPC 处理、绘制与模态框 |
 
 ### 关键技术选择
 
 - **Canvat 复用**：`View` 网格、边界规则（列分隔线）、`ScrollState` 矢量滚动条、
   `TextInputState` 编辑/选区/IME 基础、`VectorCanvas` 进度条、`Theme::orange()`、
   无边框窗口集成控件与窗口拖动区。
-- **逻辑 Buffer**：目录、文本文件、REPL 输出/输入、命令栏、任务列表、搜索输出全部是
-  `LogicalBuffer`，不按面板类型另起 GUI 控件系统。
+- **逻辑 Buffer**：目录、文本文件、REPL 输出/输入、命令栏、任务列表、搜索输出与
+  输出面板全部是 `LogicalBuffer`，不按面板类型另起 GUI 控件系统；IME 预编辑文本也在
+  这一层统一内联渲染。
 - **Scheme 选型**：选择 Steel 0.8.3（`steel-core`，crate 内库名 `steel`），因为它是纯
   Rust 实现的较完整 R7RS Scheme，支持闭包/宏/GC、宿主 Rust 函数注册、可选同步线程、
   以及 `ThreadStateController` 求值中断。`stak` 更小但动态 REPL 编译支持不足且没有
@@ -190,17 +217,14 @@ UI 绘制测试使用 `canvat::Buffer` 离屏渲染，不需要打开真实窗�
 ## 已知限制与未解决问题
 
 - 命令栏第一阶段只支持空格分隔的函数名，不支持表达式/参数语法。
-- 文件复制/移动的多选冲突采用“全部覆盖或取消”，没有逐文件跳过/重名单选。
-- 批量重命名、文件比较、哈希任务尚未实现（任务类型枚举与基础设施已预留）。
-- 搜索面板按名称包含递归查找，结果尚不能直接双击打开；后台搜索由临时线程执行，
-  尚未并入统一任务队列的进度/取消句柄。
-- 任务面板的删除/搜索进度只在阶段点刷新，复制任务为分块实时刷新；任务并发数无上限。
+- 文件复制/移动的多选冲突提供“全部覆盖 / 跳过已存在文件 / 取消”，尚未提供逐文件重命名或单独选择冲突项。
+- 搜索面板按名称包含递归查找，结果点击打开；搜索已并入任务队列，可取消/暂停，但只匹配名称不搜索文件内容。
+- 任务队列默认最多并发 2 个活动任务，其余排队；暂停外部进程会暂停轮询但仍依赖其自身输出结束。
 - 编辑器撤销为轻量快照实现；未提供语法高亮、搜索替换 UI 或编码转换。
-- 尚未实现外部进程调用 API、IPC/插件接口与持久化工作空间布局；只实现了本地的显式
-  上下文与 Scheme 宿主请求边界，供后续 IPC 复用。
+- IPC/插件边界目前是进程内请求/响应类型与事件队列，未附带命名管道/本地套接字传输或动态加载宿主。
+- 搜索面板结果与任务列表状态不随工作空间布局持久化；输出面板文本会随布局保存，过大的外部命令输出可能让状态文件变长。
 - 目录面板一次同步读取整个目录；超大目录首次列目录可能短暂停顿。
-- 编辑器与 REPL 的 `LogicalBuffer` 自绘光标暂未接入 Canvat 的 IME 组合文本绘制
-  （`Event::Composition` 目前忽略）。
+- 目录/Explorer 拖放复制当前只做复制，移动请使用文件剪贴板剪切+粘贴或 `mv`/`paste`。
 - 依赖本地同级 Canvat 路径；发布前可改为固定 git rev 或 crates.io 版本。
 - 体积主要来自 `steel-core` Scheme 编译器/VM/数值库与内嵌 prelude；`canvat` 仅约
   200 KiB 代码。当前接受默认 release 配置形成的大约 8 MB 体积，不额外定制体积优化。
