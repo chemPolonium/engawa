@@ -1,0 +1,493 @@
+//! Blocking filesystem primitives shared by background tasks and tests.
+//!
+//! All functions here are synchronous. The task manager runs them on worker
+//! threads and turns their progress callbacks and control flags into task
+//! state; keeping the primitives separate makes conflict and cancellation
+//! behaviour directly testable.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub const COPY_CHUNK: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsError {
+    Conflict(PathBuf),
+    NotFound(PathBuf),
+    Invalid(String),
+    Cancelled,
+    Io(String),
+}
+
+impl fmt::Display for FsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FsError::Conflict(path) => write!(f, "destination already exists: {}", path.display()),
+            FsError::NotFound(path) => write!(f, "not found: {}", path.display()),
+            FsError::Invalid(msg) => write!(f, "{msg}"),
+            FsError::Cancelled => write!(f, "cancelled"),
+            FsError::Io(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for FsError {}
+
+impl From<std::io::Error> for FsError {
+    fn from(err: std::io::Error) -> Self {
+        FsError::Io(err.to_string())
+    }
+}
+
+/// Cooperative cancellation/pause flags shared with worker threads.
+#[derive(Clone, Debug, Default)]
+pub struct TaskControl {
+    pub cancel: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+}
+
+impl TaskControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Block while paused, returning `Err(Cancelled)` when cancelled while
+    /// waiting or on entry.
+    pub fn wait_if_paused(&self) -> Result<(), FsError> {
+        loop {
+            if self.is_cancelled() {
+                return Err(FsError::Cancelled);
+            }
+            if !self.is_paused() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    pub fn check_cancelled(&self) -> Result<(), FsError> {
+        if self.is_cancelled() {
+            Err(FsError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Resolve a copy/move destination: an existing directory receives the source
+/// under its own file name, otherwise `dst` is the final path.
+pub fn resolve_destination(src: &Path, dst: &Path) -> PathBuf {
+    if dst.is_dir()
+        && let Some(name) = src.file_name()
+    {
+        return dst.join(name);
+    }
+    dst.to_path_buf()
+}
+
+pub fn path_exists(path: &Path) -> bool {
+    path.exists()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Check whether a copy/move source and destination conflict.
+pub fn check_destination_conflict(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+) -> Result<PathBuf, FsError> {
+    if !src.exists() {
+        return Err(FsError::NotFound(src.to_path_buf()));
+    }
+    let dest = resolve_destination(src, dst);
+    if same_path(src, &dest) {
+        return Err(FsError::Invalid(format!(
+            "source and destination are the same: {}",
+            src.display()
+        )));
+    }
+    if dest.exists() && !overwrite {
+        return Err(FsError::Conflict(dest));
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        // Parent directories are created by the copy worker, matching a
+        // convenient "copy into new path" flow.
+    }
+    Ok(dest)
+}
+
+/// Sum sizes of files under `path` (a file counts as its own length).
+pub fn total_size(path: &Path) -> Result<u64, FsError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            total = total.saturating_add(total_size(&entry.path()).unwrap_or(0));
+        }
+        return Ok(total);
+    }
+    Ok(0)
+}
+
+/// Count filesystem entries under `path` (including `path` itself).
+pub fn count_entries(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        let mut count = 1u64;
+        if let Ok(read) = fs::read_dir(path) {
+            for entry in read.flatten() {
+                count = count.saturating_add(count_entries(&entry.path()));
+            }
+        }
+        count
+    } else {
+        1
+    }
+}
+
+/// Copy a file in chunks, reporting progress and checking cancellation/pause
+/// between chunks. A partially written destination is removed on failure or
+/// cancellation.
+pub fn copy_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, FsError> {
+    control.check_cancelled()?;
+    if dst.exists() && !overwrite {
+        return Err(FsError::Conflict(dst.to_path_buf()));
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut input = File::open(src)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true);
+    if overwrite {
+        options.truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut output = match options.open(dst) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(FsError::Conflict(dst.to_path_buf()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut copied = 0u64;
+    let mut failed: Option<FsError> = None;
+    loop {
+        if let Err(err) = control.wait_if_paused() {
+            failed = Some(err);
+            break;
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                failed = Some(err.into());
+                break;
+            }
+        };
+        if let Err(err) = output.write_all(&buf[..n]) {
+            failed = Some(err.into());
+            break;
+        }
+        copied += n as u64;
+        progress(copied);
+    }
+    if failed.is_none()
+        && let Err(err) = output.flush()
+    {
+        failed = Some(err.into());
+    }
+    drop(output);
+    if let Some(err) = failed {
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(copied)
+}
+
+/// Recursively copy a file or directory tree with progress and cancellation.
+pub fn copy_path_with_progress(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(), FsError> {
+    control.wait_if_paused()?;
+    let meta = fs::symlink_metadata(src).map_err(|_| FsError::NotFound(src.to_path_buf()))?;
+    if meta.is_file() {
+        copy_file_with_progress(src, dst, overwrite, control, progress)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if dst.exists() {
+            if !dst.is_dir() {
+                return Err(FsError::Conflict(dst.to_path_buf()));
+            }
+            // Copying into an existing directory merges; conflicts on files
+            // inside still obey `overwrite`.
+        } else {
+            fs::create_dir_all(dst)?;
+        }
+        let mut entries: Vec<_> = fs::read_dir(src)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FsError::from)?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            control.wait_if_paused()?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_path_with_progress(&child_src, &child_dst, overwrite, control, progress)?;
+        }
+        return Ok(());
+    }
+    Err(FsError::Invalid(format!(
+        "unsupported file type: {}",
+        src.display()
+    )))
+}
+
+fn remove_tree_with_progress(
+    path: &Path,
+    control: &TaskControl,
+    removed: &mut u64,
+) -> Result<(), FsError> {
+    control.wait_if_paused()?;
+    let meta = fs::symlink_metadata(path).map_err(|_| FsError::NotFound(path.to_path_buf()))?;
+    if meta.is_dir() {
+        let entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+        for entry in entries {
+            remove_tree_with_progress(&entry.path(), control, removed)?;
+        }
+        fs::remove_dir(path)?;
+        *removed += 1;
+    } else {
+        fs::remove_file(path)?;
+        *removed += 1;
+    }
+    Ok(())
+}
+
+/// Recursively delete a file or directory tree.
+pub fn delete_path_with_progress(
+    path: &Path,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, FsError> {
+    if !path.exists() {
+        return Err(FsError::NotFound(path.to_path_buf()));
+    }
+    let mut removed = 0u64;
+    remove_tree_with_progress(path, control, &mut removed)?;
+    progress(removed);
+    Ok(removed)
+}
+
+fn file_name_string(path: &Path) -> String {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Human-readable byte size.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// List a directory non-recursively and return its entries.
+pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
+    if !path.is_dir() {
+        return Err(FsError::NotFound(path.to_path_buf()));
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = entry.metadata().ok();
+        let file_type = entry.file_type().ok();
+        out.push(DirEntry {
+            name: file_name_string(&entry.path()),
+            path: entry.path(),
+            is_dir: file_type.map(|t| t.is_dir()).unwrap_or(false),
+            is_symlink: file_type.map(|t| t.is_symlink()).unwrap_or(false),
+            size: meta
+                .as_ref()
+                .map(|m| if m.is_dir() { 0 } else { m.len() })
+                .unwrap_or(0),
+            modified: meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    /// Unix seconds (0 when unavailable).
+    pub modified: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "engawa-fs-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_detects_conflict_and_overwrites_when_requested() {
+        let dir = temp_dir("conflict");
+        let src = dir.join("a.txt");
+        let dst = dir.join("b.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+
+        let control = TaskControl::new();
+        let err = check_destination_conflict(&src, &dst, false).unwrap_err();
+        assert_eq!(err, FsError::Conflict(dst.clone()));
+        let mut progress = |_| {};
+        let err = copy_file_with_progress(&src, &dst, false, &control, &mut progress).unwrap_err();
+        assert!(matches!(err, FsError::Conflict(_)));
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+
+        copy_file_with_progress(&src, &dst, true, &control, &mut progress).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copying_into_directory_uses_source_file_name() {
+        let dir = temp_dir("intodir");
+        let src = dir.join("a.txt");
+        let dest_dir = dir.join("target");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(&src, b"hello").unwrap();
+        let resolved = check_destination_conflict(&src, &dest_dir, false).unwrap();
+        assert_eq!(resolved, dest_dir.join("a.txt"));
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        copy_path_with_progress(&src, &resolved, false, &control, &mut progress).unwrap();
+        assert_eq!(fs::read(resolved).unwrap(), b"hello");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_copy_removes_partial_destination() {
+        let dir = temp_dir("cancel");
+        let src = dir.join("big.bin");
+        let dst = dir.join("out.bin");
+        fs::write(&src, vec![7u8; COPY_CHUNK + 10]).unwrap();
+        let control = TaskControl::new();
+        let cancel = control.clone();
+        let mut first = true;
+        let mut progress = |_done| {
+            if first {
+                first = false;
+                cancel.cancel();
+            }
+        };
+        let err = copy_file_with_progress(&src, &dst, false, &control, &mut progress).unwrap_err();
+        assert_eq!(err, FsError::Cancelled);
+        assert!(!dst.exists(), "partial destination must be cleaned up");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_tree_and_copy_tree() {
+        let dir = temp_dir("tree");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("one.txt"), b"1").unwrap();
+        fs::write(src.join("sub/two.txt"), b"22").unwrap();
+        let dst = dir.join("dst");
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        copy_path_with_progress(&src, &dst, false, &control, &mut progress).unwrap();
+        assert_eq!(fs::read(dst.join("sub/two.txt")).unwrap(), b"22");
+        let mut removed = 0;
+        delete_path_with_progress(&dst, &control, &mut |n| removed = n).unwrap();
+        assert!(removed >= 4);
+        assert!(!dst.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

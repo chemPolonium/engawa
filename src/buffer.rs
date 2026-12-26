@@ -1,0 +1,995 @@
+//! Unified logical character buffer.
+//!
+//! Directory listings, text files, REPL output/input, command bars, task lists
+//! and future search/output panels are all [`LogicalBuffer`] values: a text
+//! model backed by Canvat's [`TextInputState`] editing core plus semantic
+//! annotations, executable ranges, row selection and vector decorations.
+//! Rendering reuses Canvat's grid, text clipping, boundary rules, scrollbar and
+//! vector primitives without inventing a separate widget per panel type.
+
+use std::collections::BTreeSet;
+
+use canvat::{
+    Color, Fill, Key, KeyEvent, MouseButton, MouseEvent, MouseKind, Rect, ScrollState, Style,
+    TextInputState, ThemePalette, View, char_width,
+};
+
+/// A styled character range (character offsets into the buffer text).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BufferSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: Style,
+}
+
+impl BufferSpan {
+    pub fn new(start: usize, end: usize, style: Style) -> Self {
+        Self { start, end, style }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskHotspot {
+    Cancel,
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotspotAction {
+    Command { name: String },
+    DirectoryRow(usize),
+    TaskAction { id: u64, action: TaskHotspot },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BufferHotspot {
+    pub start: usize,
+    pub end: usize,
+    pub action: HotspotAction,
+}
+
+impl BufferHotspot {
+    pub fn new(start: usize, end: usize, action: HotspotAction) -> Self {
+        Self { start, end, action }
+    }
+}
+
+/// Optional vector decoration anchored to a logical row / column range.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decoration {
+    ProgressBar {
+        row: usize,
+        col: u16,
+        width: u16,
+        ratio: f32,
+    },
+    Divider {
+        row: usize,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BufferMetrics {
+    pub content: Rect,
+    pub total_lines: usize,
+    pub visible_lines: usize,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+}
+
+pub struct LogicalBuffer {
+    input: TextInputState,
+    readonly: bool,
+    single_line: bool,
+    show_scrollbar: bool,
+    follow_tail: bool,
+    spans: Vec<BufferSpan>,
+    hotspots: Vec<BufferHotspot>,
+    decorations: Vec<Decoration>,
+    selected_rows: BTreeSet<usize>,
+    pub cursor_row: Option<usize>,
+    view_row: usize,
+    view_col: usize,
+    last_content: Rect,
+    drag_anchor: Option<usize>,
+    last_activity_tick: u64,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+}
+
+impl LogicalBuffer {
+    pub fn readonly() -> Self {
+        let mut input = TextInputState::new();
+        input = input.multiline(true);
+        Self {
+            input,
+            readonly: true,
+            single_line: false,
+            show_scrollbar: true,
+            follow_tail: false,
+            spans: Vec::new(),
+            hotspots: Vec::new(),
+            decorations: Vec::new(),
+            selected_rows: BTreeSet::new(),
+            cursor_row: None,
+            view_row: 0,
+            view_col: 0,
+            last_content: Rect::default(),
+            drag_anchor: None,
+            last_activity_tick: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn editable(single_line: bool) -> Self {
+        let mut input = TextInputState::new();
+        input = input.multiline(!single_line);
+        Self {
+            input,
+            readonly: false,
+            single_line,
+            show_scrollbar: !single_line,
+            follow_tail: false,
+            spans: Vec::new(),
+            hotspots: Vec::new(),
+            decorations: Vec::new(),
+            selected_rows: BTreeSet::new(),
+            cursor_row: None,
+            view_row: 0,
+            view_col: 0,
+            last_content: Rect::default(),
+            drag_anchor: None,
+            last_activity_tick: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn is_single_line(&self) -> bool {
+        self.single_line
+    }
+
+    pub fn set_show_scrollbar(&mut self, show: bool) {
+        self.show_scrollbar = show;
+    }
+
+    pub fn set_follow_tail(&mut self, follow: bool) {
+        self.follow_tail = follow;
+    }
+
+    pub fn text(&self) -> &str {
+        self.input.text()
+    }
+
+    pub fn set_text(&mut self, text: impl AsRef<str>) {
+        self.input.set_text(text);
+        self.spans.clear();
+        self.hotspots.clear();
+        self.decorations.clear();
+        self.selected_rows.clear();
+        self.cursor_row = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.view_row = 0;
+        self.view_col = 0;
+    }
+
+    /// Append text to a (usually read-only) buffer. When follow-tail is on the
+    /// view automatically stays at the bottom.
+    pub fn append_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut content = self.input.text().to_string();
+        content.push_str(text);
+        self.input.set_text(&content);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        if self.follow_tail {
+            let lines = self.line_count();
+            let h = self.last_content.h as usize;
+            self.view_row = lines.saturating_sub(h.max(1));
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.input.line_count()
+    }
+
+    pub fn line(&self, row: usize) -> Option<&str> {
+        self.input.line(row)
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.input.cursor()
+    }
+
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        self.input.selection()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.input.copy_selection()
+    }
+
+    pub fn select_all(&mut self) {
+        if !self.readonly {
+            self.input.select_all();
+        }
+    }
+
+    pub fn set_cursor(&mut self, char_index: usize) {
+        self.input.select_range(char_index, char_index);
+    }
+
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        self.input.select_range(start, end);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.input.clear_selection();
+    }
+
+    pub fn touch(&mut self, ticks: u64) {
+        self.last_activity_tick = ticks;
+    }
+
+    fn snapshot(&self) -> (String, usize) {
+        (self.input.text().to_string(), self.input.cursor())
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.snapshot());
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn restore_snapshot(&mut self, (text, cursor): (String, usize)) {
+        self.input.set_text(&text);
+        self.input.select_range(cursor, cursor);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore_snapshot(prev);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.restore_snapshot(next);
+        true
+    }
+
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if self.readonly || text.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        self.input.insert(text);
+        true
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        if self.readonly || text.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        self.input.paste(text);
+        true
+    }
+
+    pub fn copy_selection(&self) -> Option<String> {
+        self.input.copy_selection()
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        if self.readonly {
+            return None;
+        }
+        let selected = self.input.copy_selection()?;
+        self.push_undo();
+        self.input.cut_selection();
+        Some(selected)
+    }
+
+    /// Handle an editing key. Returns `true` if consumed/changed.
+    pub fn handle_key(&mut self, key: KeyEvent, ticks: u64) -> bool {
+        if self.readonly {
+            return false;
+        }
+        self.last_activity_tick = ticks;
+        if key.ctrl && !key.alt && !key.shift {
+            if matches!(key.key, Key::Char('z' | 'Z')) {
+                return self.undo();
+            }
+            if matches!(key.key, Key::Char('y' | 'Y')) {
+                return self.redo();
+            }
+            if matches!(key.key, Key::Char('a' | 'A')) {
+                self.input.select_all();
+                return true;
+            }
+        }
+        if !key.ctrl && !key.alt {
+            if key.key == Key::Tab && !self.single_line {
+                return self.insert_text("    ");
+            }
+            if self.single_line && matches!(key.key, Key::Enter) {
+                return false;
+            }
+        }
+        let before = self.input.text().to_string();
+        let handled = self.input.handle_key(key, ticks);
+        if handled && self.input.text() != before {
+            // Recreate the pre-edit snapshot from `before` (handle_key already
+            // applied the edit, so rebuild the cursor conservatively at 0 if
+            // needed; in practice input cursor is the post-edit cursor).
+            let cursor_after = self.input.cursor();
+            let delta =
+                self.input.text().chars().count() as isize - before.chars().count() as isize;
+            let before_cursor = (cursor_after as isize - delta).max(0) as usize;
+            self.undo_stack.push((before, before_cursor));
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+        handled
+    }
+
+    pub fn set_spans(&mut self, spans: Vec<BufferSpan>) {
+        self.spans = spans;
+    }
+
+    pub fn spans(&self) -> &[BufferSpan] {
+        &self.spans
+    }
+
+    pub fn set_hotspots(&mut self, hotspots: Vec<BufferHotspot>) {
+        self.hotspots = hotspots;
+    }
+
+    pub fn hotspots(&self) -> &[BufferHotspot] {
+        &self.hotspots
+    }
+
+    pub fn set_decorations(&mut self, decorations: Vec<Decoration>) {
+        self.decorations = decorations;
+    }
+
+    pub fn clear_annotations(&mut self) {
+        self.spans.clear();
+        self.hotspots.clear();
+        self.decorations.clear();
+    }
+
+    pub fn set_selected_rows(&mut self, rows: BTreeSet<usize>) {
+        self.selected_rows = rows;
+    }
+
+    pub fn selected_rows(&self) -> &BTreeSet<usize> {
+        &self.selected_rows
+    }
+
+    pub fn set_cursor_row(&mut self, row: Option<usize>) {
+        self.cursor_row = row;
+    }
+
+    pub fn view_row(&self) -> usize {
+        self.view_row
+    }
+
+    pub fn set_view_row(&mut self, row: usize) {
+        let max = self.line_count().saturating_sub(1);
+        self.view_row = row.min(max);
+    }
+
+    pub fn scroll_by(&mut self, delta: i32) -> bool {
+        let lines = self.line_count();
+        let h = self.last_content.h as usize;
+        let max = lines.saturating_sub(h.max(1));
+        let next = (self.view_row as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
+        let changed = next != self.view_row;
+        self.view_row = next;
+        changed
+    }
+
+    pub fn ensure_row_visible(&mut self, row: usize, height: u16) {
+        let h = height.max(1) as usize;
+        if row < self.view_row {
+            self.view_row = row;
+        } else if row >= self.view_row + h {
+            self.view_row = row + 1 - h;
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self, height: u16) {
+        let lines = self.line_count();
+        self.view_row = lines.saturating_sub(height.max(1) as usize);
+    }
+
+    /// Character ranges of each logical line: `(start, end)` excluding `\n`.
+    fn line_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in self.input.text().chars().enumerate() {
+            if ch == '\n' {
+                out.push((start, idx));
+                start = idx + 1;
+            }
+        }
+        let total = self.input.text().chars().count();
+        out.push((start, total));
+        out
+    }
+
+    fn line_col_of_char(&self, ranges: &[(usize, usize)], char_index: usize) -> (usize, usize) {
+        let total = self.input.text().chars().count();
+        let idx = char_index.min(total);
+        for (row, (start, end)) in ranges.iter().enumerate() {
+            if idx <= *end || row + 1 == ranges.len() {
+                return (
+                    row,
+                    idx.saturating_sub(*start).min(end.saturating_sub(*start)),
+                );
+            }
+        }
+        (0, 0)
+    }
+
+    fn display_col_of_char_in_line(&self, line: &str, col: usize) -> u16 {
+        line.chars()
+            .take(col)
+            .map(char_width)
+            .fold(0u16, |a, b| a.saturating_add(b))
+    }
+
+    pub fn cursor_line_col(&self) -> (usize, u16) {
+        let ranges = self.line_ranges();
+        let (row, col) = self.line_col_of_char(&ranges, self.cursor());
+        let line = self.line(row).unwrap_or("");
+        (row, self.display_col_of_char_in_line(line, col))
+    }
+
+    /// Map a buffer-local screen cell to `(line, char column within line)`.
+    pub fn hit_position(&self, x: u16, y: u16) -> Option<(usize, usize)> {
+        let area = self.last_content;
+        if area.is_empty() || x < area.x || y < area.y || x >= area.right() || y >= area.bottom() {
+            return None;
+        }
+        let row = self.view_row + (y - area.y) as usize;
+        let ranges = self.line_ranges();
+        if row >= ranges.len() {
+            return None;
+        }
+        let target = self.view_col as u32 + (x - area.x) as u32;
+        let line = self.line(row).unwrap_or("");
+        let mut col = 0u32;
+        for (ci, ch) in line.chars().enumerate() {
+            let w = char_width(ch).max(1) as u32;
+            if target < col + w {
+                return Some((row, ci));
+            }
+            col += w;
+        }
+        Some((row, line.chars().count()))
+    }
+
+    pub fn row_at(&self, x: u16, y: u16) -> Option<usize> {
+        self.hit_position(x, y).map(|(row, _)| row)
+    }
+
+    pub fn last_content_height(&self) -> u16 {
+        self.last_content.h
+    }
+
+    /// Move the edit cursor to a screen cell within the last rendered rect.
+    pub fn cursor_from_screen(&mut self, x: u16, y: u16) {
+        let idx = self.char_index_at_point(x, y);
+        self.set_cursor(idx);
+    }
+
+    pub fn hotspot_at(&self, x: u16, y: u16) -> Option<HotspotAction> {
+        let area = self.last_content;
+        if area.is_empty() || !area.contains(x, y) {
+            return None;
+        }
+        let row = self.view_row + (y - area.y) as usize;
+        let ranges = self.line_ranges();
+        let (line_start, line_end) = *ranges.get(row)?;
+        let line = self.line(row)?;
+        let target_col = self.view_col as u32 + (x - area.x) as u32;
+        // Find the character index under the pointer, if any.
+        let mut display_col = 0u32;
+        let mut pointer_char = None;
+        for (ci, ch) in line.chars().enumerate() {
+            let w = char_width(ch).max(1) as u32;
+            if target_col >= display_col && target_col < display_col + w {
+                pointer_char = Some(line_start + ci);
+                break;
+            }
+            display_col += w;
+        }
+        let char_idx = pointer_char?;
+        self.hotspots
+            .iter()
+            .find(|h| char_idx >= h.start && char_idx < h.end && h.end <= line_end.max(line_start))
+            .map(|h| h.action.clone())
+    }
+
+    /// Convert a buffer-local cell to a character index for editing.
+    fn char_index_at_point(&self, x: u16, y: u16) -> usize {
+        let area = self.last_content;
+        let ranges = self.line_ranges();
+        let total = self.input.text().chars().count();
+        if area.is_empty() {
+            return 0;
+        }
+        let clamped_y = y.clamp(area.y, area.bottom().saturating_sub(1));
+        let row =
+            (self.view_row + (clamped_y - area.y) as usize).min(ranges.len().saturating_sub(1));
+        let (start, end) = ranges[row];
+        let line = self.line(row).unwrap_or("");
+        let local_x = if x < area.x { 0 } else { (x - area.x) as u32 };
+        let target = self.view_col as u32 + local_x;
+        let mut col = 0u32;
+        for (ci, ch) in line.chars().enumerate() {
+            let w = char_width(ch).max(1) as u32;
+            if target < col + w {
+                let char_offset = if target > col + w / 2 { ci + 1 } else { ci };
+                return (start + char_offset).min(end).min(total);
+            }
+            col += w;
+        }
+        end.min(total)
+    }
+
+    /// Mouse interaction for an editable buffer rendered into its last rect.
+    pub fn handle_mouse_edit(&mut self, mouse: MouseEvent, ticks: u64) -> bool {
+        if self.readonly {
+            return false;
+        }
+        match mouse.kind {
+            MouseKind::Down(MouseButton::Left) => {
+                let idx = self.char_index_at_point(mouse.x, mouse.y);
+                self.last_activity_tick = ticks;
+                if mouse.clicks >= 3 {
+                    self.input.select_all();
+                    self.drag_anchor = None;
+                } else if mouse.clicks >= 2 {
+                    let text: Vec<char> = self.input.text().chars().collect();
+                    let mut start = idx.min(text.len());
+                    let mut end = start;
+                    while start > 0 && (text[start - 1].is_alphanumeric() || text[start - 1] == '_')
+                    {
+                        start -= 1;
+                    }
+                    while end < text.len() && (text[end].is_alphanumeric() || text[end] == '_') {
+                        end += 1;
+                    }
+                    if start == end && end < text.len() {
+                        end += 1;
+                    }
+                    self.input.select_range(start, end);
+                    self.drag_anchor = Some(start);
+                } else if mouse.shift {
+                    self.input.select_range(self.input.cursor(), idx);
+                } else {
+                    self.input.select_range(idx, idx);
+                    self.drag_anchor = Some(idx);
+                }
+                true
+            }
+            MouseKind::Drag(MouseButton::Left) => {
+                if let Some(anchor) = self.drag_anchor {
+                    let idx = self.char_index_at_point(mouse.x, mouse.y);
+                    self.input.select_range(anchor, idx);
+                    self.last_activity_tick = ticks;
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseKind::Up(MouseButton::Left) => self.drag_anchor.take().is_some(),
+            _ => false,
+        }
+    }
+
+    fn style_for_char(
+        &self,
+        base: Style,
+        char_idx: usize,
+        selection: Option<(usize, usize)>,
+        palette: &ThemePalette,
+    ) -> Style {
+        let mut style = base;
+        for span in &self.spans {
+            if char_idx >= span.start && char_idx < span.end {
+                if span.style.fg != Color::Reset {
+                    style.fg = span.style.fg;
+                }
+                if span.style.bg != Color::Reset {
+                    style.bg = span.style.bg;
+                }
+                style.mods = style.mods.union(span.style.mods);
+            }
+        }
+        if let Some((s, e)) = selection
+            && char_idx >= s
+            && char_idx < e
+        {
+            style.bg = palette.accent_bg;
+            style.fg = palette.strong;
+            style.mods = style.mods.union(canvat::Mods::BOLD);
+        }
+        style
+    }
+
+    /// Render into `rect` using Canvat grid primitives. Returns geometry metrics.
+    pub fn render(
+        &mut self,
+        view: &mut View<'_>,
+        rect: Rect,
+        palette: &ThemePalette,
+        background: Color,
+        focused: bool,
+        ticks: u64,
+    ) -> BufferMetrics {
+        if rect.is_empty() {
+            return BufferMetrics::default();
+        }
+        let lines: Vec<String> = self.input.text().split('\n').map(str::to_string).collect();
+        let total_lines = lines.len();
+        let has_scrollbar = self.show_scrollbar && rect.w > 4;
+        let content = Rect::new(
+            rect.x,
+            rect.y,
+            rect.w.saturating_sub(u16::from(has_scrollbar)),
+            rect.h,
+        );
+        self.last_content = content;
+        let base = Style::new().fg(palette.text).bg(background);
+        view.fill_style(content, base);
+        if has_scrollbar {
+            let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
+            view.fill_style(lane, Style::new().fg(palette.text).bg(background));
+        }
+        if content.is_empty() {
+            return BufferMetrics::default();
+        }
+
+        // Keep the edit cursor visible.
+        let (cursor_line, cursor_col) = self.cursor_line_col();
+        if !self.readonly {
+            let h = content.h as usize;
+            if cursor_line < self.view_row {
+                self.view_row = cursor_line;
+            } else if cursor_line >= self.view_row + h {
+                self.view_row = cursor_line + 1 - h;
+            }
+            let w = content.w;
+            if cursor_col < self.view_col as u16 {
+                self.view_col = cursor_col as usize;
+            } else if cursor_col >= (self.view_col as u16).saturating_add(w) && w > 0 {
+                self.view_col = (cursor_col + 1 - w) as usize;
+            }
+        }
+        let max_view_row = total_lines.saturating_sub(content.h as usize);
+        if self.follow_tail {
+            self.view_row = max_view_row;
+        }
+        self.view_row = self.view_row.min(max_view_row);
+
+        let ranges = self.line_ranges();
+        let selection = self.selection();
+        let content_w = content.w;
+        let view_col = self.view_col;
+        let view_col_limit = view_col.saturating_add(content_w as usize);
+        for screen_row in 0..content.h {
+            let line_idx = self.view_row + screen_row as usize;
+            let Some(line) = lines.get(line_idx) else {
+                break;
+            };
+            let y = content.y + screen_row;
+            let mut row_base = base;
+            if self.selected_rows.contains(&line_idx) {
+                row_base.bg = palette.selection_row;
+                row_base.fg = palette.strong;
+            }
+            if self.cursor_row == Some(line_idx) && !self.selected_rows.contains(&line_idx) {
+                row_base.bg = palette.panel_alt;
+                row_base.fg = palette.strong;
+            }
+            let line_start = ranges.get(line_idx).map(|r| r.0).unwrap_or(0);
+
+            // Group characters into styled runs clipped horizontally.
+            let mut display_col = 0u16;
+            let mut run_text = String::new();
+            let mut run_style: Option<Style> = None;
+            let mut run_x = 0u16;
+            let flush = |view: &mut View<'_>, text: &str, style: Style, x: u16| {
+                if !text.is_empty() && x < content_w {
+                    view.print(content.x.saturating_add(x), y, text, style);
+                }
+            };
+            for (ci, ch) in line.chars().enumerate() {
+                let width = char_width(ch).max(1);
+                let char_idx = line_start + ci;
+                let style = self.style_for_char(row_base, char_idx, selection, palette);
+                let start = display_col;
+                display_col = display_col.saturating_add(width);
+                let start_usize = usize::from(start);
+                if start_usize >= view_col_limit {
+                    break;
+                }
+                if usize::from(display_col) <= view_col {
+                    continue;
+                }
+                let x = start_usize.saturating_sub(view_col) as u16;
+                if run_style != Some(style)
+                    || (!run_text.is_empty()
+                        && run_x.saturating_add(canvat::text_width(&run_text)) != x)
+                {
+                    if let Some(prev_style) = run_style.take() {
+                        flush(view, &run_text, prev_style, run_x);
+                    }
+                    run_text.clear();
+                    run_style = Some(style);
+                    run_x = x;
+                }
+                run_text.push(ch);
+            }
+            if let Some(style) = run_style {
+                flush(view, &run_text, style, run_x);
+            }
+        }
+
+        // Vector decorations (progress bars etc.).
+        for deco in &self.decorations {
+            match deco {
+                Decoration::ProgressBar {
+                    row,
+                    col,
+                    width,
+                    ratio,
+                } => {
+                    if *row < self.view_row || *row >= self.view_row + content.h as usize {
+                        continue;
+                    }
+                    let y = content.y + (*row - self.view_row) as u16;
+                    let x = content.x.saturating_add(*col);
+                    let max_w = content.right().saturating_sub(x);
+                    let w = (*width).min(max_w);
+                    if w == 0 {
+                        continue;
+                    }
+                    let mut canvas = view.vector(Rect::new(x, y, w, 1));
+                    canvas.fill_rect(0.0, 0.28, w as f32, 0.44, Fill::new(palette.border_soft));
+                    let fill_w = (w as f32 * ratio.clamp(0.0, 1.0)).max(0.0);
+                    if fill_w > 0.0 {
+                        canvas.fill_rect(0.0, 0.28, fill_w, 0.44, Fill::new(palette.accent));
+                    }
+                }
+                Decoration::Divider { row } => {
+                    if *row < self.view_row || *row >= self.view_row + content.h as usize {
+                        continue;
+                    }
+                    let y = content.y + (*row - self.view_row) as u16;
+                    view.hline(
+                        content.x,
+                        y,
+                        content.w,
+                        canvat::Line::thin(palette.border_soft),
+                    );
+                }
+            }
+        }
+
+        // Edit cursor.
+        if !self.readonly && focused {
+            let elapsed = ticks.saturating_sub(self.last_activity_tick);
+            let visible = (elapsed / 6).is_multiple_of(2);
+            if visible
+                && cursor_line >= self.view_row
+                && cursor_line < self.view_row + content.h as usize
+                && usize::from(cursor_col) >= self.view_col
+                && usize::from(cursor_col) < self.view_col.saturating_add(content_w as usize)
+            {
+                let cx = content.x + (usize::from(cursor_col) - self.view_col) as u16;
+                let cy = content.y + (cursor_line - self.view_row) as u16;
+                let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
+                let ranges = self.line_ranges();
+                let (line_start, _line_end) = ranges.get(cursor_line).copied().unwrap_or((0, 0));
+                let (_, cursor_char_col) = self.line_col_of_char(&ranges, self.cursor());
+                let line = self.line(cursor_line).unwrap_or("");
+                let glyph = line.chars().nth(cursor_char_col).unwrap_or(' ');
+                let mut buf = [0u8; 4];
+                let text = if glyph == '\n' {
+                    " "
+                } else {
+                    glyph.encode_utf8(&mut buf)
+                };
+                let _ = line_start;
+                view.print(cx, cy, text, cursor_style);
+            }
+        }
+
+        // Vertical scrollbar on the right.
+        if has_scrollbar {
+            let mut scroll = ScrollState::with_len(total_lines);
+            scroll.set_viewport(content.h);
+            scroll.scroll_to(self.view_row);
+            let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
+            let style = palette.scrollbar_style();
+            scroll.draw_scrollbar(view, lane, &style);
+        }
+
+        BufferMetrics {
+            content,
+            total_lines,
+            visible_lines: content.h as usize,
+            cursor_line,
+            cursor_col: cursor_col as usize,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canvat::{Buffer, Theme};
+
+    #[test]
+    fn editing_insert_delete_selection_and_undo() {
+        let mut buf = LogicalBuffer::editable(false);
+        buf.insert_text("hello\nworld");
+        assert_eq!(buf.text(), "hello\nworld");
+        buf.set_cursor(5);
+        buf.insert_text("!");
+        assert_eq!(buf.text(), "hello!\nworld");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello\nworld");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello!\nworld");
+        buf.select_range(0, 5);
+        assert_eq!(buf.selected_text().as_deref(), Some("hello"));
+        assert_eq!(buf.cut_selection().as_deref(), Some("hello"));
+        assert_eq!(buf.text(), "!\nworld");
+    }
+
+    #[test]
+    fn readonly_buffer_rejects_edits() {
+        let mut buf = LogicalBuffer::readonly();
+        buf.set_text("abc");
+        assert!(!buf.insert_text("x"));
+        assert_eq!(buf.text(), "abc");
+        let key = KeyEvent {
+            key: Key::Char('x'),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert!(!buf.handle_key(key, 0));
+    }
+
+    #[test]
+    fn command_hotspot_hit_testing_respects_spans() {
+        let mut buf = LogicalBuffer::editable(true);
+        buf.set_text("copy refresh");
+        buf.set_hotspots(vec![
+            BufferHotspot::new(
+                0,
+                4,
+                HotspotAction::Command {
+                    name: "copy".into(),
+                },
+            ),
+            BufferHotspot::new(
+                5,
+                12,
+                HotspotAction::Command {
+                    name: "refresh".into(),
+                },
+            ),
+        ]);
+        let mut screen = Buffer::new(30, 3);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(2, 1, 20, 1),
+            &Theme::orange().palette,
+            Color::hex(0xFFFFFF),
+            true,
+            0,
+        );
+        assert_eq!(
+            buf.hotspot_at(3, 1),
+            Some(HotspotAction::Command {
+                name: "copy".into()
+            })
+        );
+        assert_eq!(
+            buf.hotspot_at(9, 1),
+            Some(HotspotAction::Command {
+                name: "refresh".into()
+            })
+        );
+        assert_eq!(buf.hotspot_at(3, 2), None);
+    }
+
+    #[test]
+    fn render_writes_spans_and_row_selection() {
+        let mut buf = LogicalBuffer::readonly();
+        buf.set_text("alpha\nbeta\ngamma");
+        buf.set_spans(vec![BufferSpan::new(
+            0,
+            5,
+            Style::new().fg(Color::hex(0xAA0000)).bold(),
+        )]);
+        let mut screen = Buffer::new(12, 4);
+        let mut view = screen.view();
+        let metrics = buf.render(
+            &mut view,
+            Rect::new(0, 0, 12, 4),
+            &Theme::orange().palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        assert_eq!(metrics.total_lines, 3);
+        assert_eq!(screen.cell(0, 0).ch, 'a');
+        assert_eq!(screen.cell(0, 0).style.fg, Color::hex(0xAA0000));
+        assert!(screen.cell(0, 0).style.mods.contains(canvat::Mods::BOLD));
+        assert_eq!(screen.cell(0, 2).ch, 'g');
+    }
+
+    #[test]
+    fn scrolling_tracks_long_output() {
+        let mut buf = LogicalBuffer::readonly();
+        buf.set_follow_tail(true);
+        buf.set_text(
+            (0..30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut screen = Buffer::new(20, 5);
+        let mut view = screen.view();
+        let metrics = buf.render(
+            &mut view,
+            Rect::new(0, 0, 20, 5),
+            &Theme::orange().palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        assert_eq!(metrics.visible_lines, 5);
+        assert_eq!(buf.view_row(), 25);
+        // Last visible row shows line 29.
+        let text: String = (0..20).map(|x| screen.cell(x, 4).ch).collect::<String>();
+        assert!(text.starts_with("line 29"), "{text:?}");
+    }
+}

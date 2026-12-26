@@ -1,0 +1,854 @@
+//! Workspace model: columns, panels, focus and layout operations.
+//!
+//! The layout is deliberately flat: columns in a row, panels stacked inside a
+//! column, with no arbitrary recursive splits. All columns and panels are
+//! equal citizens; copying/moving operations belong to a command invocation,
+//! not to a permanent source/target panel pair.
+
+use std::path::{Path, PathBuf};
+
+use canvat::{Rect, text_width};
+
+use crate::buffer::LogicalBuffer;
+use crate::commands::InvocationContext;
+use crate::layout::{
+    ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
+    compute_layout,
+};
+use crate::panels::{DirectoryPanel, EditorPanel, ReplPanel, SearchPanel, TasksPanel};
+
+#[allow(clippy::large_enum_variant)]
+pub enum PanelContent {
+    Directory(DirectoryPanel),
+    Editor(EditorPanel),
+    Repl(ReplPanel),
+    Tasks(TasksPanel),
+    Search(SearchPanel),
+}
+
+impl PanelContent {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            PanelContent::Directory(_) => "directory",
+            PanelContent::Editor(_) => "editor",
+            PanelContent::Repl(_) => "repl",
+            PanelContent::Tasks(_) => "tasks",
+            PanelContent::Search(_) => "search",
+        }
+    }
+
+    pub fn is_editor(&self) -> bool {
+        matches!(self, PanelContent::Editor(_))
+    }
+}
+
+pub struct Panel {
+    pub id: PanelId,
+    pub weight: u16,
+    pub command: LogicalBuffer,
+    pub content: PanelContent,
+}
+
+impl Panel {
+    pub fn kind_name(&self) -> &'static str {
+        self.content.kind_name()
+    }
+
+    pub fn title(&self) -> String {
+        match &self.content {
+            PanelContent::Directory(dir) => {
+                let path = dir.path.display().to_string();
+                let shown = if path.chars().count() > 20 {
+                    format!(
+                        "…{}",
+                        path.chars()
+                            .rev()
+                            .take(19)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>()
+                    )
+                } else {
+                    path
+                };
+                format!("Dir {shown}")
+            }
+            PanelContent::Editor(ed) => {
+                let dirty = if ed.is_dirty() { "*" } else { "" };
+                format!("Edit {dirty}{}", ed.file_name())
+            }
+            PanelContent::Repl(_) => "Scheme REPL".into(),
+            PanelContent::Tasks(_) => "Tasks".into(),
+            PanelContent::Search(s) => format!("Search {}", s.root.display()),
+        }
+    }
+
+    pub fn title_width(&self) -> u16 {
+        let width = text_width(&self.title()).saturating_add(2);
+        width.clamp(6, 24)
+    }
+
+    pub fn path_for_context(&self) -> Option<String> {
+        match &self.content {
+            PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
+            PanelContent::Editor(ed) => Some(ed.path.display().to_string()),
+            PanelContent::Search(s) => Some(s.root.display().to_string()),
+            _ => None,
+        }
+    }
+
+    fn default_command_text(kind: &str) -> &'static str {
+        match kind {
+            "directory" => "cp mv rm ren mkdir touch ls",
+            "editor" => "save close",
+            "repl" => "stop clear close",
+            "tasks" => "clear close",
+            "search" => "find close",
+            _ => "close",
+        }
+    }
+}
+
+pub struct Column {
+    pub id: ColumnId,
+    pub weight: f32,
+    pub command: LogicalBuffer,
+    pub panels: Vec<Panel>,
+}
+
+impl Column {
+    fn new(id: ColumnId) -> Self {
+        let mut command = LogicalBuffer::editable(true);
+        command.set_show_scrollbar(false);
+        command.set_text("dir edit repl tasks close");
+        Self {
+            id,
+            weight: 1.0,
+            command,
+            panels: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandTarget {
+    Global,
+    Column(ColumnId),
+    Panel(PanelId),
+}
+
+pub struct Workspace {
+    pub global_command: LogicalBuffer,
+    pub columns: Vec<Column>,
+    next_column_id: u64,
+    next_panel_id: u64,
+    pub focus_panel: Option<PanelId>,
+    pub focus_command: Option<CommandTarget>,
+    pub active_column: Option<ColumnId>,
+}
+
+pub struct WorkspaceSnapshot {
+    pub column_weights: Vec<f32>,
+    /// Per-column ordered panel ids with their weights.
+    pub panels: Vec<(ColumnId, Vec<(PanelId, u16)>)>,
+}
+
+impl Workspace {
+    pub fn snapshot_layout(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            column_weights: self.columns.iter().map(|c| c.weight).collect(),
+            panels: self
+                .columns
+                .iter()
+                .map(|c| (c.id, c.panels.iter().map(|p| (p.id, p.weight)).collect()))
+                .collect(),
+        }
+    }
+
+    pub fn restore_layout(&mut self, snapshot: &WorkspaceSnapshot) -> bool {
+        for (col, weight) in self.columns.iter_mut().zip(snapshot.column_weights.iter()) {
+            col.weight = *weight;
+        }
+        let mut pool: std::collections::HashMap<PanelId, Panel> = std::collections::HashMap::new();
+        for col in &mut self.columns {
+            for panel in col.panels.drain(..) {
+                pool.insert(panel.id, panel);
+            }
+        }
+        let mut ok = true;
+        for (col_id, entries) in &snapshot.panels {
+            let Some(col) = self.columns.iter_mut().find(|c| c.id == *col_id) else {
+                ok = false;
+                continue;
+            };
+            col.panels.clear();
+            for (id, weight) in entries {
+                if let Some(mut panel) = pool.remove(id) {
+                    panel.weight = *weight;
+                    col.panels.push(panel);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        // Any leftover panels (should not happen) are reattached to avoid loss.
+        if !pool.is_empty() {
+            if let Some(col) = self.columns.first_mut() {
+                for (_, panel) in pool.drain() {
+                    col.panels.push(panel);
+                }
+            }
+            ok = false;
+        }
+        ok
+    }
+}
+
+impl Workspace {
+    pub fn new(start_dir: impl AsRef<Path>) -> Self {
+        let start_dir = start_dir.as_ref().to_path_buf();
+        let mut global_command = LogicalBuffer::editable(true);
+        global_command.set_show_scrollbar(false);
+        global_command.set_text("col dir edit repl tasks find");
+        let mut workspace = Self {
+            global_command,
+            columns: Vec::new(),
+            next_column_id: 1,
+            next_panel_id: 1,
+            focus_panel: None,
+            focus_command: None,
+            active_column: None,
+        };
+        // Acme-style initial layout: left column opens the current directory,
+        // right column is empty and waits for the user to open content.
+        let left = workspace.make_column();
+        let dir = DirectoryPanel::open(start_dir);
+        let panel_id = workspace.push_panel_into(left, PanelContent::Directory(dir), 20);
+        let right = workspace.make_column();
+        workspace.global_command.set_cursor(0);
+        workspace.focus_panel = Some(panel_id);
+        workspace.active_column = Some(left);
+        let _ = right;
+        workspace
+    }
+
+    fn make_column(&mut self) -> ColumnId {
+        let id = ColumnId(self.next_column_id);
+        self.next_column_id = self.next_column_id.saturating_add(1);
+        self.columns.push(Column::new(id));
+        id
+    }
+
+    fn make_panel(&mut self, content: PanelContent, weight: u16) -> Panel {
+        let id = PanelId(self.next_panel_id);
+        self.next_panel_id = self.next_panel_id.saturating_add(1);
+        let mut command = LogicalBuffer::editable(true);
+        command.set_show_scrollbar(false);
+        command.set_text(Panel::default_command_text(content.kind_name()));
+        Panel {
+            id,
+            weight: weight.max(4),
+            command,
+            content,
+        }
+    }
+
+    fn push_panel_into(&mut self, column: ColumnId, content: PanelContent, weight: u16) -> PanelId {
+        let panel = self.make_panel(content, weight);
+        let id = panel.id;
+        if let Some(col) = self.columns.iter_mut().find(|c| c.id == column) {
+            col.panels.push(panel);
+            self.focus_panel = Some(id);
+            self.focus_command = None;
+            self.active_column = Some(column);
+        }
+        id
+    }
+
+    pub fn add_column(&mut self) -> ColumnId {
+        let id = self.make_column();
+        // Rebalance horizontal space equally across all columns.
+        for c in &mut self.columns {
+            c.weight = 1.0;
+        }
+        self.active_column = Some(id);
+        id
+    }
+
+    pub fn remove_column(&mut self, id: ColumnId) -> bool {
+        if self.columns.len() <= 1 {
+            return false;
+        }
+        let Some(pos) = self.columns.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let removed = self.columns.remove(pos);
+        let removed_ids: Vec<PanelId> = removed.panels.iter().map(|p| p.id).collect();
+        if self.focus_panel.is_some_and(|f| removed_ids.contains(&f)) {
+            self.focus_panel = self
+                .columns
+                .iter()
+                .flat_map(|c| c.panels.iter().map(|p| p.id))
+                .next();
+        }
+        if let Some(CommandTarget::Column(cid)) = self.focus_command
+            && !self.columns.iter().any(|c| c.id == cid)
+        {
+            self.focus_command = None;
+        } else if let Some(CommandTarget::Panel(pid)) = self.focus_command
+            && removed_ids.contains(&pid)
+        {
+            self.focus_command = None;
+        }
+        if self.active_column == Some(id) {
+            self.active_column = self
+                .columns
+                .get(pos.min(self.columns.len() - 1))
+                .map(|c| c.id);
+        }
+        true
+    }
+
+    pub fn column(&self, id: ColumnId) -> Option<&Column> {
+        self.columns.iter().find(|c| c.id == id)
+    }
+
+    pub fn column_mut(&mut self, id: ColumnId) -> Option<&mut Column> {
+        self.columns.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn column_index(&self, id: ColumnId) -> Option<usize> {
+        self.columns.iter().position(|c| c.id == id)
+    }
+
+    pub fn panel(&self, id: PanelId) -> Option<&Panel> {
+        self.columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .find(|p| p.id == id)
+    }
+
+    pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
+        self.columns
+            .iter_mut()
+            .flat_map(|c| c.panels.iter_mut())
+            .find(|p| p.id == id)
+    }
+
+    pub fn panel_location(&self, id: PanelId) -> Option<(usize, usize)> {
+        for (ci, col) in self.columns.iter().enumerate() {
+            if let Some(pi) = col.panels.iter().position(|p| p.id == id) {
+                return Some((ci, pi));
+            }
+        }
+        None
+    }
+
+    pub fn panel_column(&self, id: PanelId) -> Option<ColumnId> {
+        self.panel_location(id)
+            .and_then(|(ci, _)| self.columns.get(ci).map(|c| c.id))
+    }
+
+    pub fn default_target_column(&self, preferred: Option<ColumnId>) -> Option<ColumnId> {
+        preferred
+            .filter(|id| self.columns.iter().any(|c| c.id == *id))
+            .or(self.active_column)
+            .filter(|id| self.columns.iter().any(|c| c.id == *id))
+            .or_else(|| self.focus_panel.and_then(|p| self.panel_column(p)))
+            .or_else(|| self.columns.first().map(|c| c.id))
+    }
+
+    pub fn add_panel(&mut self, column: Option<ColumnId>, content: PanelContent) -> PanelId {
+        let target = self
+            .default_target_column(column)
+            .unwrap_or_else(|| self.add_column());
+        self.push_panel_into(target, content, 20)
+    }
+
+    pub fn add_directory_panel(&mut self, column: Option<ColumnId>, path: PathBuf) -> PanelId {
+        self.add_panel(column, PanelContent::Directory(DirectoryPanel::open(path)))
+    }
+
+    pub fn add_editor_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        path: PathBuf,
+    ) -> Result<PanelId, String> {
+        let editor = EditorPanel::open(path)?;
+        Ok(self.add_panel(column, PanelContent::Editor(editor)))
+    }
+
+    pub fn add_repl_panel(&mut self, column: Option<ColumnId>) -> PanelId {
+        self.add_panel(column, PanelContent::Repl(ReplPanel::new()))
+    }
+
+    pub fn add_tasks_panel(&mut self, column: Option<ColumnId>) -> PanelId {
+        self.add_panel(column, PanelContent::Tasks(TasksPanel::new()))
+    }
+
+    pub fn add_search_panel(&mut self, column: Option<ColumnId>, root: PathBuf) -> PanelId {
+        self.add_panel(column, PanelContent::Search(SearchPanel::new(root)))
+    }
+
+    pub fn remove_panel(&mut self, id: PanelId) -> Option<Panel> {
+        let (ci, pi) = self.panel_location(id)?;
+        let column_id = self.columns[ci].id;
+        let removed = self.columns[ci].panels.remove(pi);
+        if self.focus_panel == Some(id) {
+            self.focus_panel = self
+                .columns
+                .get(ci)
+                .and_then(|c| {
+                    c.panels
+                        .get(pi)
+                        .or_else(|| c.panels.get(pi.saturating_sub(1)))
+                })
+                .map(|p| p.id)
+                .or_else(|| {
+                    self.columns
+                        .iter()
+                        .flat_map(|c| c.panels.iter())
+                        .map(|p| p.id)
+                        .next()
+                });
+        }
+        if self.focus_command == Some(CommandTarget::Panel(id)) {
+            self.focus_command = None;
+        }
+        if self.active_column == Some(column_id)
+            && !self
+                .columns
+                .iter()
+                .any(|c| c.id == column_id && !c.panels.is_empty())
+        {
+            // Keep active column; empty columns are valid.
+        }
+        Some(removed)
+    }
+
+    pub fn move_panel(
+        &mut self,
+        id: PanelId,
+        target_column: ColumnId,
+        target_index: usize,
+    ) -> bool {
+        let Some((source_ci, source_pi)) = self.panel_location(id) else {
+            return false;
+        };
+        let Some(target_ci) = self.column_index(target_column) else {
+            return false;
+        };
+        let mut index = target_index.min(self.columns[target_ci].panels.len());
+        if source_ci == target_ci {
+            if source_pi < index {
+                index = index.saturating_sub(1);
+            }
+            index = index.min(self.columns[target_ci].panels.len().saturating_sub(1));
+            if source_pi == index {
+                return false;
+            }
+            let panel = self.columns[source_ci].panels.remove(source_pi);
+            self.columns[target_ci].panels.insert(index, panel);
+        } else {
+            let panel = self.columns[source_ci].panels.remove(source_pi);
+            self.columns[target_ci].panels.insert(index, panel);
+        }
+        self.focus_panel = Some(id);
+        self.active_column = Some(target_column);
+        self.focus_command = None;
+        true
+    }
+
+    pub fn set_column_panels_weights(&mut self, column: ColumnId, weights: &[u16]) {
+        if let Some(col) = self.column_mut(column) {
+            for (panel, weight) in col.panels.iter_mut().zip(weights.iter().copied()) {
+                panel.weight = weight.max(1);
+            }
+        }
+    }
+
+    pub fn column_panel_weights(&self, column: ColumnId) -> Vec<u16> {
+        self.column(column)
+            .map(|c| c.panels.iter().map(|p| p.weight).collect())
+            .unwrap_or_default()
+    }
+
+    /// Resize the boundary between panel `boundary - 1` and `boundary` in a
+    /// column by `delta` character rows. Positive delta grows the upper panel.
+    pub fn resize_panel_boundary(&mut self, column: ColumnId, boundary: usize, delta: i32) -> bool {
+        let Some(col) = self.column_mut(column) else {
+            return false;
+        };
+        if boundary == 0 || boundary >= col.panels.len() {
+            return false;
+        }
+        let upper = i32::from(col.panels[boundary - 1].weight);
+        let lower = i32::from(col.panels[boundary].weight);
+        let new_upper = (upper + delta).max(1);
+        let new_lower = (lower - delta).max(1);
+        if new_upper == upper && new_lower == lower {
+            return false;
+        }
+        col.panels[boundary - 1].weight = new_upper as u16;
+        col.panels[boundary].weight = new_lower as u16;
+        true
+    }
+
+    pub fn swap_panels_in_column(&mut self, column: ColumnId, a: usize, b: usize) -> bool {
+        let Some(col) = self.column_mut(column) else {
+            return false;
+        };
+        if a >= col.panels.len() || b >= col.panels.len() || a == b {
+            return false;
+        }
+        col.panels.swap(a, b);
+        true
+    }
+
+    /// Resize the divider between column `index` and `index + 1` by
+    /// `delta_cells` (positive moves the divider right). Restores `start_weights`
+    /// first so callers can apply an absolute drag delta from drag start.
+    pub fn resize_column_divider(
+        &mut self,
+        index: usize,
+        start_weights: &[f32],
+        delta_cells: i32,
+        workspace_width: u16,
+    ) -> bool {
+        if index + 1 >= self.columns.len() || workspace_width == 0 {
+            return false;
+        }
+        if start_weights.len() == self.columns.len() {
+            for (col, w) in self.columns.iter_mut().zip(start_weights.iter()) {
+                col.weight = w.max(0.01);
+            }
+        }
+        let total_weight: f32 = self.columns.iter().map(|c| c.weight.max(0.01)).sum();
+        if total_weight <= 0.0 {
+            return false;
+        }
+        let per_cell = total_weight / workspace_width as f32;
+        let min_cells = MIN_COLUMN_WIDTH.min(workspace_width / 2).max(1) as f32;
+        let min_weight = per_cell * min_cells;
+        let left = self.columns[index].weight;
+        let right = self.columns[index + 1].weight;
+        let pair = left + right;
+        let target_left = (left + delta_cells as f32 * per_cell)
+            .clamp(min_weight, (pair - min_weight).max(min_weight));
+        if (target_left - left).abs() < f32::EPSILON {
+            return false;
+        }
+        self.columns[index].weight = target_left;
+        self.columns[index + 1].weight = (pair - target_left).max(0.01);
+        true
+    }
+
+    pub fn column_weights(&self) -> Vec<f32> {
+        self.columns.iter().map(|c| c.weight).collect()
+    }
+
+    pub fn layout_inputs(&self) -> Vec<LayoutColumn> {
+        self.columns
+            .iter()
+            .map(|col| LayoutColumn {
+                id: col.id,
+                weight: col.weight,
+                panels: col
+                    .panels
+                    .iter()
+                    .map(|p| LayoutPanel {
+                        id: p.id,
+                        weight: p.weight,
+                        title_width: p.title_width(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub fn layout(&self, width: u16, height: u16, controls_width: u16) -> WorkspaceLayout {
+        compute_layout(width, height, controls_width, &self.layout_inputs())
+    }
+
+    pub fn command_buffer(&self, target: CommandTarget) -> Option<&LogicalBuffer> {
+        match target {
+            CommandTarget::Global => Some(&self.global_command),
+            CommandTarget::Column(id) => self.column(id).map(|c| &c.command),
+            CommandTarget::Panel(id) => self.panel(id).map(|p| &p.command),
+        }
+    }
+
+    pub fn command_buffer_mut(&mut self, target: CommandTarget) -> Option<&mut LogicalBuffer> {
+        match target {
+            CommandTarget::Global => Some(&mut self.global_command),
+            CommandTarget::Column(id) => self.column_mut(id).map(|c| &mut c.command),
+            CommandTarget::Panel(id) => self.panel_mut(id).map(|p| &mut p.command),
+        }
+    }
+
+    pub fn command_target_from_hit(hit: CommandBarHit) -> CommandTarget {
+        match hit {
+            CommandBarHit::Global => CommandTarget::Global,
+            CommandBarHit::Column(id) => CommandTarget::Column(id),
+            CommandBarHit::Panel(id) => CommandTarget::Panel(id),
+        }
+    }
+
+    pub fn context_for_target(&self, target: CommandTarget) -> Option<InvocationContext> {
+        match target {
+            CommandTarget::Global => Some(InvocationContext::Global),
+            CommandTarget::Column(id) => self
+                .column(id)
+                .map(|c| InvocationContext::Column { column: c.id.0 }),
+            CommandTarget::Panel(id) => {
+                let (ci, _) = self.panel_location(id)?;
+                let column = self.columns.get(ci)?.id.0;
+                let panel = self.panel(id)?;
+                if matches!(panel.content, PanelContent::Repl(_)) {
+                    Some(InvocationContext::Repl {
+                        column,
+                        panel: id.0,
+                    })
+                } else {
+                    Some(InvocationContext::Panel {
+                        column,
+                        panel: id.0,
+                        kind: panel.kind_name().to_string(),
+                        path: panel.path_for_context(),
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn context_for_panel(&self, id: PanelId) -> Option<InvocationContext> {
+        self.context_for_target(CommandTarget::Panel(id))
+    }
+
+    pub fn refresh_directories(&mut self) {
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Directory(dir) = &mut panel.content {
+                dir.refresh();
+            }
+        }
+    }
+
+    pub fn update_task_panels(&mut self, tasks: &[crate::tasks::TaskRecord]) {
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Tasks(tasks_panel) = &mut panel.content {
+                tasks_panel.update(tasks);
+            }
+        }
+    }
+
+    pub fn panel_ids(&self) -> Vec<PanelId> {
+        self.columns
+            .iter()
+            .flat_map(|c| c.panels.iter().map(|p| p.id))
+            .collect()
+    }
+
+    /// Path of a directory panel other than `except`, if one exists.
+    pub fn other_directory_path(&self, except: PanelId) -> Option<PathBuf> {
+        for col in &self.columns {
+            for panel in &col.panels {
+                if panel.id == except {
+                    continue;
+                }
+                if let PanelContent::Directory(dir) = &panel.content {
+                    return Some(dir.path.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn focus_panel_mut(&mut self) -> Option<&mut Panel> {
+        self.focus_panel.and_then(|id| self.panel_mut(id))
+    }
+}
+
+/// Convenience helper used by tests and click routing.
+pub fn panel_at(layout: &WorkspaceLayout, x: u16, y: u16) -> Option<PanelId> {
+    layout.panel_at(x, y).map(|p| p.id)
+}
+
+pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
+    rect.contains(x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::InvocationContext;
+    use crate::layout::CommandBarHit;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "engawa-ws-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_workspace_is_dual_column_with_directory_left_and_empty_right() {
+        let dir = temp_dir("default");
+        let workspace = Workspace::new(&dir);
+        assert_eq!(workspace.columns.len(), 2);
+        assert_eq!(workspace.columns[0].panels.len(), 1);
+        assert!(matches!(
+            workspace.columns[0].panels[0].content,
+            PanelContent::Directory(_)
+        ));
+        assert!(workspace.columns[1].panels.is_empty());
+        let layout = workspace.layout(120, 36, 9);
+        assert_eq!(layout.columns.len(), 2);
+        assert_eq!(layout.columns[0].rect.w + layout.columns[1].rect.w, 120);
+        assert_eq!(
+            layout.columns[0].panels[0].grip.x,
+            layout.columns[0].panels[0].rect.right() - 1
+        );
+        assert!(layout.dividers[0].boundary_x > 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn columns_and_panels_can_be_added_moved_and_closed() {
+        let dir = temp_dir("ops");
+        let mut workspace = Workspace::new(&dir);
+        let right = workspace.columns[1].id;
+        let third = workspace.add_column();
+        assert_eq!(workspace.columns.len(), 3);
+        let repl = workspace.add_repl_panel(Some(third));
+        let tasks = workspace.add_tasks_panel(Some(third));
+        let editor_path = dir.join("note.txt");
+        std::fs::write(&editor_path, b"hello").unwrap();
+        let editor = workspace
+            .add_editor_panel(Some(right), editor_path)
+            .unwrap();
+        assert_eq!(workspace.columns[2].panels.len(), 2);
+        assert!(workspace.move_panel(repl, right, 0));
+        assert_eq!(workspace.panel_location(repl).unwrap().0, 1);
+        assert_eq!(workspace.panel_location(editor).unwrap(), (1, 1));
+        // Reorder within the same column.
+        assert!(workspace.move_panel(tasks, right, 0));
+        let right_ids: Vec<PanelId> = workspace.columns[1].panels.iter().map(|p| p.id).collect();
+        let left_ids: Vec<PanelId> = workspace.columns[0].panels.iter().map(|p| p.id).collect();
+        assert_eq!(left_ids.len(), 1);
+        assert!(right_ids.contains(&tasks));
+        assert!(right_ids.contains(&repl));
+        assert!(right_ids.contains(&editor));
+        // Removing a panel and a column.
+        workspace.remove_panel(repl);
+        assert!(workspace.panel(repl).is_none());
+        assert!(workspace.remove_column(third));
+        assert_eq!(workspace.columns.len(), 2);
+        assert!(!workspace.remove_column(third));
+        // Cannot close the last remaining column down to zero.
+        let left_id = workspace.columns[0].id;
+        assert!(workspace.remove_column(left_id));
+        assert!(!workspace.remove_column(workspace.columns[0].id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_restores_layout_after_preview() {
+        let dir = temp_dir("snapshot");
+        let mut workspace = Workspace::new(&dir);
+        let right = workspace.columns[1].id;
+        let repl = workspace.add_repl_panel(Some(right));
+        let first = workspace.columns[0].panels[0].id;
+        let snapshot = workspace.snapshot_layout();
+        assert!(workspace.move_panel(first, right, 0));
+        assert_eq!(workspace.panel_location(first).unwrap().0, 1);
+        assert!(workspace.restore_layout(&snapshot));
+        assert_eq!(workspace.panel_location(first).unwrap(), (0, 0));
+        assert_eq!(workspace.panel_location(repl).unwrap(), (1, 0));
+        assert_eq!(workspace.columns[0].panels.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn divider_drag_resizes_columns_and_panel_grip_resizes_stack() {
+        let dir = temp_dir("resize");
+        let mut workspace = Workspace::new(&dir);
+        let left = workspace.columns[0].id;
+        let right = workspace.columns[1].id;
+        let second = workspace.add_repl_panel(Some(left));
+        let weights = workspace.column_weights();
+        let before = workspace.layout(120, 36, 0);
+        let left_w = before.columns[0].rect.w;
+        assert!(workspace.resize_column_divider(0, &weights, 20, 120));
+        let after = workspace.layout(120, 36, 0);
+        assert!(after.columns[0].rect.w > left_w);
+        assert!(after.columns[0].rect.w > 0 && after.columns[1].rect.w > 0);
+        let ws_weights = workspace.column_panel_weights(left);
+        assert_eq!(ws_weights.len(), 2);
+        assert!(workspace.resize_panel_boundary(left, 1, 4));
+        let new_weights = workspace.column_panel_weights(left);
+        assert_eq!(new_weights[0], ws_weights[0] + 4);
+        assert_eq!(new_weights[1], ws_weights[1] - 4);
+        let first = workspace.columns[0].panels[0].id;
+        assert_eq!(workspace.panel_location(first), Some((0, 0)));
+        assert_eq!(workspace.panel_location(second), Some((0, 1)));
+        assert_eq!(workspace.column(right).unwrap().panels.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_bars_resolve_explicit_context_per_level() {
+        let dir = temp_dir("context");
+        let mut workspace = Workspace::new(&dir);
+        let left = workspace.columns[0].id;
+        let dir_panel = workspace.columns[0].panels[0].id;
+        let repl = workspace.add_repl_panel(Some(left));
+        assert_eq!(
+            workspace.context_for_target(CommandTarget::Global),
+            Some(InvocationContext::Global)
+        );
+        let col_ctx = workspace
+            .context_for_target(CommandTarget::Column(left))
+            .unwrap();
+        assert_eq!(col_ctx.describe(), format!("column:{}", left.0));
+        let panel_ctx = workspace
+            .context_for_target(CommandTarget::Panel(dir_panel))
+            .unwrap();
+        match panel_ctx {
+            InvocationContext::Panel {
+                column,
+                panel,
+                kind,
+                path,
+            } => {
+                assert_eq!(column, left.0);
+                assert_eq!(panel, dir_panel.0);
+                assert_eq!(kind, "directory");
+                assert_eq!(path, Some(dir.display().to_string()));
+            }
+            other => panic!("unexpected panel context: {other:?}"),
+        }
+        let repl_ctx = workspace
+            .context_for_target(CommandTarget::Panel(repl))
+            .unwrap();
+        assert_eq!(
+            repl_ctx,
+            InvocationContext::Repl {
+                column: left.0,
+                panel: repl.0
+            }
+        );
+        let hit = CommandBarHit::Panel(dir_panel);
+        assert_eq!(
+            Workspace::command_target_from_hit(hit),
+            CommandTarget::Panel(dir_panel)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

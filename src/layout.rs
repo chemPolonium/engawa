@@ -1,0 +1,494 @@
+//! Pure Acme-style column/panel geometry.
+//!
+//! The workspace is a horizontal strip of columns. Every column has its own
+//! one-row command bar and a vertical stack of panels. Panels have a one-row
+//! header (title + panel command bar + drag square) followed by their content.
+//! Dividers are drawn on cell boundaries by the renderer and never consume a
+//! character cell; this module only computes their boundary coordinates and
+//! mouse hit zones.
+
+use canvat::Rect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ColumnId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PanelId(pub u64);
+
+/// Minimum useful column width in cells.
+pub const MIN_COLUMN_WIDTH: u16 = 12;
+/// Minimum panel height (header + content).
+pub const MIN_PANEL_HEIGHT: u16 = 3;
+/// Width of the global edit/use toggle button.
+pub const MODE_BUTTON_WIDTH: u16 = 6;
+
+#[derive(Clone, Debug)]
+pub struct LayoutPanel {
+    pub id: PanelId,
+    pub weight: u16,
+    /// Width in cells of the fixed title prefix in the panel header.
+    pub title_width: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutColumn {
+    pub id: ColumnId,
+    pub weight: f32,
+    pub panels: Vec<LayoutPanel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelGeometry {
+    pub id: PanelId,
+    pub column_index: usize,
+    pub index_in_column: usize,
+    pub rect: Rect,
+    pub header: Rect,
+    pub title_rect: Rect,
+    pub command_bar: Rect,
+    pub grip: Rect,
+    pub content: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnGeometry {
+    pub id: ColumnId,
+    pub index: usize,
+    pub rect: Rect,
+    pub command_bar: Rect,
+    pub body: Rect,
+    pub panels: Vec<PanelGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DividerGeometry {
+    /// Boundary between column `index` and `index + 1`.
+    pub index: usize,
+    /// Cell boundary x coordinate (`0..=width`).
+    pub boundary_x: u16,
+    /// Hit zone around the divider (does not occupy any cells for drawing).
+    pub hit: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceLayout {
+    pub global_bar: Rect,
+    pub mode_button: Rect,
+    /// Empty area on row 0 registered as a native window drag region.
+    pub drag_rect: Rect,
+    pub workspace: Rect,
+    pub footer: Rect,
+    pub columns: Vec<ColumnGeometry>,
+    pub dividers: Vec<DividerGeometry>,
+}
+
+impl WorkspaceLayout {
+    pub fn column(&self, id: ColumnId) -> Option<&ColumnGeometry> {
+        self.columns.iter().find(|c| c.id == id)
+    }
+
+    pub fn panel(&self, id: PanelId) -> Option<PanelGeometry> {
+        self.columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .find(|p| p.id == id)
+            .copied()
+    }
+
+    pub fn panel_in_column(&self, id: PanelId) -> Option<(usize, PanelGeometry)> {
+        for (ci, col) in self.columns.iter().enumerate() {
+            if let Some(p) = col.panels.iter().find(|p| p.id == id) {
+                return Some((ci, *p));
+            }
+        }
+        None
+    }
+
+    pub fn column_at_x(&self, x: u16) -> Option<&ColumnGeometry> {
+        self.columns
+            .iter()
+            .find(|c| x >= c.rect.x && x < c.rect.right())
+    }
+
+    pub fn panel_at(&self, x: u16, y: u16) -> Option<PanelGeometry> {
+        self.columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .find(|p| !p.rect.is_empty() && p.rect.contains(x, y))
+            .copied()
+    }
+
+    pub fn divider_at(&self, x: u16, y: u16) -> Option<DividerGeometry> {
+        self.dividers.iter().copied().find(|d| d.hit.contains(x, y))
+    }
+
+    /// Panel whose top-right drag square contains `(x, y)`.
+    pub fn grip_at(&self, x: u16, y: u16) -> Option<PanelGeometry> {
+        self.columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .find(|p| !p.grip.is_empty() && p.grip.contains(x, y))
+            .copied()
+    }
+
+    /// Return the command bar rectangle and which panel (if any) owns it.
+    pub fn command_bar_at(&self, x: u16, y: u16) -> Option<(CommandBarHit, Rect)> {
+        if self.global_bar.contains(x, y) {
+            return Some((CommandBarHit::Global, self.global_bar));
+        }
+        for col in &self.columns {
+            if col.command_bar.contains(x, y) {
+                return Some((CommandBarHit::Column(col.id), col.command_bar));
+            }
+            for panel in &col.panels {
+                if panel.command_bar.contains(x, y) {
+                    return Some((CommandBarHit::Panel(panel.id), panel.command_bar));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandBarHit {
+    Global,
+    Column(ColumnId),
+    Panel(PanelId),
+}
+
+/// Split `total` cells proportionally to `weights` (largest remainder),
+/// optionally reserving `min_each` cells for every non-empty entry when the
+/// space allows it.
+fn split_weighted(weights: &[u32], total: u16, min_each: u16) -> Vec<u16> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total = total as u32;
+    if total == 0 {
+        return vec![0; n];
+    }
+    let min_total = min_each as u32 * n as u32;
+    let mut out = vec![0u32; n];
+    let mut remaining = total;
+    if min_each > 0 && total >= min_total {
+        out.fill(min_each as u32);
+        remaining = total - min_total;
+    }
+    if remaining == 0 {
+        return out.into_iter().map(|v| v as u16).collect();
+    }
+    let sum: u64 = weights.iter().map(|w| u64::from((*w).max(1))).sum();
+    if sum == 0 {
+        return out.into_iter().map(|v| v as u16).collect();
+    }
+    let mut used = 0u32;
+    let mut remainders: Vec<(usize, u64)> = Vec::with_capacity(n);
+    for (i, weight) in weights.iter().enumerate() {
+        let weight = u64::from((*weight).max(1));
+        let numerator = u64::from(remaining) * weight;
+        let value = (numerator / sum) as u32;
+        out[i] += value;
+        used += value;
+        remainders.push((i, numerator % sum));
+    }
+    let mut leftover = remaining - used;
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (i, _) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        out[i] += 1;
+        leftover -= 1;
+    }
+    // If we had no room for min_each, ensure every column gets at least 1 when
+    // possible by stealing from wider columns.
+    if min_each > 0 && total >= n as u32 {
+        for i in 0..n {
+            if out[i] == 0
+                && let Some((j, _)) = out
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v > 1)
+                    .max_by_key(|(_, v)| **v)
+            {
+                out[j] -= 1;
+                out[i] += 1;
+            }
+        }
+    }
+    out.into_iter().map(|v| v as u16).collect()
+}
+
+pub fn compute_layout(
+    width: u16,
+    height: u16,
+    controls_width: u16,
+    columns: &[LayoutColumn],
+) -> WorkspaceLayout {
+    let controls_w = controls_width.min(width);
+    let usable_right = width.saturating_sub(controls_w);
+
+    // Row 0: global command bar | drag/status strip | mode button | [controls].
+    let mode_w = MODE_BUTTON_WIDTH.min(usable_right);
+    let mode_x = usable_right.saturating_sub(mode_w);
+    let mode_button = Rect::new(mode_x, 0, mode_w, u16::from(height > 0));
+    let strip_w = mode_x;
+    let min_drag = if strip_w >= 18 { 4 } else { 0 };
+    let global_w = if strip_w > min_drag {
+        // Leave a comfortable drag/status region between the command bar and
+        // the mode toggle.
+        let command_share = (strip_w.saturating_sub(min_drag) * 3) / 5;
+        command_share
+            .max(8.min(strip_w.saturating_sub(min_drag)))
+            .min(strip_w.saturating_sub(min_drag))
+    } else {
+        strip_w
+    };
+    let global_bar = Rect::new(0, 0, global_w, u16::from(height > 0));
+    let drag_rect = Rect::new(
+        global_w,
+        0,
+        strip_w.saturating_sub(global_w),
+        u16::from(height > 0 && strip_w > global_w),
+    );
+
+    let has_footer = height >= 2;
+    let footer = if has_footer {
+        Rect::new(0, height - 1, width, 1)
+    } else {
+        Rect::default()
+    };
+    let workspace = if height >= 2 {
+        Rect::new(0, 1, width, height.saturating_sub(2))
+    } else {
+        Rect::new(0, 0, width, 0)
+    };
+
+    let mut out = WorkspaceLayout {
+        global_bar,
+        mode_button,
+        drag_rect,
+        workspace,
+        footer,
+        columns: Vec::new(),
+        dividers: Vec::new(),
+    };
+
+    if columns.is_empty() || workspace.is_empty() {
+        return out;
+    }
+
+    // Convert floating weights into integer proportions.
+    let raw_weights: Vec<u32> = columns
+        .iter()
+        .map(|c| ((c.weight.max(0.05)) * 1000.0).round().max(1.0) as u32)
+        .collect();
+    let widths = split_weighted(&raw_weights, workspace.w, 1);
+    let mut x = workspace.x;
+    let mut column_rects = Vec::with_capacity(columns.len());
+    for (index, _column) in columns.iter().enumerate() {
+        let w = widths.get(index).copied().unwrap_or(0);
+        let rect = Rect::new(x, workspace.y, w, workspace.h);
+        x = x.saturating_add(w);
+        column_rects.push(rect);
+        if index + 1 < columns.len() {
+            let boundary = x;
+            let hit_y = workspace.y;
+            let hit_h = workspace.h;
+            let (hit_x, hit_w) = if boundary > 0 {
+                (
+                    boundary.saturating_sub(1),
+                    2.min(width.saturating_sub(boundary.saturating_sub(1))),
+                )
+            } else {
+                (0, 1.min(width))
+            };
+            out.dividers.push(DividerGeometry {
+                index,
+                boundary_x: boundary,
+                hit: Rect::new(hit_x, hit_y, hit_w, hit_h),
+            });
+        }
+    }
+
+    for (index, (column, rect)) in columns.iter().zip(column_rects.iter().copied()).enumerate() {
+        let has_cmd = rect.h > 0 && rect.w > 0;
+        let command_bar = Rect::new(rect.x, rect.y, rect.w, u16::from(has_cmd));
+        let body = Rect::new(
+            rect.x,
+            rect.y.saturating_add(u16::from(has_cmd)),
+            rect.w,
+            rect.h.saturating_sub(u16::from(has_cmd)),
+        );
+        let panel_weights: Vec<u32> = column
+            .panels
+            .iter()
+            .map(|p| u32::from(p.weight.max(1)))
+            .collect();
+        let heights = split_weighted(&panel_weights, body.h, MIN_PANEL_HEIGHT);
+        let mut y = body.y;
+        let mut panels = Vec::with_capacity(column.panels.len());
+        for (pi, panel) in column.panels.iter().enumerate() {
+            let h = heights.get(pi).copied().unwrap_or(0);
+            let prect = Rect::new(body.x, y, body.w, h);
+            y = y.saturating_add(h);
+            let header = Rect::new(prect.x, prect.y, prect.w, u16::from(prect.h > 0));
+            let title_w = if header.w > 1 {
+                panel.title_width.min(header.w.saturating_sub(1))
+            } else {
+                0
+            };
+            let title_rect = Rect::new(header.x, header.y, title_w, header.h);
+            let grip = if header.w > 0 && header.h > 0 {
+                Rect::new(header.right().saturating_sub(1), header.y, 1, 1)
+            } else {
+                Rect::default()
+            };
+            let cmd_x = title_rect.right();
+            let cmd_end = if grip.w > 0 { grip.x } else { header.right() };
+            let command_bar = Rect::new(cmd_x, header.y, cmd_end.saturating_sub(cmd_x), header.h);
+            let content = Rect::new(
+                prect.x,
+                prect.y.saturating_add(u16::from(prect.h > 0)),
+                prect.w,
+                prect.h.saturating_sub(u16::from(prect.h > 0)),
+            );
+            panels.push(PanelGeometry {
+                id: panel.id,
+                column_index: index,
+                index_in_column: pi,
+                rect: prect,
+                header,
+                title_rect,
+                command_bar,
+                grip,
+                content,
+            });
+        }
+        out.columns.push(ColumnGeometry {
+            id: column.id,
+            index,
+            rect,
+            command_bar,
+            body,
+            panels,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(id: u64, weight: f32, panels: &[(u64, u16)]) -> LayoutColumn {
+        LayoutColumn {
+            id: ColumnId(id),
+            weight,
+            panels: panels
+                .iter()
+                .map(|(pid, w)| LayoutPanel {
+                    id: PanelId(*pid),
+                    weight: *w,
+                    title_width: 8,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn two_columns_fill_workspace_with_boundary_divider() {
+        let columns = vec![col(1, 1.0, &[(10, 10)]), col(2, 1.0, &[])];
+        let layout = compute_layout(100, 30, 9, &columns);
+        assert_eq!(layout.columns.len(), 2);
+        // usable width = 100 - 9 controls; 6-cell mode button; 3/5 of the
+        // remaining strip goes to the global command bar.
+        assert_eq!(layout.global_bar, Rect::new(0, 0, 48, 1));
+        assert_eq!(layout.workspace, Rect::new(0, 1, 100, 28));
+        assert_eq!(layout.footer, Rect::new(0, 29, 100, 1));
+        let left = &layout.columns[0];
+        let right = &layout.columns[1];
+        assert_eq!(left.rect.x, 0);
+        assert_eq!(left.rect.w + right.rect.w, 100);
+        assert_eq!(left.rect.right(), right.rect.x);
+        assert_eq!(layout.dividers.len(), 1);
+        assert_eq!(layout.dividers[0].boundary_x, right.rect.x);
+        assert!(layout.divider_at(right.rect.x, 5).is_some());
+        assert!(layout.divider_at(right.rect.x - 1, 5).is_some());
+        // Column command bars and panel header layout.
+        assert_eq!(left.command_bar, Rect::new(0, 1, left.rect.w, 1));
+        let panel = layout.columns[0].panels[0];
+        assert_eq!(panel.rect.x, left.rect.x);
+        assert_eq!(panel.rect.y, left.rect.y + 1);
+        assert_eq!(panel.header.y, panel.rect.y);
+        assert_eq!(
+            panel.grip,
+            Rect::new(panel.rect.right() - 1, panel.rect.y, 1, 1)
+        );
+        assert_eq!(panel.title_rect.w, 8);
+        assert_eq!(panel.command_bar.x, panel.title_rect.right());
+        assert!(panel.content.h >= 1);
+        assert!(right.panels.is_empty());
+    }
+
+    #[test]
+    fn panels_split_column_height_and_respect_minimum_height() {
+        let columns = vec![col(1, 1.0, &[(1, 10), (2, 20), (3, 10)])];
+        let layout = compute_layout(80, 40, 9, &columns);
+        let panels = &layout.columns[0].panels;
+        assert_eq!(panels.len(), 3);
+        let body_h = layout.columns[0].body.h;
+        assert_eq!(panels.iter().map(|p| p.rect.h).sum::<u16>(), body_h);
+        for p in panels {
+            assert!(p.rect.h >= MIN_PANEL_HEIGHT);
+            assert_eq!(p.rect.y + p.rect.h, p.rect.y + p.content.h + 1);
+        }
+        // Weight 20 gets more height than weight 10.
+        assert!(panels[1].rect.h > panels[0].rect.h);
+    }
+
+    #[test]
+    fn weighted_columns_share_width_and_hit_testing_maps_columns() {
+        let columns = vec![
+            col(1, 1.0, &[(1, 10)]),
+            col(2, 2.0, &[(2, 10)]),
+            col(3, 1.0, &[(3, 10)]),
+        ];
+        let layout = compute_layout(120, 30, 9, &columns);
+        assert_eq!(layout.columns.len(), 3);
+        assert_eq!(layout.dividers.len(), 2);
+        let widths: Vec<u16> = layout.columns.iter().map(|c| c.rect.w).collect();
+        assert_eq!(widths.iter().sum::<u16>(), 120);
+        assert!(widths[1] > widths[0] && widths[1] > widths[2]);
+        assert_eq!(layout.columns[1].rect.x, widths[0]);
+        assert_eq!(layout.columns[2].rect.x, widths[0] + widths[1]);
+        assert_eq!(layout.column_at_x(widths[0] + 1).unwrap().id, ColumnId(2));
+        assert_eq!(layout.column_at_x(0).unwrap().id, ColumnId(1));
+    }
+
+    #[test]
+    fn command_bar_hit_testing_covers_global_column_and_panel_levels() {
+        let columns = vec![col(1, 1.0, &[(11, 10)])];
+        let layout = compute_layout(100, 30, 0, &columns);
+        let (hit, _) = layout.command_bar_at(2, 0).unwrap();
+        assert_eq!(hit, CommandBarHit::Global);
+        let col_rect = layout.columns[0].command_bar;
+        let (hit, _) = layout.command_bar_at(col_rect.x + 1, col_rect.y).unwrap();
+        assert_eq!(hit, CommandBarHit::Column(ColumnId(1)));
+        let panel_cmd = layout.columns[0].panels[0].command_bar;
+        let (hit, _) = layout.command_bar_at(panel_cmd.x + 1, panel_cmd.y).unwrap();
+        assert_eq!(hit, CommandBarHit::Panel(PanelId(11)));
+        assert_eq!(
+            layout
+                .grip_at(
+                    layout.columns[0].panels[0].grip.x,
+                    layout.columns[0].panels[0].grip.y
+                )
+                .unwrap()
+                .id,
+            PanelId(11)
+        );
+    }
+}

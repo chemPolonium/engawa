@@ -1,0 +1,8 @@
+[package]
+name = "engawa"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+canvat = { path = "../canvat" }
+steel-core = "0.8.3"
