@@ -69,6 +69,8 @@ pub struct DirectoryPanel {
     pub buffer: LogicalBuffer,
 }
 
+const DIRECTORY_HEADER_LINES: usize = 1;
+
 impl DirectoryPanel {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
@@ -185,14 +187,24 @@ impl DirectoryPanel {
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut hotspots = Vec::new();
+        // First line inside the panel always shows the full current directory;
+        // the panel title only shows its short directory name.
+        let path_text = self.path.display().to_string();
+        let path_end = path_text.chars().count();
+        text.push_str(&path_text);
+        text.push('\n');
+        spans.push(BufferSpan::new(
+            0,
+            path_end,
+            Style::new().fg(p.muted).bold(),
+        ));
         if let Some(err) = &self.error {
             text.push_str("ERROR: ");
-            let start = 0;
             let msg_start = text.chars().count();
             text.push_str(err);
             let end = text.chars().count();
             spans.push(BufferSpan::new(
-                start,
+                path_end + 1,
                 msg_start,
                 Style::new().fg(p.error).bold(),
             ));
@@ -203,9 +215,14 @@ impl DirectoryPanel {
             } else {
                 "(no matching entries)"
             };
+            let start = text.chars().count();
             text.push_str(msg);
             let end = text.chars().count();
-            spans.push(BufferSpan::new(0, end, Style::new().fg(p.muted).italic()));
+            spans.push(BufferSpan::new(
+                start,
+                end,
+                Style::new().fg(p.muted).italic(),
+            ));
         } else {
             for (idx, entry) in self.entries.iter().enumerate() {
                 let line_start = text.chars().count();
@@ -265,14 +282,23 @@ impl DirectoryPanel {
         self.buffer.set_spans(spans);
         self.buffer.set_hotspots(hotspots);
         self.buffer.set_view_row(prev_view_row);
-        let rows: BTreeSet<usize> = self.selected.iter().copied().collect();
+        let rows: BTreeSet<usize> = self
+            .selected
+            .iter()
+            .map(|i| i + DIRECTORY_HEADER_LINES)
+            .collect();
         self.buffer.set_selected_rows(rows);
         let cursor = if self.cursor < self.entries.len() {
-            Some(self.cursor)
+            Some(self.cursor + DIRECTORY_HEADER_LINES)
         } else {
             None
         };
         self.buffer.set_cursor_row(cursor);
+    }
+
+    pub fn ensure_cursor_visible(&mut self, height: u16) {
+        self.buffer
+            .ensure_row_visible(self.cursor + DIRECTORY_HEADER_LINES, height.max(1));
     }
 
     pub fn selection_or_cursor(&self) -> Vec<usize> {
@@ -889,8 +915,18 @@ mod tests {
             true,
             0,
         );
+        // First buffer row shows the full path; entry rows start below it.
+        assert_eq!(
+            panel.buffer.line(0),
+            Some(dir.display().to_string().as_str())
+        );
         assert_eq!(
             panel.buffer.hotspot_at(1, 0),
+            None,
+            "path row is not a file row"
+        );
+        assert_eq!(
+            panel.buffer.hotspot_at(1, 1),
             Some(HotspotAction::DirectoryRow(0))
         );
         std::fs::remove_dir_all(dir).unwrap();

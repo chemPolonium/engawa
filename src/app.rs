@@ -1116,8 +1116,7 @@ impl EngawaApp {
                 && let PanelContent::Directory(dir) = &mut panel.content
             {
                 dir.set_path(&entry_path);
-                dir.buffer
-                    .ensure_row_visible(dir.cursor, dir.buffer.last_content_height().max(1));
+                dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
             }
             self.set_status(format!("Directory: {}", entry_path.display()));
             Ok(())
@@ -1807,7 +1806,7 @@ impl EngawaApp {
         if let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Directory(dir) = &mut panel.content
         {
-            dir.buffer.ensure_row_visible(dir.cursor, content_height);
+            dir.ensure_cursor_visible(content_height);
         }
         if open_dir && let Err(err) = self.open_directory_cursor(pid) {
             self.set_error(err);
@@ -2083,7 +2082,7 @@ impl EngawaApp {
                             if let Some(entry) = dir.entries.get(row).cloned() {
                                 if entry.is_dir {
                                     dir.set_path(&entry.path);
-                                    dir.buffer.ensure_row_visible(dir.cursor, content_h);
+                                    dir.ensure_cursor_visible(content_h);
                                 } else {
                                     dir.cursor = row;
                                     dir.selected.clear();
@@ -2094,7 +2093,7 @@ impl EngawaApp {
                             }
                         } else {
                             dir.click_row(row, m.ctrl, m.shift);
-                            dir.buffer.ensure_row_visible(dir.cursor, content_h);
+                            dir.ensure_cursor_visible(content_h);
                         }
                     }
                 }
