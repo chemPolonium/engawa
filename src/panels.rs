@@ -784,7 +784,8 @@ pub struct OutputPanel {
 impl OutputPanel {
     pub fn new(title: String, text: String) -> Self {
         let mut buffer = LogicalBuffer::readonly();
-        buffer.set_text(&text);
+        let clean = crate::terminal::sanitize_terminal_text(&text);
+        buffer.set_text(&clean);
         Self { title, buffer }
     }
 }
@@ -1244,6 +1245,12 @@ mod tests {
                 action: TaskHotspot::Cancel
             })
         );
+    }
+
+    #[test]
+    fn output_panel_strips_terminal_escape_sequences() {
+        let panel = OutputPanel::new("out".into(), "\x1b[31;1merror\x1b[0m ok\r\nline 2\n".into());
+        assert_eq!(panel.buffer.text(), "error ok\nline 2");
     }
 
     #[test]

@@ -1884,6 +1884,110 @@ pub fn default_shell_command() -> String {
     }
 }
 
+/// Strip ANSI/VT escape sequences and apply simple carriage-return/backspace
+/// line semantics for plain-text output panels.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut lines: Vec<Vec<char>> = vec![Vec::new()];
+    let mut line_index = 0usize;
+    let mut column = 0usize;
+    let mut index = 0usize;
+    let put_char = |lines: &mut Vec<Vec<char>>, line_index: usize, column: usize, ch: char| {
+        let line = &mut lines[line_index];
+        while line.len() < column {
+            line.push(' ');
+        }
+        if column < line.len() {
+            line[column] = ch;
+        } else {
+            line.push(ch);
+        }
+    };
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\x1b' {
+            index += 1;
+            if index >= chars.len() {
+                break;
+            }
+            match chars[index] {
+                '[' => {
+                    index += 1;
+                    while index < chars.len() {
+                        let code = chars[index];
+                        index += 1;
+                        if ('\x40'..='\x7e').contains(&code) {
+                            break;
+                        }
+                    }
+                }
+                ']' | 'P' | '^' | '_' | 'X' => {
+                    index += 1;
+                    while index < chars.len() {
+                        if chars[index] == '\x07' {
+                            index += 1;
+                            break;
+                        }
+                        if chars[index] == '\x1b'
+                            && index + 1 < chars.len()
+                            && chars[index + 1] == '\\'
+                        {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                '(' | ')' | '*' | '+' => {
+                    index = (index + 2).min(chars.len());
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
+        match ch {
+            '\r' => {
+                column = 0;
+                index += 1;
+            }
+            '\n' => {
+                lines.push(Vec::new());
+                line_index += 1;
+                column = 0;
+                index += 1;
+            }
+            '\x08' => {
+                column = column.saturating_sub(1);
+                index += 1;
+            }
+            '\t' => {
+                let next = (column / 8 + 1) * 8;
+                while column < next {
+                    put_char(&mut lines, line_index, column, ' ');
+                    column += 1;
+                }
+                index += 1;
+            }
+            c if c.is_control() => {
+                index += 1;
+            }
+            _ => {
+                put_char(&mut lines, line_index, column, ch);
+                column += 1;
+                index += 1;
+            }
+        }
+    }
+    let mut out: Vec<String> = lines
+        .into_iter()
+        .map(|line| line.into_iter().collect::<String>().trim_end().to_string())
+        .collect();
+    while out.last().is_some_and(|line| line.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,6 +2038,19 @@ mod tests {
         assert_eq!(emu.view_offset, 1);
         emu.reset_view();
         assert_eq!(emu.view_offset, 0);
+    }
+
+    #[test]
+    fn sanitizer_strips_ansi_and_applies_carriage_returns() {
+        assert_eq!(
+            sanitize_terminal_text("\x1b[31;1merror\x1b[0m ok\r\nnext"),
+            "error ok\nnext"
+        );
+        assert_eq!(
+            sanitize_terminal_text("progress 10%\rprogress 50%\rdone        \x1b[K"),
+            "done"
+        );
+        assert_eq!(sanitize_terminal_text("a\x1b]0;title\x07b"), "ab");
     }
 
     #[test]

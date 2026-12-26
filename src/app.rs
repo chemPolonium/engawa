@@ -129,6 +129,7 @@ enum PromptPurpose {
         paths: Vec<PathBuf>,
     },
     RunCommand {
+        column: ColumnId,
         cwd: PathBuf,
     },
 }
@@ -1226,6 +1227,9 @@ impl EngawaApp {
                 self.paste_file_clipboard(pid)?;
             }
             "run" => {
+                let target = self
+                    .target_column_for_context(context)
+                    .ok_or_else(|| "no target column".to_string())?;
                 let cwd = match context {
                     InvocationContext::Panel {
                         path: Some(path), ..
@@ -1241,7 +1245,14 @@ impl EngawaApp {
                     }
                     _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 };
-                self.open_prompt("Command:", "", PromptPurpose::RunCommand { cwd });
+                self.open_prompt(
+                    "Command (non-interactive; shells open a terminal):",
+                    "",
+                    PromptPurpose::RunCommand {
+                        column: target,
+                        cwd,
+                    },
+                );
             }
             "term" => {
                 let target = self
@@ -1591,14 +1602,32 @@ impl EngawaApp {
                     Err(err) => Err(err),
                 }
             }
-            PromptPurpose::RunCommand { cwd } => {
-                match self.tasks.spawn_process(value.clone(), Some(cwd)) {
-                    Ok(id) => {
-                        self.workspace.update_task_panels(&self.tasks.snapshot());
-                        self.set_status(format!("Started process task #{id}"));
-                        Ok(())
+            PromptPurpose::RunCommand { column, cwd } => {
+                if is_interactive_shell_command(&value) {
+                    match self.workspace.add_terminal_panel(
+                        Some(column),
+                        Some(value.clone()),
+                        Some(cwd),
+                        self.repaint.clone(),
+                    ) {
+                        Ok(id) => {
+                            self.workspace.focus_panel = Some(id);
+                            self.workspace.active_column = Some(column);
+                            self.workspace.focus_command = None;
+                            self.set_status(format!("Opened terminal: {value}"));
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err),
+                } else {
+                    match self.tasks.spawn_process(value.clone(), Some(cwd)) {
+                        Ok(id) => {
+                            self.workspace.update_task_panels(&self.tasks.snapshot());
+                            self.set_status(format!("Started process task #{id}"));
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             }
         };
@@ -3590,7 +3619,7 @@ impl EngawaApp {
                             "Enter rename pattern  ·  Enter preview  ·  Esc cancel"
                         }
                         PromptPurpose::RunCommand { .. } => {
-                            "Enter command line  ·  Enter run  ·  Esc cancel"
+                            "Enter command line (shells open terminal)  ·  Enter run  ·  Esc cancel"
                         }
                     };
                     (title.clone(), hint, error.clone())
@@ -3924,6 +3953,39 @@ fn draw_repl_completion_popup(
             }
         }
     }
+}
+
+fn is_interactive_shell_command(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let stem = Path::new(first)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if !matches!(
+        stem.as_str(),
+        "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh" | "fish" | "wsl"
+    ) {
+        return false;
+    }
+    let lower = format!(" {} ", trimmed.to_ascii_lowercase());
+    let non_interactive = [
+        " -command ",
+        " -c ",
+        " -file ",
+        " /c ",
+        " /k ",
+        " -encodedcommand ",
+    ];
+    !non_interactive.iter().any(|flag| lower.contains(flag))
 }
 
 fn resolve_path(input: &str, base: Option<&Path>) -> PathBuf {
@@ -4850,6 +4912,16 @@ mod tests {
         let (rect, rows, _) = repl_completion_layout(content, comp.items.len(), 0).unwrap();
         assert_eq!(rows, 6);
         assert_eq!(rect.bottom(), content.bottom() - 1);
+    }
+
+    #[test]
+    fn run_prompt_detects_interactive_shells() {
+        assert!(is_interactive_shell_command("pwsh"));
+        assert!(is_interactive_shell_command("powershell -NoLogo"));
+        assert!(is_interactive_shell_command("cmd"));
+        assert!(!is_interactive_shell_command("pwsh -Command echo hi"));
+        assert!(!is_interactive_shell_command("cmd /C dir"));
+        assert!(!is_interactive_shell_command("python --version"));
     }
 
     #[cfg(windows)]
