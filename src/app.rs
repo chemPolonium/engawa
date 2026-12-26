@@ -329,12 +329,15 @@ impl EngawaApp {
             let mut spans = Vec::new();
             let mut hotspots = Vec::new();
             for token in &analysis.tokens {
-                let style = if token.executable() {
-                    Style::new().fg(p.accent).bold().underline()
-                } else {
-                    Style::new().fg(p.error).underline()
-                };
-                spans.push(BufferSpan::new(token.start, token.end, style));
+                // Command names stay plain text; only invalid tokens get a
+                // quiet error color (without bold/underline decoration).
+                if !token.executable() {
+                    spans.push(BufferSpan::new(
+                        token.start,
+                        token.end,
+                        Style::new().fg(p.error),
+                    ));
+                }
                 if mode == CommandMode::Use {
                     hotspots.push(BufferHotspot::new(
                         token.start,
@@ -4935,9 +4938,10 @@ mod tests {
         app.mode = CommandMode::Use;
         app.refresh_command_annotations();
         let spans = app.workspace.global_command.spans().to_vec();
-        assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].style.fg, p.accent);
-        assert_eq!(spans[1].style.fg, p.error);
+        // Executable command names render as plain text; only unknown tokens
+        // keep a quiet error color.
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style.fg, p.error);
         assert_eq!(app.workspace.global_command.hotspots().len(), 2);
         // Hotspot click on the known token yields its command name.
         let mut screen = Buffer::new(80, 5);
@@ -4954,7 +4958,7 @@ mod tests {
         app.mode = CommandMode::Edit;
         app.refresh_command_annotations();
         assert!(app.workspace.global_command.hotspots().is_empty());
-        assert_eq!(app.workspace.global_command.spans().len(), 2);
+        assert_eq!(app.workspace.global_command.spans().len(), 1);
     }
 
     #[test]

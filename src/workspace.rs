@@ -61,15 +61,7 @@ impl Panel {
 
     pub fn title(&self) -> String {
         match &self.content {
-            PanelContent::Directory(dir) => {
-                let name = dir
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| dir.path.display().to_string());
-                format!("Dir {name}")
-            }
+            PanelContent::Directory(_) => "Dir".into(),
             PanelContent::Editor(ed) => {
                 let dirty = if ed.is_dirty() { "*" } else { "" };
                 format!("Edit {dirty}{}", ed.file_name())
@@ -1041,11 +1033,7 @@ mod tests {
             PanelContent::Directory(_)
         ));
         assert!(workspace.columns[1].panels.is_empty());
-        let dir_name = dir.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(
-            workspace.columns[0].panels[0].title(),
-            format!("Dir {dir_name}")
-        );
+        assert_eq!(workspace.columns[0].panels[0].title(), "Dir");
         let layout = workspace.layout(120, 36, 9);
         assert_eq!(layout.columns.len(), 2);
         assert_eq!(layout.columns[0].rect.w + layout.columns[1].rect.w, 120);
