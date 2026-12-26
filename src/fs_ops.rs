@@ -356,6 +356,50 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Create a link at `dst` pointing to `src`. Files prefer hard links and fall
+/// back to symbolic links; directories use symbolic links.
+pub fn link_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Err(format!("not found: {}", src.display()));
+    }
+    if dst.exists() {
+        return Err(format!("destination already exists: {}", dst.display()));
+    }
+    if src.is_dir() {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_dir(src, dst)
+            .map_err(|err| format!("link {} -> {}: {err}", src.display(), dst.display()));
+        #[cfg(not(windows))]
+        return std::os::unix::fs::symlink(src, dst)
+            .map_err(|err| format!("link {} -> {}: {err}", src.display(), dst.display()));
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(hard_err) => {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(src, dst).map_err(|sym_err| {
+                    format!(
+                        "link {} -> {}: hard link failed ({hard_err}), symlink failed ({sym_err})",
+                        src.display(),
+                        dst.display()
+                    )
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                std::os::unix::fs::symlink(src, dst).map_err(|sym_err| {
+                    format!(
+                        "link {} -> {}: hard link failed ({hard_err}), symlink failed ({sym_err})",
+                        src.display(),
+                        dst.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
 /// List a directory non-recursively and return its entries.
 pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
     if !path.is_dir() {

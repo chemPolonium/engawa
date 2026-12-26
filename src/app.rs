@@ -11,6 +11,7 @@ use canvat::{
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
 use crate::commands::{InvocationContext, analyze_command_bar};
+use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{SortKey, apply_batch_rename, build_batch_rename_pairs};
@@ -20,6 +21,27 @@ use crate::scheme::{
 use crate::tasks::{TaskKind, TaskManager, TaskStatus};
 use crate::terminal::default_shell_command;
 use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragGesture {
+    Left,
+    Right,
+    Both,
+}
+
+impl DragGesture {
+    fn verb(self) -> &'static str {
+        match self {
+            DragGesture::Left => "copy",
+            DragGesture::Right => "move",
+            DragGesture::Both => "link",
+        }
+    }
+}
+
+const MOUSE_LEFT: u8 = 1;
+const MOUSE_RIGHT: u8 = 2;
+const MOUSE_MIDDLE: u8 = 4;
 
 #[derive(Clone)]
 struct FileClipboard {
@@ -32,6 +54,7 @@ struct PendingFileDrag {
     panel: PanelId,
     start: (u16, u16),
     sources: Vec<PathBuf>,
+    gesture: DragGesture,
 }
 
 #[derive(Clone)]
@@ -39,6 +62,7 @@ struct FileDragState {
     source_panel: PanelId,
     sources: Vec<PathBuf>,
     hover_target: Option<PanelId>,
+    gesture: DragGesture,
 }
 
 #[derive(Clone, Debug)]
@@ -164,12 +188,30 @@ enum DragState {
         start_weights: Vec<f32>,
         workspace_width: u16,
     },
+    ColumnMove {
+        column: ColumnId,
+        start_geometry: WorkspaceLayout,
+    },
     PanelDrag {
         panel: PanelId,
         source_column: ColumnId,
         source_index: usize,
         start_x: u16,
         start_y: u16,
+        snapshot: WorkspaceSnapshot,
+        start_geometry: WorkspaceLayout,
+    },
+    PanelResize {
+        panel: PanelId,
+        column: ColumnId,
+        index: usize,
+        start_y: u16,
+        start_weights: Vec<u16>,
+        snapshot: WorkspaceSnapshot,
+        start_geometry: WorkspaceLayout,
+    },
+    PanelSwap {
+        panel: PanelId,
         snapshot: WorkspaceSnapshot,
         start_geometry: WorkspaceLayout,
     },
@@ -184,6 +226,7 @@ pub struct EngawaApp {
     mode: CommandMode,
     modal: Option<Modal>,
     drag: Option<DragState>,
+    mouse_buttons: u8,
     ticks: u64,
     initialized: bool,
     last_task_status: HashMap<u64, TaskStatus>,
@@ -224,6 +267,7 @@ impl EngawaApp {
             mode: CommandMode::Use,
             modal: None,
             drag: None,
+            mouse_buttons: 0,
             ticks: 0,
             initialized: false,
             last_task_status: HashMap::new(),
@@ -241,6 +285,24 @@ impl EngawaApp {
 
     fn palette(&self) -> Theme {
         Theme::orange()
+    }
+
+    fn drag_gesture(&self) -> DragGesture {
+        let buttons = self.mouse_buttons;
+        if buttons & MOUSE_LEFT != 0 && buttons & MOUSE_RIGHT != 0 {
+            DragGesture::Both
+        } else if buttons & MOUSE_RIGHT != 0 {
+            DragGesture::Right
+        } else {
+            DragGesture::Left
+        }
+    }
+
+    fn mouse_left_right(&self) -> (bool, bool) {
+        (
+            self.mouse_buttons & MOUSE_LEFT != 0,
+            self.mouse_buttons & MOUSE_RIGHT != 0,
+        )
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -2174,7 +2236,10 @@ impl EngawaApp {
         }
         if let Some(drag) = self.drag.take() {
             if key.key == Key::Esc {
-                if let DragState::PanelDrag { snapshot, .. } = &drag {
+                if let DragState::PanelDrag { snapshot, .. }
+                | DragState::PanelResize { snapshot, .. }
+                | DragState::PanelSwap { snapshot, .. } = &drag
+                {
                     self.workspace.restore_layout(snapshot);
                 }
                 self.drag = None;
@@ -2576,6 +2641,15 @@ impl EngawaApp {
 
     fn handle_mouse(&mut self, ctx: &mut Context, m: MouseEvent) {
         self.ticks = ctx.ticks;
+        match m.kind {
+            MouseKind::Down(MouseButton::Left) => self.mouse_buttons |= MOUSE_LEFT,
+            MouseKind::Down(MouseButton::Right) => self.mouse_buttons |= MOUSE_RIGHT,
+            MouseKind::Down(MouseButton::Middle) => self.mouse_buttons |= MOUSE_MIDDLE,
+            MouseKind::Up(MouseButton::Left) => self.mouse_buttons &= !MOUSE_LEFT,
+            MouseKind::Up(MouseButton::Right) => self.mouse_buttons &= !MOUSE_RIGHT,
+            MouseKind::Up(MouseButton::Middle) => self.mouse_buttons &= !MOUSE_MIDDLE,
+            _ => {}
+        }
         let modal_kind = match self.modal.as_ref() {
             Some(Modal::Prompt { .. }) => 1,
             Some(Modal::Confirm { .. }) => 2,
@@ -2620,20 +2694,28 @@ impl EngawaApp {
             return;
         }
         let layout = self.layout(ctx);
+        let (left, right) = self.mouse_left_right();
         if !matches!(
             m.kind,
-            MouseKind::Down(MouseButton::Left) | MouseKind::ScrollUp | MouseKind::ScrollDown
+            MouseKind::Down(MouseButton::Left)
+                | MouseKind::Down(MouseButton::Right)
+                | MouseKind::ScrollUp
+                | MouseKind::ScrollDown
         ) && let Some(pid) = self.workspace.focus_panel
             && let Some(geom) = layout.panel(pid)
             && let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Terminal(terminal) = &mut panel.content
         {
-            terminal.handle_mouse(m, geom.content);
+            terminal.handle_mouse(m, geom.content, left, right);
             return;
         }
+        let gesture = self.drag_gesture();
         if self.file_drag.is_some() || self.pending_file_drag.is_some() {
             match m.kind {
-                MouseKind::Drag(MouseButton::Left) => {
+                MouseKind::Drag(MouseButton::Left) | MouseKind::Drag(MouseButton::Right) => {
+                    if let Some(pending) = self.pending_file_drag.as_mut() {
+                        pending.gesture = gesture;
+                    }
                     if self.file_drag.is_none()
                         && let Some(pending) = self.pending_file_drag.take()
                     {
@@ -2644,10 +2726,14 @@ impl EngawaApp {
                                 source_panel: pending.panel,
                                 sources: pending.sources,
                                 hover_target: None,
+                                gesture: pending.gesture,
                             });
                         } else {
                             self.pending_file_drag = Some(pending);
                         }
+                    }
+                    if let Some(drag) = self.file_drag.as_mut() {
+                        drag.gesture = gesture;
                     }
                     if self.file_drag.is_some() {
                         let layout = self.layout(ctx);
@@ -2662,24 +2748,33 @@ impl EngawaApp {
                         return;
                     }
                 }
-                MouseKind::Up(MouseButton::Left) => {
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle) => {
                     let layout = self.layout(ctx);
                     self.finish_file_drag(&layout, m);
                     self.pending_file_drag = None;
                     ctx.reset_cursor();
                     return;
                 }
-                MouseKind::Down(MouseButton::Left) => {
-                    self.pending_file_drag = None;
-                    self.file_drag = None;
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    if let Some(pending) = self.pending_file_drag.as_mut() {
+                        pending.gesture = gesture;
+                        return;
+                    }
+                    if let Some(drag) = self.file_drag.as_mut() {
+                        drag.gesture = gesture;
+                        return;
+                    }
                 }
                 _ => {}
             }
         }
         let layout = self.layout(ctx);
         match m.kind {
-            MouseKind::Down(MouseButton::Left) => {
-                if layout.mode_button.contains(m.x, m.y) {
+            MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                let primary = matches!(m.kind, MouseKind::Down(MouseButton::Left));
+                if primary && layout.mode_button.contains(m.x, m.y) {
                     self.mode.toggle();
                     if self.mode == CommandMode::Use {
                         self.workspace.focus_command = None;
@@ -2693,26 +2788,49 @@ impl EngawaApp {
                 }
                 // Panel drag squares take precedence over the column grip.
                 if let Some(geom) = layout.grip_at(m.x, m.y) {
-                    self.begin_panel_drag(geom, &layout, m);
+                    match gesture {
+                        DragGesture::Left => self.begin_panel_drag(geom, &layout, m),
+                        DragGesture::Right => self.begin_panel_resize(geom, &layout, m),
+                        DragGesture::Both => self.begin_panel_swap(geom, &layout, m),
+                    }
                     return;
                 }
                 if let Some(column) = layout.column_grip_at(m.x, m.y)
                     && self.workspace.columns.len() > 1
                 {
-                    let last = self.workspace.columns.len().saturating_sub(1);
-                    let index = column.index.min(last.saturating_sub(1));
-                    let direction = if column.index == last { -1 } else { 1 };
-                    self.drag = Some(DragState::ColumnResize {
-                        index,
-                        direction,
-                        start_x: m.x,
-                        start_weights: self.workspace.column_weights(),
-                        workspace_width: layout.workspace.w,
-                    });
-                    ctx.set_cursor(PointerShape::ResizeHorizontal);
+                    match gesture {
+                        DragGesture::Left => {
+                            let last = self.workspace.columns.len().saturating_sub(1);
+                            let index = column.index.min(last.saturating_sub(1));
+                            let direction = if column.index == last { -1 } else { 1 };
+                            self.drag = Some(DragState::ColumnResize {
+                                index,
+                                direction,
+                                start_x: m.x,
+                                start_weights: self.workspace.column_weights(),
+                                workspace_width: layout.workspace.w,
+                            });
+                            ctx.set_cursor(PointerShape::ResizeHorizontal);
+                        }
+                        DragGesture::Right => {
+                            self.drag = Some(DragState::ColumnMove {
+                                column: column.id,
+                                start_geometry: layout.clone(),
+                            });
+                            ctx.set_cursor(PointerShape::ResizeAll);
+                            self.set_status("Drag column grip right-button to reorder column");
+                        }
+                        DragGesture::Both => {
+                            self.workspace.equalize_columns();
+                            self.set_status("Balanced column widths");
+                        }
+                    }
                     return;
                 }
                 if let Some((hit, _)) = layout.command_bar_at(m.x, m.y) {
+                    if !primary {
+                        return;
+                    }
                     let target = Workspace::command_target_from_hit(hit);
                     match self.mode {
                         CommandMode::Edit => {
@@ -2745,22 +2863,11 @@ impl EngawaApp {
                     }
                     return;
                 }
-                if let Some(col) = layout.column_at_x(m.x) {
+                if primary && let Some(col) = layout.column_at_x(m.x) {
                     self.workspace.active_column = Some(col.id);
                     self.workspace.focus_panel = None;
                     self.workspace.focus_command = None;
                 }
-            }
-            MouseKind::Drag(MouseButton::Left) => {
-                if self.file_drag.is_some() {
-                    self.update_file_drag(&layout, m);
-                }
-            }
-            MouseKind::Up(MouseButton::Left) => {
-                if self.file_drag.is_some() {
-                    self.finish_file_drag(&layout, m);
-                }
-                ctx.reset_cursor();
             }
             MouseKind::Move => {
                 self.update_hover_cursor(ctx, &layout, m);
@@ -2775,10 +2882,14 @@ impl EngawaApp {
                     self.scroll_panel(geom.id, geom, m, delta);
                 }
             }
+            MouseKind::Up(MouseButton::Left)
+            | MouseKind::Up(MouseButton::Right)
+            | MouseKind::Up(MouseButton::Middle) => {
+                ctx.reset_cursor();
+            }
             MouseKind::ScrollLeft | MouseKind::ScrollRight => {}
-            MouseKind::Down(MouseButton::Right) => {}
             MouseKind::Down(MouseButton::Middle) => {}
-            MouseKind::Drag(_) | MouseKind::Up(_) => {}
+            MouseKind::Drag(_) => {}
         }
     }
 
@@ -3146,6 +3257,7 @@ impl EngawaApp {
     }
 
     fn scroll_panel(&mut self, _pid: PanelId, geom: PanelGeometry, m: MouseEvent, delta: i32) {
+        let (mouse_left, mouse_right) = self.mouse_left_right();
         if let Some(panel) = self.workspace.panel_mut(geom.id) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => {
@@ -3170,7 +3282,7 @@ impl EngawaApp {
                 }
                 PanelContent::Terminal(terminal) => {
                     if terminal.alternate_screen() && terminal.mouse_reporting() && !m.shift {
-                        terminal.handle_mouse(m, geom.content);
+                        terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
                     } else {
                         terminal.scroll(delta);
                     }
@@ -3205,17 +3317,24 @@ impl EngawaApp {
             .as_ref()
             .map(|drag| drag.sources.len())
             .unwrap_or(0);
+        let gesture = self
+            .file_drag
+            .as_ref()
+            .map(|drag| drag.gesture)
+            .unwrap_or(DragGesture::Left);
         if let Some(drag) = self.file_drag.as_mut() {
             drag.hover_target = target.as_ref().map(|(id, _)| *id);
         }
         if let Some((_, path)) = target {
             self.set_status(format!(
-                "Drop to copy {count} item(s) into {}",
+                "Drop to {} {count} item(s) into {}",
+                gesture.verb(),
                 path.display()
             ));
         } else {
             self.set_status(format!(
-                "Dragging {count} item(s) — drop on a directory panel"
+                "Dragging {count} item(s) ({}) — drop on a directory panel",
+                gesture.verb()
             ));
         }
     }
@@ -3225,18 +3344,55 @@ impl EngawaApp {
             return;
         };
         if let Some((_, target)) = self.file_drop_target(layout, m) {
-            self.request_transfer(drag.sources, target, false);
+            match drag.gesture {
+                DragGesture::Left => self.request_transfer(drag.sources, target, false),
+                DragGesture::Right => self.request_transfer(drag.sources, target, true),
+                DragGesture::Both => self.link_files_to_directory(drag.sources, target),
+            }
         } else {
             self.set_status("File drag cancelled");
         }
     }
 
-    fn handle_panel_mouse(&mut self, ctx: &mut Context, geom: PanelGeometry, m: MouseEvent) {
-        let pid = geom.id;
-        if !matches!(m.kind, MouseKind::Down(MouseButton::Left)) {
+    fn link_files_to_directory(&mut self, sources: Vec<PathBuf>, target: PathBuf) {
+        if !target.is_dir() {
+            self.set_error("link target must be a directory");
             return;
         }
-        if self.click_repl_completion(geom, m) {
+        let mut linked = 0usize;
+        let mut first_error = None;
+        for source in sources {
+            let dest = target.join(source.file_name().unwrap_or_default());
+            match link_path(&source, &dest) {
+                Ok(()) => linked += 1,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if linked > 0 {
+            self.workspace.refresh_directories();
+            self.set_status(format!("Linked {linked} item(s) into {}", target.display()));
+        }
+        if let Some(err) = first_error {
+            self.set_error(err);
+        }
+    }
+
+    fn handle_panel_mouse(&mut self, ctx: &mut Context, geom: PanelGeometry, m: MouseEvent) {
+        let pid = geom.id;
+        if !matches!(
+            m.kind,
+            MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right)
+        ) {
+            return;
+        }
+        let left_button = matches!(m.kind, MouseKind::Down(MouseButton::Left));
+        let gesture = self.drag_gesture();
+        let (mouse_left, mouse_right) = self.mouse_left_right();
+        if left_button && self.click_repl_completion(geom, m) {
             return;
         }
         let mut open_cursor = false;
@@ -3250,14 +3406,15 @@ impl EngawaApp {
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => {
-                    if let Some(HotspotAction::IpcRegion { command }) =
-                        dir.buffer.hotspot_at(m.x, m.y)
+                    if left_button
+                        && let Some(HotspotAction::IpcRegion { command }) =
+                            dir.buffer.hotspot_at(m.x, m.y)
                     {
                         ipc_region = Some(command);
                     } else if let Some(HotspotAction::DirectoryRow(row)) =
                         dir.buffer.hotspot_at(m.x, m.y)
                     {
-                        if m.clicks >= 2 {
+                        if left_button && m.clicks >= 2 {
                             if let Some(entry) = dir.entries.get(row).cloned() {
                                 if entry.is_dir {
                                     dir.set_path(&entry.path);
@@ -3271,56 +3428,73 @@ impl EngawaApp {
                                 }
                             }
                         } else {
-                            dir.click_row(row, m.ctrl, m.shift);
+                            if !left_button && dir.selected.contains(&row) {
+                                dir.cursor = row;
+                            } else {
+                                dir.click_row(row, m.ctrl, m.shift);
+                            }
                             dir.ensure_cursor_visible(content_h);
                             pending_paths = Some(dir.selected_paths());
                         }
                     }
                 }
                 PanelContent::Editor(ed) => {
-                    if let Some(HotspotAction::IpcRegion { command }) =
-                        ed.buffer.hotspot_at(m.x, m.y)
-                    {
-                        ipc_region = Some(command);
-                    } else {
-                        handle_edit = true;
+                    if left_button {
+                        if let Some(HotspotAction::IpcRegion { command }) =
+                            ed.buffer.hotspot_at(m.x, m.y)
+                        {
+                            ipc_region = Some(command);
+                        } else {
+                            handle_edit = true;
+                        }
                     }
                 }
                 PanelContent::Repl(repl) => {
-                    let input_y = geom.content.bottom().saturating_sub(1);
-                    if m.y == input_y && geom.content.h > 0 {
-                        handle_repl_input = true;
-                    } else if geom.content.h > 1 && m.y >= geom.content.y && m.y < input_y {
-                        repl.output.touch(ctx.ticks);
+                    if left_button {
+                        let input_y = geom.content.bottom().saturating_sub(1);
+                        if m.y == input_y && geom.content.h > 0 {
+                            handle_repl_input = true;
+                        } else if geom.content.h > 1 && m.y >= geom.content.y && m.y < input_y {
+                            repl.output.touch(ctx.ticks);
+                        }
                     }
                 }
-                PanelContent::Tasks(tasks) => match tasks.buffer.hotspot_at(m.x, m.y) {
-                    Some(HotspotAction::TaskAction { id, action }) => {
-                        task_action = Some((id, action));
+                PanelContent::Tasks(tasks) => {
+                    if left_button {
+                        match tasks.buffer.hotspot_at(m.x, m.y) {
+                            Some(HotspotAction::TaskAction { id, action }) => {
+                                task_action = Some((id, action));
+                            }
+                            Some(HotspotAction::IpcRegion { command }) => {
+                                ipc_region = Some(command);
+                            }
+                            _ => {}
+                        }
                     }
-                    Some(HotspotAction::IpcRegion { command }) => {
-                        ipc_region = Some(command);
+                }
+                PanelContent::Search(search) => {
+                    if left_button {
+                        match search.buffer.hotspot_at(m.x, m.y) {
+                            Some(HotspotAction::SearchResult(path)) => {
+                                search_open = Some(path);
+                            }
+                            Some(HotspotAction::IpcRegion { command }) => {
+                                ipc_region = Some(command);
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
-                },
-                PanelContent::Search(search) => match search.buffer.hotspot_at(m.x, m.y) {
-                    Some(HotspotAction::SearchResult(path)) => {
-                        search_open = Some(path);
-                    }
-                    Some(HotspotAction::IpcRegion { command }) => {
-                        ipc_region = Some(command);
-                    }
-                    _ => {}
-                },
+                }
                 PanelContent::Output(output) => {
-                    if let Some(HotspotAction::IpcRegion { command }) =
-                        output.buffer.hotspot_at(m.x, m.y)
+                    if left_button
+                        && let Some(HotspotAction::IpcRegion { command }) =
+                            output.buffer.hotspot_at(m.x, m.y)
                     {
                         ipc_region = Some(command);
                     }
                 }
                 PanelContent::Terminal(terminal) => {
-                    let _ = terminal.handle_mouse(m, geom.content);
+                    let _ = terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
                 }
             }
         }
@@ -3343,6 +3517,7 @@ impl EngawaApp {
                 panel: pid,
                 start: (m.x, m.y),
                 sources: paths,
+                gesture,
             });
         }
         if let Some(command) = ipc_region {
@@ -3407,7 +3582,96 @@ impl EngawaApp {
         self.focus_panel(geom.id, layout);
     }
 
+    fn begin_panel_resize(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
+        let Some((ci, pi)) = self.workspace.panel_location(geom.id) else {
+            return;
+        };
+        let column = self.workspace.columns[ci].id;
+        let start_weights = self.workspace.column_panel_weights(column);
+        if start_weights.len() < 2 {
+            self.set_status("Only one panel in this column");
+            return;
+        }
+        self.drag = Some(DragState::PanelResize {
+            panel: geom.id,
+            column,
+            index: pi,
+            start_y: m.y,
+            start_weights,
+            snapshot: self.workspace.snapshot_layout(),
+            start_geometry: layout.clone(),
+        });
+        self.focus_panel(geom.id, layout);
+        self.set_status("Right-drag panel grip to resize panel height");
+    }
+
+    fn begin_panel_swap(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
+        self.drag = Some(DragState::PanelSwap {
+            panel: geom.id,
+            snapshot: self.workspace.snapshot_layout(),
+            start_geometry: layout.clone(),
+        });
+        self.focus_panel(geom.id, layout);
+        let _ = m;
+        self.set_status("Left+right drag panel grip to swap panels");
+    }
+
+    fn update_panel_resize(
+        &mut self,
+        column: ColumnId,
+        index: usize,
+        start_weights: &[u16],
+        start_y: u16,
+        py: u16,
+    ) {
+        let len = start_weights.len();
+        if index >= len || len < 2 {
+            return;
+        }
+        let neighbor = if index + 1 < len {
+            index + 1
+        } else {
+            index - 1
+        };
+        let pair = i32::from(start_weights[index]) + i32::from(start_weights[neighbor]);
+        let delta = i32::from(py) - i32::from(start_y);
+        let own = (i32::from(start_weights[index]) + delta).clamp(1, pair.saturating_sub(1).max(1));
+        let mut weights = start_weights.to_vec();
+        weights[index] = own as u16;
+        weights[neighbor] = (pair - own).max(1) as u16;
+        self.workspace.set_column_panels_weights(column, &weights);
+    }
+
+    fn preview_column_move(&mut self, column: ColumnId, start_geometry: &WorkspaceLayout, x: u16) {
+        let target = start_geometry
+            .columns
+            .iter()
+            .position(|col| x < col.rect.right())
+            .unwrap_or_else(|| start_geometry.columns.len().saturating_sub(1));
+        if self.workspace.move_column(column, target) {
+            self.workspace.active_column = Some(column);
+            self.set_status(format!("Column moved to position {}", target + 1));
+        }
+    }
+
+    fn preview_panel_swap(
+        &mut self,
+        panel: PanelId,
+        snapshot: &WorkspaceSnapshot,
+        start_geometry: &WorkspaceLayout,
+        (px, py): (u16, u16),
+    ) {
+        self.workspace.restore_layout(snapshot);
+        let Some(target) = start_geometry.panel_at(px, py) else {
+            return;
+        };
+        if target.id != panel && self.workspace.swap_panels(panel, target.id) {
+            self.set_status("Swapping panels");
+        }
+    }
+
     fn handle_drag_mouse(&mut self, ctx: &mut Context, m: MouseEvent) {
+        let gesture = self.drag_gesture();
         let Some(mut drag) = self.drag.take() else {
             return;
         };
@@ -3421,7 +3685,9 @@ impl EngawaApp {
             } => {
                 let delta = (i32::from(m.x) - i32::from(*start_x)) * *direction;
                 match m.kind {
-                    MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
+                    MouseKind::Drag(MouseButton::Left)
+                    | MouseKind::Drag(MouseButton::Right)
+                    | MouseKind::Move => {
                         self.workspace.resize_column_divider(
                             *index,
                             start_weights,
@@ -3430,17 +3696,51 @@ impl EngawaApp {
                         );
                         self.drag = Some(drag);
                     }
-                    MouseKind::Up(MouseButton::Left) => {
-                        ctx.reset_cursor();
+                    MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                        if gesture == DragGesture::Both {
+                            self.workspace.equalize_columns();
+                            self.set_status("Balanced column widths");
+                        } else {
+                            self.drag = Some(drag);
+                        }
                     }
-                    MouseKind::Down(MouseButton::Left) => {
-                        self.drag = Some(drag);
+                    MouseKind::Up(MouseButton::Left)
+                    | MouseKind::Up(MouseButton::Right)
+                    | MouseKind::Up(MouseButton::Middle) => {
+                        ctx.reset_cursor();
                     }
                     _ => {
                         self.drag = Some(drag);
                     }
                 }
             }
+            DragState::ColumnMove {
+                column,
+                start_geometry,
+            } => match m.kind {
+                MouseKind::Drag(MouseButton::Left)
+                | MouseKind::Drag(MouseButton::Right)
+                | MouseKind::Move => {
+                    self.preview_column_move(*column, start_geometry, m.x);
+                    self.drag = Some(drag);
+                }
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    if gesture == DragGesture::Both {
+                        self.workspace.equalize_columns();
+                        self.set_status("Balanced column widths");
+                    } else {
+                        self.drag = Some(drag);
+                    }
+                }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle) => {
+                    ctx.reset_cursor();
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
             DragState::PanelDrag {
                 panel,
                 source_column,
@@ -3449,32 +3749,102 @@ impl EngawaApp {
                 start_y,
                 snapshot,
                 start_geometry,
-            } => {
-                match m.kind {
-                    MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
-                        self.preview_panel_drag(
-                            *panel,
-                            *source_column,
-                            *source_index,
-                            (*start_x, *start_y),
+            } => match m.kind {
+                MouseKind::Drag(MouseButton::Left)
+                | MouseKind::Drag(MouseButton::Right)
+                | MouseKind::Move => {
+                    self.preview_panel_drag(
+                        *panel,
+                        *source_column,
+                        *source_index,
+                        (*start_x, *start_y),
+                        snapshot,
+                        start_geometry,
+                        (m.x, m.y),
+                    );
+                    self.drag = Some(drag);
+                }
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    if gesture == DragGesture::Both {
+                        let panel = *panel;
+                        let snapshot = snapshot.clone();
+                        let start_geometry = start_geometry.clone();
+                        self.drag = Some(DragState::PanelSwap {
+                            panel,
                             snapshot,
                             start_geometry,
-                            (m.x, m.y),
-                        );
-                        self.drag = Some(drag);
-                    }
-                    MouseKind::Up(MouseButton::Left) => {
-                        ctx.reset_cursor();
-                        // Layout preview is already committed.
-                    }
-                    MouseKind::Down(MouseButton::Left) => {
-                        self.drag = Some(drag);
-                    }
-                    _ => {
+                        });
+                    } else {
                         self.drag = Some(drag);
                     }
                 }
-            }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle) => {
+                    ctx.reset_cursor();
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
+            DragState::PanelResize {
+                panel,
+                column,
+                index,
+                start_y,
+                start_weights,
+                snapshot,
+                start_geometry,
+            } => match m.kind {
+                MouseKind::Drag(MouseButton::Left)
+                | MouseKind::Drag(MouseButton::Right)
+                | MouseKind::Move => {
+                    self.update_panel_resize(*column, *index, start_weights, *start_y, m.y);
+                    self.drag = Some(drag);
+                }
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    if gesture == DragGesture::Both {
+                        let panel = *panel;
+                        let snapshot = snapshot.clone();
+                        let start_geometry = start_geometry.clone();
+                        self.drag = Some(DragState::PanelSwap {
+                            panel,
+                            snapshot,
+                            start_geometry,
+                        });
+                    } else {
+                        self.drag = Some(drag);
+                    }
+                }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle) => {
+                    ctx.reset_cursor();
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
+            DragState::PanelSwap {
+                panel,
+                snapshot,
+                start_geometry,
+            } => match m.kind {
+                MouseKind::Drag(MouseButton::Left)
+                | MouseKind::Drag(MouseButton::Right)
+                | MouseKind::Move => {
+                    self.preview_panel_swap(*panel, snapshot, start_geometry, (m.x, m.y));
+                    self.drag = Some(drag);
+                }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle) => {
+                    ctx.reset_cursor();
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
         }
     }
 
@@ -3533,26 +3903,7 @@ impl EngawaApp {
                 self.workspace.move_panel(panel, source_column, pass_index);
                 return;
             }
-            // Otherwise resize the boundary above this panel (if any).
-            if source_index > 0 {
-                let delta = i32::from(py) - i32::from(start_y);
-                if delta != 0 {
-                    let weights = self.workspace.column_panel_weights(source_column);
-                    let mut new_weights = weights.clone();
-                    let idx = source_index;
-                    if idx - 1 < new_weights.len() && idx < new_weights.len() {
-                        let upper = weights[idx - 1] as i32;
-                        let lower = weights[idx] as i32;
-                        let adj = delta.max(-(lower - 1)).min(upper - 1);
-                        new_weights[idx - 1] = (upper + adj).max(1) as u16;
-                        new_weights[idx] = (lower - adj).max(1) as u16;
-                        self.workspace
-                            .set_column_panels_weights(source_column, &new_weights);
-                    }
-                }
-            } else {
-                let _ = start_x;
-            }
+            let _ = (start_x, start_y);
         }
     }
 

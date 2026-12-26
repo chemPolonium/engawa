@@ -105,7 +105,41 @@ pub struct TerminalEmulator {
     exited: bool,
     selection: Option<TermSelection>,
     selecting: bool,
-    scrollbar_dragging: bool,
+    scrollbar_drag: Option<ScrollbarDragState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Left,
+    Right,
+    Both,
+}
+
+impl DragMode {
+    fn from_buttons(left: bool, right: bool) -> Self {
+        if left && right {
+            DragMode::Both
+        } else if right {
+            DragMode::Right
+        } else {
+            DragMode::Left
+        }
+    }
+
+    fn selection_mode(self) -> SelectionMode {
+        match self {
+            DragMode::Left => SelectionMode::Chars,
+            DragMode::Right => SelectionMode::Lines,
+            DragMode::Both => SelectionMode::Block,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionMode {
+    Chars,
+    Lines,
+    Block,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +148,14 @@ struct TermSelection {
     anchor_col: usize,
     focus_line: usize,
     focus_col: usize,
+    mode: SelectionMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarDragState {
+    mode: DragMode,
+    start_y: usize,
+    start_offset: usize,
 }
 
 impl TerminalEmulator {
@@ -149,7 +191,7 @@ impl TerminalEmulator {
             exited: false,
             selection: None,
             selecting: false,
-            scrollbar_dragging: false,
+            scrollbar_drag: None,
         }
     }
 
@@ -268,6 +310,39 @@ impl TerminalEmulator {
         self.view_offset = max_start.saturating_sub(start);
     }
 
+    fn begin_scrollbar_drag(&mut self, mode: DragMode, local_y: usize, viewport_height: usize) {
+        self.clear_selection();
+        self.scrollbar_drag = Some(ScrollbarDragState {
+            mode,
+            start_y: local_y,
+            start_offset: self.view_offset,
+        });
+        self.update_scrollbar_drag(local_y, viewport_height);
+    }
+
+    fn update_scrollbar_drag(&mut self, local_y: usize, viewport_height: usize) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        match drag.mode {
+            DragMode::Left => self.scroll_to_scrollbar_position(local_y, viewport_height),
+            DragMode::Right | DragMode::Both => {
+                if self.using_alt {
+                    return;
+                }
+                let pixel_delta = local_y as i64 - drag.start_y as i64;
+                let step = match drag.mode {
+                    DragMode::Right => 3,
+                    DragMode::Both => self.rows.max(1) as i64,
+                    DragMode::Left => 1,
+                };
+                let offset = (drag.start_offset as i64 - pixel_delta * step)
+                    .clamp(0, self.scrollback.len() as i64);
+                self.view_offset = offset as usize;
+            }
+        }
+    }
+
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.view_offset = 0;
@@ -291,7 +366,7 @@ impl TerminalEmulator {
     }
 
     fn clear_scrollbar_drag(&mut self) {
-        self.scrollbar_dragging = false;
+        self.scrollbar_drag = None;
     }
 
     fn selection_position(&self, screen_row: usize, col: usize) -> (usize, usize) {
@@ -308,14 +383,23 @@ impl TerminalEmulator {
         (line, col)
     }
 
-    fn begin_selection(&mut self, line: usize, col: usize) {
+    fn begin_selection(&mut self, line: usize, col: usize, mode: SelectionMode) {
         self.selection = Some(TermSelection {
             anchor_line: line,
             anchor_col: col,
             focus_line: line,
             focus_col: col,
+            mode,
         });
         self.selecting = true;
+    }
+
+    fn update_selection_mode(&mut self, mode: SelectionMode) {
+        if self.selecting
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.mode = mode;
+        }
     }
 
     fn update_selection(&mut self, line: usize, col: usize) {
@@ -325,6 +409,11 @@ impl TerminalEmulator {
             selection.focus_line = line;
             selection.focus_col = col;
         }
+    }
+
+    fn update_selection_with_mode(&mut self, line: usize, col: usize, mode: SelectionMode) {
+        self.update_selection_mode(mode);
+        self.update_selection(line, col);
     }
 
     fn finish_selection(&mut self) {
@@ -349,18 +438,32 @@ impl TerminalEmulator {
     }
 
     fn selection_cols(&self, line: usize) -> Option<(usize, usize)> {
-        let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
-        if line < start_line || line > end_line || self.cols == 0 {
+        let selection = self.selection?;
+        if self.cols == 0 {
             return None;
         }
-        let start = if line == start_line { start_col } else { 0 }.min(self.cols.saturating_sub(1));
-        let end = if line == end_line {
-            end_col
-        } else {
-            self.cols.saturating_sub(1)
+        let first_line = selection.anchor_line.min(selection.focus_line);
+        let last_line = selection.anchor_line.max(selection.focus_line);
+        if line < first_line || line > last_line {
+            return None;
         }
-        .min(self.cols.saturating_sub(1));
-        Some((start, end))
+        let max_col = self.cols.saturating_sub(1);
+        match selection.mode {
+            SelectionMode::Chars => {
+                let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
+                if line < start_line || line > end_line {
+                    return None;
+                }
+                let start = if line == start_line { start_col } else { 0 }.min(max_col);
+                let end = if line == end_line { end_col } else { max_col }.min(max_col);
+                Some((start, end))
+            }
+            SelectionMode::Lines => Some((0, max_col)),
+            SelectionMode::Block => Some((
+                selection.anchor_col.min(selection.focus_col).min(max_col),
+                selection.anchor_col.max(selection.focus_col).min(max_col),
+            )),
+        }
     }
 
     fn line_cells(&self, line: usize) -> Option<&[Cell]> {
@@ -376,17 +479,31 @@ impl TerminalEmulator {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
+        let selection = self.selection?;
+        let first_line = selection.anchor_line.min(selection.focus_line);
+        let last_line = selection.anchor_line.max(selection.focus_line);
         let mut lines = Vec::new();
-        for line in start_line..=end_line {
+        for line in first_line..=last_line {
             let Some(cells) = self.line_cells(line) else {
                 continue;
             };
-            let start = if line == start_line { start_col } else { 0 };
-            let end = if line == end_line {
-                end_col
-            } else {
-                cells.len().saturating_sub(1)
+            let max_col = cells.len().saturating_sub(1);
+            let (start, end) = match selection.mode {
+                SelectionMode::Chars => {
+                    let ((start_line, start_col), (end_line, end_col)) = self.selection_bounds()?;
+                    if line < start_line || line > end_line {
+                        continue;
+                    }
+                    (
+                        if line == start_line { start_col } else { 0 },
+                        if line == end_line { end_col } else { max_col },
+                    )
+                }
+                SelectionMode::Lines => (0, max_col),
+                SelectionMode::Block => (
+                    selection.anchor_col.min(selection.focus_col),
+                    selection.anchor_col.max(selection.focus_col),
+                ),
             };
             let mut text = String::new();
             for cell in cells
@@ -1874,28 +1991,39 @@ impl TerminalPanel {
             .unwrap_or(false)
     }
 
-    pub fn handle_mouse(&self, m: MouseEvent, content: Rect) -> bool {
+    pub fn handle_mouse(
+        &self,
+        m: MouseEvent,
+        content: Rect,
+        left_down: bool,
+        right_down: bool,
+    ) -> bool {
         if content.is_empty() {
             return false;
         }
+        let mode = DragMode::from_buttons(left_down, right_down);
+        let selection_mode = mode.selection_mode();
         let local_col = m.x.saturating_sub(content.x) as usize;
         let local_row = m.y.saturating_sub(content.y) as usize;
         let is_scrollbar_col = content.w > 1 && m.x == content.right().saturating_sub(1);
-        let (reporting, mode, sgr) = {
+        let (reporting, mode_bits, sgr) = {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
-            if state.scrollbar_dragging {
+            if state.scrollbar_drag.is_some() {
                 match m.kind {
-                    MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
-                        state.scroll_to_scrollbar_position(local_row, content.h as usize);
+                    MouseKind::Drag(MouseButton::Left)
+                    | MouseKind::Drag(MouseButton::Right)
+                    | MouseKind::Move => {
+                        state.update_scrollbar_drag(local_row, content.h as usize);
                         return true;
                     }
-                    MouseKind::Up(MouseButton::Left) => {
-                        state.scrollbar_dragging = false;
+                    MouseKind::Up(MouseButton::Left)
+                    | MouseKind::Up(MouseButton::Middle)
+                    | MouseKind::Up(MouseButton::Right) => {
+                        state.scrollbar_drag = None;
                         return true;
                     }
-                    MouseKind::Down(MouseButton::Left) => {}
                     _ => {}
                 }
             }
@@ -1904,30 +2032,38 @@ impl TerminalPanel {
                 && is_scrollbar_col
                 && matches!(
                     m.kind,
-                    MouseKind::Down(MouseButton::Left) | MouseKind::Drag(MouseButton::Left)
+                    MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right)
                 )
             {
-                state.clear_selection();
-                state.scrollbar_dragging = true;
-                state.scroll_to_scrollbar_position(local_row, content.h as usize);
+                state.begin_scrollbar_drag(mode, local_row, content.h as usize);
                 return true;
             }
             let reporting = state.mouse_reporting() && !m.shift;
             if state.selecting || !reporting {
                 match m.kind {
-                    MouseKind::Down(MouseButton::Left) => {
+                    MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                         let (line, col) = state.selection_position(local_row, local_col);
-                        state.begin_selection(line, col);
+                        if state.selecting {
+                            state.update_selection_with_mode(line, col, selection_mode);
+                        } else {
+                            state.begin_selection(line, col, selection_mode);
+                        }
                         return true;
                     }
-                    MouseKind::Drag(MouseButton::Left) => {
+                    MouseKind::Drag(MouseButton::Left)
+                    | MouseKind::Drag(MouseButton::Right)
+                    | MouseKind::Move => {
                         if state.selecting {
                             let (line, col) = state.selection_position(local_row, local_col);
-                            state.update_selection(line, col);
+                            state.update_selection_with_mode(line, col, selection_mode);
                             return true;
                         }
                     }
-                    MouseKind::Up(MouseButton::Left) if state.selecting => {
+                    MouseKind::Up(MouseButton::Left)
+                    | MouseKind::Up(MouseButton::Middle)
+                    | MouseKind::Up(MouseButton::Right)
+                        if state.selecting =>
+                    {
                         let (line, col) = state.selection_position(local_row, local_col);
                         state.update_selection(line, col);
                         state.finish_selection();
@@ -1944,6 +2080,7 @@ impl TerminalPanel {
         if !reporting {
             return false;
         }
+        let mode = mode_bits;
         let col = local_col.saturating_add(1) as u16;
         let row = local_row.saturating_add(1) as u16;
         let (button, press) = match m.kind {
@@ -2347,19 +2484,41 @@ mod tests {
         assert_eq!(emu.view_offset, 2);
         emu.scroll_to_scrollbar_position(1, 2);
         assert_eq!(emu.view_offset, 0);
+        emu.view_offset = 0;
+        emu.begin_scrollbar_drag(DragMode::Right, 1, 2);
+        emu.update_scrollbar_drag(0, 2);
+        assert_eq!(emu.view_offset, 2);
+        emu.scrollbar_drag = None;
+        emu.scrollbar_drag = Some(ScrollbarDragState {
+            mode: DragMode::Both,
+            start_y: 2,
+            start_offset: 0,
+        });
+        emu.update_scrollbar_drag(1, 2);
+        assert_eq!(emu.view_offset, 2);
     }
 
     #[test]
     fn emulator_extracts_selected_text_and_clears_on_click() {
         let mut emu = TerminalEmulator::new(10, 4);
         emu.feed(b"hello\r\nworld");
-        emu.begin_selection(0, 1);
+        emu.begin_selection(0, 1, SelectionMode::Chars);
         emu.update_selection(1, 2);
         emu.finish_selection();
         assert_eq!(emu.selected_text().as_deref(), Some("ello\nwor"));
-        emu.begin_selection(3, 4);
+        emu.begin_selection(3, 4, SelectionMode::Chars);
         emu.finish_selection();
         assert_eq!(emu.selected_text(), None);
+        // Right-button drag selects whole lines.
+        emu.begin_selection(0, 2, SelectionMode::Lines);
+        emu.update_selection(1, 4);
+        emu.finish_selection();
+        assert_eq!(emu.selected_text().as_deref(), Some("hello\nworld"));
+        // Left+right chord drag selects a rectangular block.
+        emu.begin_selection(0, 1, SelectionMode::Block);
+        emu.update_selection(1, 3);
+        emu.finish_selection();
+        assert_eq!(emu.selected_text().as_deref(), Some("ell\norl"));
     }
 
     #[test]

@@ -149,6 +149,7 @@ pub struct Workspace {
     pub active_column: Option<ColumnId>,
 }
 
+#[derive(Clone)]
 pub struct WorkspaceSnapshot {
     pub column_weights: Vec<f32>,
     /// Per-column ordered panel ids with their weights.
@@ -542,6 +543,35 @@ impl Workspace {
         let column = self.columns.remove(from);
         self.columns.insert(to, column);
         true
+    }
+
+    pub fn swap_panels(&mut self, a: PanelId, b: PanelId) -> bool {
+        if a == b {
+            return false;
+        }
+        let Some((ca, pa)) = self.panel_location(a) else {
+            return false;
+        };
+        let Some((cb, pb)) = self.panel_location(b) else {
+            return false;
+        };
+        if ca == cb {
+            self.columns[ca].panels.swap(pa, pb);
+            return true;
+        }
+        let panel_a = self.columns[ca].panels.remove(pa);
+        let panel_b = self.columns[cb].panels.remove(pb);
+        let insert_b = pa.min(self.columns[cb].panels.len());
+        self.columns[cb].panels.insert(insert_b, panel_a);
+        let insert_a = pb.min(self.columns[ca].panels.len());
+        self.columns[ca].panels.insert(insert_a, panel_b);
+        true
+    }
+
+    pub fn equalize_columns(&mut self) {
+        for column in &mut self.columns {
+            column.weight = 1.0;
+        }
     }
 
     /// Resize the divider between column `index` and `index + 1` by
@@ -1118,6 +1148,30 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn swap_panels_and_equalize_columns_support_chord_drags() {
+        let dir = temp_dir("chords");
+        let mut workspace = Workspace::new(&dir);
+        let left_col = workspace.columns[0].id;
+        let right_col = workspace.columns[1].id;
+        let first = workspace.columns[0].panels[0].id;
+        let second = workspace.add_repl_panel(Some(right_col));
+        assert!(workspace.swap_panels(first, second));
+        assert_eq!(workspace.columns[0].panels[0].id, second);
+        assert_eq!(workspace.columns[1].panels[0].id, first);
+        workspace.columns[0].weight = 2.0;
+        workspace.columns[1].weight = 0.5;
+        workspace.equalize_columns();
+        assert!(
+            workspace
+                .columns
+                .iter()
+                .all(|c| (c.weight - 1.0).abs() < 1e-6)
+        );
+        assert_eq!(workspace.column(left_col).map(|c| c.id), Some(left_col));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
