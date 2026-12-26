@@ -68,7 +68,7 @@ cargo run --release
 
 - 全局：`col dir edit repl tasks find`
 - 列：`dir edit repl tasks close`
-- 目录面板：`cp mv rm ren mkdir touch ls`
+- 目录面板：`up cp mv rm ren mkdir touch ls`
 - 编辑器面板：`save close`
 - REPL 面板：`stop clear close`
 - 任务面板：`clear close`
