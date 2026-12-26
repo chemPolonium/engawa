@@ -91,6 +91,7 @@ pub struct LogicalBuffer {
     pub cursor_row: Option<usize>,
     view_row: usize,
     view_col: usize,
+    scroll_to_cursor: bool,
     last_content: Rect,
     drag_anchor: Option<usize>,
     last_activity_tick: u64,
@@ -115,6 +116,7 @@ impl LogicalBuffer {
             cursor_row: None,
             view_row: 0,
             view_col: 0,
+            scroll_to_cursor: false,
             last_content: Rect::default(),
             drag_anchor: None,
             last_activity_tick: 0,
@@ -139,6 +141,7 @@ impl LogicalBuffer {
             cursor_row: None,
             view_row: 0,
             view_col: 0,
+            scroll_to_cursor: true,
             last_content: Rect::default(),
             drag_anchor: None,
             last_activity_tick: 0,
@@ -178,6 +181,7 @@ impl LogicalBuffer {
         self.redo_stack.clear();
         self.view_row = 0;
         self.view_col = 0;
+        self.scroll_to_cursor = true;
     }
 
     /// Append text to a (usually read-only) buffer. When follow-tail is on the
@@ -226,10 +230,12 @@ impl LogicalBuffer {
 
     pub fn set_cursor(&mut self, char_index: usize) {
         self.input.select_range(char_index, char_index);
+        self.scroll_to_cursor = true;
     }
 
     pub fn select_range(&mut self, start: usize, end: usize) {
         self.input.select_range(start, end);
+        self.scroll_to_cursor = true;
     }
 
     pub fn clear_selection(&mut self) {
@@ -255,6 +261,7 @@ impl LogicalBuffer {
     fn restore_snapshot(&mut self, (text, cursor): (String, usize)) {
         self.input.set_text(&text);
         self.input.select_range(cursor, cursor);
+        self.scroll_to_cursor = true;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -289,6 +296,7 @@ impl LogicalBuffer {
         }
         self.push_undo();
         self.input.insert(text);
+        self.scroll_to_cursor = true;
         true
     }
 
@@ -298,6 +306,7 @@ impl LogicalBuffer {
         }
         self.push_undo();
         self.input.paste(text);
+        self.scroll_to_cursor = true;
         true
     }
 
@@ -312,6 +321,7 @@ impl LogicalBuffer {
         let selected = self.input.copy_selection()?;
         self.push_undo();
         self.input.cut_selection();
+        self.scroll_to_cursor = true;
         Some(selected)
     }
 
@@ -343,6 +353,9 @@ impl LogicalBuffer {
         }
         let before = self.input.text().to_string();
         let handled = self.input.handle_key(key, ticks);
+        if handled {
+            self.scroll_to_cursor = true;
+        }
         if handled && self.input.text() != before {
             // Recreate the pre-edit snapshot from `before` (handle_key already
             // applied the edit, so rebuild the cursor conservatively at 0 if
@@ -414,6 +427,7 @@ impl LogicalBuffer {
         let next = (self.view_row as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
         let changed = next != self.view_row;
         self.view_row = next;
+        self.scroll_to_cursor = false;
         changed
     }
 
@@ -510,6 +524,7 @@ impl LogicalBuffer {
     pub fn cursor_from_screen(&mut self, x: u16, y: u16) {
         let idx = self.char_index_at_point(x, y);
         self.set_cursor(idx);
+        self.scroll_to_cursor = true;
     }
 
     pub fn hotspot_at(&self, x: u16, y: u16) -> Option<HotspotAction> {
@@ -572,7 +587,7 @@ impl LogicalBuffer {
         if self.readonly {
             return false;
         }
-        match mouse.kind {
+        let handled = match mouse.kind {
             MouseKind::Down(MouseButton::Left) => {
                 let idx = self.char_index_at_point(mouse.x, mouse.y);
                 self.last_activity_tick = ticks;
@@ -615,7 +630,11 @@ impl LogicalBuffer {
             }
             MouseKind::Up(MouseButton::Left) => self.drag_anchor.take().is_some(),
             _ => false,
+        };
+        if handled {
+            self.scroll_to_cursor = true;
         }
+        handled
     }
 
     fn style_for_char(
@@ -681,9 +700,10 @@ impl LogicalBuffer {
             return BufferMetrics::default();
         }
 
-        // Keep the edit cursor visible.
+        // Keep the edit cursor visible only after cursor-moving actions, not
+        // when the user scrolls the viewport away from the cursor.
         let (cursor_line, cursor_col) = self.cursor_line_col();
-        if !self.readonly {
+        if !self.readonly && self.scroll_to_cursor {
             let h = content.h as usize;
             if cursor_line < self.view_row {
                 self.view_row = cursor_line;
@@ -696,6 +716,7 @@ impl LogicalBuffer {
             } else if cursor_col >= (self.view_col as u16).saturating_add(w) && w > 0 {
                 self.view_col = (cursor_col + 1 - w) as usize;
             }
+            self.scroll_to_cursor = false;
         }
         let max_view_row = total_lines.saturating_sub(content.h as usize);
         if self.follow_tail {
@@ -964,6 +985,64 @@ mod tests {
         assert_eq!(screen.cell(0, 0).style.fg, Color::hex(0xAA0000));
         assert!(screen.cell(0, 0).style.mods.contains(canvat::Mods::BOLD));
         assert_eq!(screen.cell(0, 2).ch, 'g');
+    }
+
+    #[test]
+    fn wheel_scroll_can_move_editable_cursor_out_of_view_until_edit_moves_it_back() {
+        let mut buf = LogicalBuffer::editable(false);
+        buf.set_text(
+            (0..40)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        buf.set_cursor(0);
+        let palette = Theme::orange().palette;
+        let mut screen = Buffer::new(30, 6);
+        {
+            let mut view = screen.view();
+            buf.render(
+                &mut view,
+                Rect::new(0, 0, 30, 6),
+                &palette,
+                Color::hex(0xFFFFFF),
+                true,
+                0,
+            );
+        }
+        assert_eq!(buf.view_row(), 0);
+        // Wheel scroll moves the viewport away while the cursor stays on line 0.
+        assert!(buf.scroll_by(10));
+        {
+            let mut view = screen.view();
+            buf.render(
+                &mut view,
+                Rect::new(0, 0, 30, 6),
+                &palette,
+                Color::hex(0xFFFFFF),
+                true,
+                0,
+            );
+        }
+        assert_eq!(
+            buf.view_row(),
+            10,
+            "render must not snap back to the cursor"
+        );
+        // An edit brings the cursor and viewport back together.
+        assert!(buf.insert_text("x"));
+        {
+            let mut view = screen.view();
+            buf.render(
+                &mut view,
+                Rect::new(0, 0, 30, 6),
+                &palette,
+                Color::hex(0xFFFFFF),
+                true,
+                0,
+            );
+        }
+        assert_eq!(buf.view_row(), 0);
     }
 
     #[test]
