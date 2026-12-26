@@ -192,6 +192,7 @@ enum DragState {
         column: ColumnId,
         start_geometry: WorkspaceLayout,
     },
+    ColumnBalance,
     PanelDrag {
         panel: PanelId,
         source_column: ColumnId,
@@ -303,6 +304,10 @@ impl EngawaApp {
             self.mouse_buttons & MOUSE_LEFT != 0,
             self.mouse_buttons & MOUSE_RIGHT != 0,
         )
+    }
+
+    fn left_right_released(&self) -> bool {
+        self.mouse_buttons & (MOUSE_LEFT | MOUSE_RIGHT) == 0
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -2751,6 +2756,9 @@ impl EngawaApp {
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
                 | MouseKind::Up(MouseButton::Middle) => {
+                    if !self.left_right_released() {
+                        return;
+                    }
                     let layout = self.layout(ctx);
                     self.finish_file_drag(&layout, m);
                     self.pending_file_drag = None;
@@ -2821,8 +2829,8 @@ impl EngawaApp {
                             self.set_status("Drag column grip right-button to reorder column");
                         }
                         DragGesture::Both => {
-                            self.workspace.equalize_columns();
-                            self.set_status("Balanced column widths");
+                            self.drag = Some(DragState::ColumnBalance);
+                            self.set_status("Hold both buttons and release to balance columns");
                         }
                     }
                     return;
@@ -3672,6 +3680,7 @@ impl EngawaApp {
 
     fn handle_drag_mouse(&mut self, ctx: &mut Context, m: MouseEvent) {
         let gesture = self.drag_gesture();
+        let release_all = self.left_right_released();
         let Some(mut drag) = self.drag.take() else {
             return;
         };
@@ -3698,16 +3707,21 @@ impl EngawaApp {
                     }
                     MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                         if gesture == DragGesture::Both {
-                            self.workspace.equalize_columns();
-                            self.set_status("Balanced column widths");
+                            self.drag = Some(DragState::ColumnBalance);
+                            self.set_status("Release both buttons to balance columns");
                         } else {
                             self.drag = Some(drag);
                         }
                     }
                     MouseKind::Up(MouseButton::Left)
                     | MouseKind::Up(MouseButton::Right)
-                    | MouseKind::Up(MouseButton::Middle) => {
+                    | MouseKind::Up(MouseButton::Middle)
+                        if release_all =>
+                    {
                         ctx.reset_cursor();
+                    }
+                    MouseKind::Up(_) => {
+                        self.drag = Some(drag);
                     }
                     _ => {
                         self.drag = Some(drag);
@@ -3726,16 +3740,41 @@ impl EngawaApp {
                 }
                 MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                     if gesture == DragGesture::Both {
-                        self.workspace.equalize_columns();
-                        self.set_status("Balanced column widths");
+                        self.drag = Some(DragState::ColumnBalance);
+                        self.set_status("Release both buttons to balance columns");
                     } else {
                         self.drag = Some(drag);
                     }
                 }
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
-                | MouseKind::Up(MouseButton::Middle) => {
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
                     ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
+                }
+                _ => {
+                    self.drag = Some(drag);
+                }
+            },
+            DragState::ColumnBalance => match m.kind {
+                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                    self.drag = Some(drag);
+                }
+                MouseKind::Up(MouseButton::Left)
+                | MouseKind::Up(MouseButton::Right)
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
+                    self.workspace.equalize_columns();
+                    self.set_status("Balanced column widths");
+                    ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
                 }
                 _ => {
                     self.drag = Some(drag);
@@ -3769,6 +3808,7 @@ impl EngawaApp {
                         let panel = *panel;
                         let snapshot = snapshot.clone();
                         let start_geometry = start_geometry.clone();
+                        self.preview_panel_swap(panel, &snapshot, &start_geometry, (m.x, m.y));
                         self.drag = Some(DragState::PanelSwap {
                             panel,
                             snapshot,
@@ -3780,8 +3820,13 @@ impl EngawaApp {
                 }
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
-                | MouseKind::Up(MouseButton::Middle) => {
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
                     ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
                 }
                 _ => {
                     self.drag = Some(drag);
@@ -3807,6 +3852,7 @@ impl EngawaApp {
                         let panel = *panel;
                         let snapshot = snapshot.clone();
                         let start_geometry = start_geometry.clone();
+                        self.preview_panel_swap(panel, &snapshot, &start_geometry, (m.x, m.y));
                         self.drag = Some(DragState::PanelSwap {
                             panel,
                             snapshot,
@@ -3818,8 +3864,13 @@ impl EngawaApp {
                 }
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
-                | MouseKind::Up(MouseButton::Middle) => {
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
                     ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
                 }
                 _ => {
                     self.drag = Some(drag);
@@ -3838,8 +3889,13 @@ impl EngawaApp {
                 }
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
-                | MouseKind::Up(MouseButton::Middle) => {
+                | MouseKind::Up(MouseButton::Middle)
+                    if release_all =>
+                {
                     ctx.reset_cursor();
+                }
+                MouseKind::Up(_) => {
+                    self.drag = Some(drag);
                 }
                 _ => {
                     self.drag = Some(drag);
@@ -4426,10 +4482,13 @@ impl App for EngawaApp {
             Event::Wake | Event::Tick => {}
             Event::Resize(_, _) => {}
             Event::Blur => {
-                if let Some(DragState::PanelDrag { snapshot, .. }) = self.drag.take() {
+                self.mouse_buttons = 0;
+                if let Some(drag) = self.drag.take()
+                    && let DragState::PanelDrag { snapshot, .. }
+                    | DragState::PanelResize { snapshot, .. }
+                    | DragState::PanelSwap { snapshot, .. } = drag
+                {
                     self.workspace.restore_layout(&snapshot);
-                } else {
-                    self.drag = None;
                 }
                 self.pending_file_drag = None;
                 self.file_drag = None;

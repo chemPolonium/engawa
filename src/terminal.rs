@@ -326,20 +326,16 @@ impl TerminalEmulator {
         };
         match drag.mode {
             DragMode::Left => self.scroll_to_scrollbar_position(local_y, viewport_height),
-            DragMode::Right | DragMode::Both => {
+            DragMode::Right => {
                 if self.using_alt {
                     return;
                 }
                 let pixel_delta = local_y as i64 - drag.start_y as i64;
-                let step = match drag.mode {
-                    DragMode::Right => 3,
-                    DragMode::Both => self.rows.max(1) as i64,
-                    DragMode::Left => 1,
-                };
-                let offset = (drag.start_offset as i64 - pixel_delta * step)
+                let offset = (drag.start_offset as i64 - pixel_delta * 3)
                     .clamp(0, self.scrollback.len() as i64);
                 self.view_offset = offset as usize;
             }
+            DragMode::Both => {}
         }
     }
 
@@ -397,6 +393,7 @@ impl TerminalEmulator {
     fn update_selection_mode(&mut self, mode: SelectionMode) {
         if self.selecting
             && let Some(selection) = self.selection.as_mut()
+            && selection.mode != SelectionMode::Block
         {
             selection.mode = mode;
         }
@@ -2018,10 +2015,13 @@ impl TerminalPanel {
                         state.update_scrollbar_drag(local_row, content.h as usize);
                         return true;
                     }
-                    MouseKind::Up(MouseButton::Left)
-                    | MouseKind::Up(MouseButton::Middle)
-                    | MouseKind::Up(MouseButton::Right) => {
-                        state.scrollbar_drag = None;
+                    MouseKind::Down(_) => {
+                        return true;
+                    }
+                    MouseKind::Up(_) => {
+                        if !left_down && !right_down {
+                            state.scrollbar_drag = None;
+                        }
                         return true;
                     }
                     _ => {}
@@ -2030,11 +2030,17 @@ impl TerminalPanel {
             let has_scrollback = !state.using_alt && !state.scrollback.is_empty();
             if has_scrollback
                 && is_scrollbar_col
+                && left_down != right_down
                 && matches!(
                     m.kind,
                     MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right)
                 )
             {
+                let mode = if left_down {
+                    DragMode::Left
+                } else {
+                    DragMode::Right
+                };
                 state.begin_scrollbar_drag(mode, local_row, content.h as usize);
                 return true;
             }
@@ -2066,7 +2072,9 @@ impl TerminalPanel {
                     {
                         let (line, col) = state.selection_position(local_row, local_col);
                         state.update_selection(line, col);
-                        state.finish_selection();
+                        if !left_down && !right_down {
+                            state.finish_selection();
+                        }
                         return true;
                     }
                     _ => {}
@@ -2489,12 +2497,6 @@ mod tests {
         emu.update_scrollbar_drag(0, 2);
         assert_eq!(emu.view_offset, 2);
         emu.scrollbar_drag = None;
-        emu.scrollbar_drag = Some(ScrollbarDragState {
-            mode: DragMode::Both,
-            start_y: 2,
-            start_offset: 0,
-        });
-        emu.update_scrollbar_drag(1, 2);
         assert_eq!(emu.view_offset, 2);
     }
 
@@ -2514,9 +2516,11 @@ mod tests {
         emu.update_selection(1, 4);
         emu.finish_selection();
         assert_eq!(emu.selected_text().as_deref(), Some("hello\nworld"));
-        // Left+right chord drag selects a rectangular block.
+        // Left+right chord drag selects a rectangular block, and the block
+        // mode stays active until both buttons are released even if the final
+        // drag event reports only one button.
         emu.begin_selection(0, 1, SelectionMode::Block);
-        emu.update_selection(1, 3);
+        emu.update_selection_with_mode(1, 3, SelectionMode::Chars);
         emu.finish_selection();
         assert_eq!(emu.selected_text().as_deref(), Some("ell\norl"));
     }
