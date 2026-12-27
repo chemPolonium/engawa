@@ -483,13 +483,27 @@ impl LogicalBuffer {
         self.view_row
     }
 
+    /// Number of visual rows after soft wrapping to `width` cells.
+    pub fn wrapped_line_count(&self, width: u16) -> usize {
+        if self.wrap && width > 0 {
+            let (chars, _, _) = self.wrapped_content();
+            Self::wrapped_rows(&chars, width as usize).len()
+        } else {
+            self.line_count()
+        }
+    }
+
+    fn visual_line_count(&self) -> usize {
+        self.wrapped_line_count(self.last_content.w)
+    }
+
     pub fn set_view_row(&mut self, row: usize) {
-        let max = self.line_count().saturating_sub(1);
+        let max = self.visual_line_count().saturating_sub(1);
         self.view_row = row.min(max);
     }
 
     pub fn scroll_by(&mut self, delta: i32) -> bool {
-        let lines = self.line_count();
+        let lines = self.visual_line_count();
         let h = self.last_content.h as usize;
         let max = lines.saturating_sub(h.max(1));
         let next = (self.view_row as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
@@ -508,8 +522,28 @@ impl LogicalBuffer {
         }
     }
 
+    /// Ensure a logical line is visible, accounting for earlier soft-wrapped
+    /// visual rows when wrapping is enabled.
+    pub fn ensure_logical_row_visible(&mut self, row: usize, height: u16) {
+        let width = self.last_content.w;
+        if self.wrap && width > 0 {
+            let (chars, _, _) = self.wrapped_content();
+            let rows = Self::wrapped_rows(&chars, width as usize);
+            let ranges = self.line_ranges();
+            if let Some((line_start, _)) = ranges.get(row).copied() {
+                let visual = rows
+                    .iter()
+                    .position(|(start, end)| line_start >= *start && line_start <= *end)
+                    .unwrap_or(0);
+                self.ensure_row_visible(visual, height);
+                return;
+            }
+        }
+        self.ensure_row_visible(row, height);
+    }
+
     pub fn scroll_to_bottom(&mut self, height: u16) {
-        let lines = self.line_count();
+        let lines = self.visual_line_count();
         self.view_row = lines.saturating_sub(height.max(1) as usize);
     }
 
@@ -533,7 +567,8 @@ impl LogicalBuffer {
         let prefix_len = chars.len();
         let command = self.input.text();
         let mut command_offset = prefix_len;
-        if prefix_len > 0 && !command.is_empty() {
+        if prefix_len > 0 && !command.is_empty() && !self.wrap_prefix.ends_with(char::is_whitespace)
+        {
             chars.push(' ');
             command_offset = chars.len();
         }
@@ -541,8 +576,8 @@ impl LogicalBuffer {
         (chars, prefix_len, command_offset)
     }
 
-    /// Wrap single-line characters into `(start, end)` global character ranges
-    /// that fit `width` display cells.
+    /// Wrap characters into `(start, end)` global character ranges that fit
+    /// `width` display cells, breaking rows at newlines and soft wraps.
     fn wrapped_rows(chars: &[char], width: usize) -> Vec<(usize, usize)> {
         if chars.is_empty() {
             return vec![(0, 0)];
@@ -552,6 +587,12 @@ impl LogicalBuffer {
         let mut start = 0usize;
         let mut col = 0usize;
         for (idx, ch) in chars.iter().enumerate() {
+            if *ch == '\n' {
+                rows.push((start, idx));
+                start = idx + 1;
+                col = 0;
+                continue;
+            }
             let w = char_width(*ch).max(1) as usize;
             if col > 0 && col + w > width {
                 rows.push((start, idx));
@@ -572,7 +613,8 @@ impl LogicalBuffer {
         let cursor = cursor.min(chars.len());
         for (row, (start, end)) in rows.iter().enumerate() {
             let last_row = row + 1 == rows.len();
-            if cursor < *end || (last_row && cursor <= *end) {
+            let next_starts_later = rows.get(row + 1).is_none_or(|next_row| next_row.0 > *end);
+            if cursor < *end || ((last_row || next_starts_later) && cursor <= *end) {
                 let col = chars[*start..cursor.min(*end)]
                     .iter()
                     .map(|ch| char_width(*ch))
@@ -655,7 +697,7 @@ impl LogicalBuffer {
         if area.is_empty() || !area.contains(x, y) {
             return None;
         }
-        if self.wrap && self.single_line {
+        if self.wrap {
             let (chars, _prefix_len, command_offset) = self.wrapped_content();
             let rows = Self::wrapped_rows(&chars, area.w as usize);
             let row = (self.view_row + (y - area.y) as usize).min(rows.len().saturating_sub(1));
@@ -714,7 +756,7 @@ impl LogicalBuffer {
         if area.is_empty() {
             return 0;
         }
-        if self.wrap && self.single_line {
+        if self.wrap {
             let (chars, _prefix_len, command_offset) = self.wrapped_content();
             let command_total = self.input.text().chars().count();
             let rows = Self::wrapped_rows(&chars, area.w as usize);
@@ -889,6 +931,7 @@ impl LogicalBuffer {
         self.view_row = self.view_row.min(max_view_row);
 
         let selection = self.selection();
+        let ranges = self.line_ranges();
         let preedit_active = !self.readonly && focused && !self.composition.is_empty();
         let preedit_width = if preedit_active {
             canvat::text_width(&self.composition)
@@ -900,6 +943,19 @@ impl LogicalBuffer {
             let Some(&(start, end)) = rows.get(row_idx) else {
                 break;
             };
+            let logical_row = ranges
+                .iter()
+                .position(|(line_start, line_end)| start >= *line_start && start <= *line_end)
+                .unwrap_or(0);
+            let mut row_base = base;
+            if self.selected_rows.contains(&logical_row) {
+                row_base.bg = palette.selection_row;
+                row_base.fg = palette.strong;
+            }
+            if self.cursor_row == Some(logical_row) && !self.selected_rows.contains(&logical_row) {
+                row_base.bg = palette.panel_alt;
+                row_base.fg = palette.strong;
+            }
             let y = content.y + screen_row;
             let mut col = 0u16;
             for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
@@ -907,7 +963,7 @@ impl LogicalBuffer {
                     self.wrap_prefix_style
                 } else {
                     let command_idx = idx - command_offset;
-                    self.style_for_char(base, command_idx, selection, palette)
+                    self.style_for_char(row_base, command_idx, selection, palette)
                 };
                 let mut buf = [0u8; 4];
                 let cell = ch.encode_utf8(&mut buf);
@@ -915,6 +971,66 @@ impl LogicalBuffer {
                     view.print(content.x.saturating_add(col), y, cell, style);
                 }
                 col = col.saturating_add(char_width(*ch).max(1));
+            }
+        }
+
+        // Vector decorations anchored to logical rows map to their first
+        // visual wrapped row.
+        for deco in &self.decorations {
+            match deco {
+                Decoration::ProgressBar {
+                    row,
+                    col,
+                    width,
+                    ratio,
+                } => {
+                    let Some(line_start) = ranges.get(*row).map(|r| r.0) else {
+                        continue;
+                    };
+                    let Some(visual_row) = rows.iter().position(|(start, _)| *start == line_start)
+                    else {
+                        continue;
+                    };
+                    if visual_row < self.view_row
+                        || visual_row >= self.view_row + content.h as usize
+                    {
+                        continue;
+                    }
+                    let y = content.y + (visual_row - self.view_row) as u16;
+                    let x = content.x.saturating_add(*col);
+                    let max_w = content.right().saturating_sub(x);
+                    let w = (*width).min(max_w);
+                    if w == 0 {
+                        continue;
+                    }
+                    let mut canvas = view.vector(Rect::new(x, y, w, 1));
+                    canvas.fill_rect(0.0, 0.28, w as f32, 0.44, Fill::new(palette.border_soft));
+                    let fill_w = (w as f32 * ratio.clamp(0.0, 1.0)).max(0.0);
+                    if fill_w > 0.0 {
+                        canvas.fill_rect(0.0, 0.28, fill_w, 0.44, Fill::new(palette.accent));
+                    }
+                }
+                Decoration::Divider { row } => {
+                    let Some(line_start) = ranges.get(*row).map(|r| r.0) else {
+                        continue;
+                    };
+                    let Some(visual_row) = rows.iter().position(|(start, _)| *start == line_start)
+                    else {
+                        continue;
+                    };
+                    if visual_row < self.view_row
+                        || visual_row >= self.view_row + content.h as usize
+                    {
+                        continue;
+                    }
+                    let y = content.y + (visual_row - self.view_row) as u16;
+                    view.hline(
+                        content.x,
+                        y,
+                        content.w,
+                        canvat::Line::thin(palette.border_soft),
+                    );
+                }
             }
         }
 
@@ -933,7 +1049,10 @@ impl LogicalBuffer {
             if let Some((cx, cy)) = cursor_screen {
                 if visible && self.composition.is_empty() {
                     let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
-                    let glyph = chars.get(cursor_combined).copied().unwrap_or(' ');
+                    let glyph = match chars.get(cursor_combined).copied() {
+                        Some('\n') | None => ' ',
+                        Some(ch) => ch,
+                    };
                     let mut buf = [0u8; 4];
                     view.print(cx, cy, glyph.encode_utf8(&mut buf), cursor_style);
                 }
@@ -982,7 +1101,7 @@ impl LogicalBuffer {
         if rect.is_empty() {
             return BufferMetrics::default();
         }
-        if self.wrap && self.single_line {
+        if self.wrap {
             return self.render_wrapped(view, rect, palette, background, focused, ticks);
         }
         let lines: Vec<String> = self.input.text().split('\n').map(str::to_string).collect();
@@ -1431,6 +1550,29 @@ mod tests {
         );
         buf.cursor_from_screen(2, 1);
         assert_eq!(buf.cursor(), 8);
+    }
+
+    #[test]
+    fn wrapped_multiline_breaks_at_newlines_and_width() {
+        let mut buf = LogicalBuffer::readonly();
+        buf.set_wrap(true);
+        buf.set_text("abcdef\nxyz");
+        let palette = Theme::orange().palette;
+        let mut screen = Buffer::new(4, 4);
+        let mut view = screen.view();
+        let metrics = buf.render(
+            &mut view,
+            Rect::new(0, 0, 4, 4),
+            &palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        assert_eq!(metrics.total_lines, 3);
+        let row = |y: u16| -> String { (0..4).map(|x| screen.cell(x, y).ch).collect() };
+        assert!(row(0).starts_with("abcd"));
+        assert!(row(1).starts_with("ef"));
+        assert!(row(2).starts_with("xyz"));
     }
 
     #[test]

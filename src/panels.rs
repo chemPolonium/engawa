@@ -134,6 +134,8 @@ const DIRECTORY_HEADER_LINES: usize = 1;
 impl DirectoryPanel {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
         let mut panel = Self {
             path,
             entries: Vec::new(),
@@ -146,7 +148,7 @@ impl DirectoryPanel {
             error: None,
             path_segments: Vec::new(),
             hovered_path: None,
-            buffer: LogicalBuffer::readonly(),
+            buffer,
         };
         panel.reload();
         panel
@@ -386,7 +388,7 @@ impl DirectoryPanel {
 
     pub fn ensure_cursor_visible(&mut self, height: u16) {
         self.buffer
-            .ensure_row_visible(self.cursor + DIRECTORY_HEADER_LINES, height.max(1));
+            .ensure_logical_row_visible(self.cursor + DIRECTORY_HEADER_LINES, height.max(1));
     }
 
     pub fn selection_or_cursor(&self) -> Vec<usize> {
@@ -515,6 +517,7 @@ impl EditorPanel {
             String::from_utf8(raw).map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
         let mut buffer = LogicalBuffer::editable(false);
+        buffer.set_wrap(true);
         buffer.set_text(&text);
         buffer.set_cursor(0);
         Ok(Self {
@@ -532,6 +535,7 @@ impl EditorPanel {
         }
         std::fs::write(&path, b"").map_err(|e| format!("{}: {e}", path.display()))?;
         let mut buffer = LogicalBuffer::editable(false);
+        buffer.set_wrap(true);
         buffer.set_text("");
         Ok(Self {
             path: Some(path),
@@ -544,6 +548,7 @@ impl EditorPanel {
     /// Create a new empty, untitled editor buffer without touching disk.
     pub fn new_untitled() -> Self {
         let mut buffer = LogicalBuffer::editable(false);
+        buffer.set_wrap(true);
         buffer.set_text("");
         Self {
             path: None,
@@ -609,10 +614,12 @@ impl ReplPanel {
     pub fn new() -> Self {
         let mut output = LogicalBuffer::readonly();
         output.set_follow_tail(true);
+        output.set_wrap(true);
         output.set_text(
             "Engawa shared Scheme REPL (Steel).\nDefine procedures with (define (name ...) ...), then type their names in any command bar.\n",
         );
-        let input = LogicalBuffer::editable(true);
+        let mut input = LogicalBuffer::editable(true);
+        input.set_wrap(true);
         Self {
             output,
             input,
@@ -691,6 +698,7 @@ impl TasksPanel {
     pub fn new() -> Self {
         let mut buffer = LogicalBuffer::readonly();
         buffer.set_show_scrollbar(true);
+        buffer.set_wrap(true);
         let mut panel = Self { buffer };
         panel.update(&[]);
         panel
@@ -871,6 +879,7 @@ pub struct OutputPanel {
 impl OutputPanel {
     pub fn new(title: String, text: String) -> Self {
         let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
         let clean = crate::terminal::sanitize_terminal_text(&text);
         buffer.set_text(&clean);
         Self { title, buffer }
@@ -894,6 +903,7 @@ pub struct SearchPanel {
 impl SearchPanel {
     pub fn new(root: PathBuf) -> Self {
         let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
         buffer.set_text("Search panel: use the `find` command bar entry to choose a pattern.\n");
         Self {
             root,
@@ -1194,12 +1204,12 @@ mod tests {
         panel.set_sort(SortKey::Size);
         assert_eq!(panel.entries[1].name, "alpha.txt");
         // Buffer hotspot maps back to row 0.
-        let mut screen = canvat::Buffer::new(80, 10);
+        let mut screen = canvat::Buffer::new(200, 10);
         let mut view = screen.view();
         let theme = canvat::Theme::orange();
         panel.buffer.render(
             &mut view,
-            canvat::Rect::new(0, 0, 80, 10),
+            canvat::Rect::new(0, 0, 200, 10),
             &theme.palette,
             theme.palette.panel,
             true,
@@ -1286,6 +1296,37 @@ mod tests {
     }
 
     #[test]
+    fn directory_panel_wraps_long_paths_and_names() {
+        let dir = temp_dir("wrap");
+        let long_name = "a-very-long-file-name-that-needs-wrapping.txt";
+        std::fs::write(dir.join(long_name), b"x").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        let width = 24u16;
+        assert!(
+            panel.buffer.wrapped_line_count(width) > panel.buffer.line_count(),
+            "long path/name should occupy additional visual rows"
+        );
+        let theme = canvat::Theme::orange();
+        let mut screen = canvat::Buffer::new(width, 20);
+        let mut view = screen.view();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, width, 20),
+            &theme.palette,
+            theme.palette.panel,
+            true,
+            0,
+        );
+        let rendered: String = (0..20)
+            .map(|y| (0..width).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("a-very-long-file"), "{rendered}");
+        assert!(rendered.contains("needs-wrapping"), "{rendered}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn untitled_editor_saves_as_and_tracks_dirty_state() {
         let dir = temp_dir("untitled");
         let target = dir.join("untitled-note.txt");
@@ -1341,6 +1382,11 @@ mod tests {
             repl.output.line_count(),
             repl.output.text().split('\n').count()
         );
+        // Both REPL output and input wrap long lines in narrow panels.
+        repl.output.set_text("x".repeat(40));
+        repl.input.set_text("y".repeat(30));
+        assert!(repl.output.wrapped_line_count(10) > 1);
+        assert!(repl.input.wrapped_line_count(10) > 1);
     }
 
     #[test]

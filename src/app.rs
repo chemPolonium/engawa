@@ -3338,7 +3338,9 @@ impl EngawaApp {
                     ed.buffer.scroll_by(delta);
                 }
                 PanelContent::Repl(repl) => {
-                    if m.y < geom.content.bottom().saturating_sub(1) {
+                    let input_h = repl_input_height(&repl.input, geom.content);
+                    let input_top = geom.content.bottom().saturating_sub(input_h);
+                    if m.y < input_top {
                         repl.output.scroll_by(delta);
                     }
                 }
@@ -3539,10 +3541,14 @@ impl EngawaApp {
                 }
                 PanelContent::Repl(repl) => {
                     if left_button {
-                        let input_y = geom.content.bottom().saturating_sub(1);
-                        if m.y == input_y && geom.content.h > 0 {
+                        let input_h = repl_input_height(&repl.input, geom.content);
+                        let input_top = geom.content.bottom().saturating_sub(input_h);
+                        if geom.content.h > 0 && m.y >= input_top && m.y < geom.content.bottom() {
                             handle_repl_input = true;
-                        } else if geom.content.h > 1 && m.y >= geom.content.y && m.y < input_y {
+                        } else if geom.content.h > input_h
+                            && m.y >= geom.content.y
+                            && m.y < input_top
+                        {
                             repl.output.touch(ctx.ticks);
                         }
                     }
@@ -4370,6 +4376,20 @@ fn fuzzy_match_indices(candidate: &str, needle: &str) -> Option<(i32, Vec<usize>
     Some((score, indices))
 }
 
+fn repl_input_height(input: &LogicalBuffer, content: Rect) -> u16 {
+    if content.h == 0 {
+        return 0;
+    }
+    let needed = input.wrapped_line_count(content.w).max(1) as u16;
+    // Keep at least one output row when the panel has room for it.
+    let max_h = if content.h > 1 {
+        content.h.saturating_sub(1).max(1)
+    } else {
+        content.h
+    };
+    needed.min(max_h).min(content.h)
+}
+
 fn repl_completion_layout(
     content: Rect,
     item_count: usize,
@@ -4719,34 +4739,27 @@ impl App for EngawaApp {
                     }
                     PanelContent::Repl(repl) => {
                         let content = panel_geom.content;
-                        if content.h >= 2 {
-                            let output_rect =
-                                Rect::new(content.x, content.y, content.w, content.h - 1);
+                        // The prompt is a non-editable prefix flowing with the
+                        // input text, so long expressions wrap like Acme tags
+                        // and the input area grows upward as needed.
+                        repl.input
+                            .set_wrap_prefix("> ", Style::new().fg(p.accent).bg(p.input).bold());
+                        let input_h = repl_input_height(&repl.input, content);
+                        let output_h = content.h.saturating_sub(input_h);
+                        if output_h > 0 {
+                            let output_rect = Rect::new(content.x, content.y, content.w, output_h);
                             repl.output
                                 .render(view, output_rect, &p, p.panel, false, self.ticks);
                         }
-                        let input_y = content.bottom().saturating_sub(1);
-                        if content.h >= 1 {
-                            let prompt_rect = Rect::new(content.x, input_y, content.w, 1);
-                            view.fill_style(prompt_rect, Style::new().fg(p.text).bg(p.input));
-                            view.print(
-                                content.x,
-                                input_y,
-                                "> ",
-                                Style::new().fg(p.accent).bg(p.input).bold(),
-                            );
-                            let input_rect = Rect::new(
-                                content.x.saturating_add(2),
-                                input_y,
-                                content.w.saturating_sub(2),
-                                1,
-                            );
+                        if input_h > 0 {
+                            let input_y = content.y.saturating_add(output_h);
+                            let input_rect = Rect::new(content.x, input_y, content.w, input_h);
                             repl.input
                                 .render(view, input_rect, &p, p.input, focused, self.ticks);
                             if repl.pending > 0 {
                                 view.print(
-                                    input_rect.right().saturating_sub(2),
-                                    input_y,
+                                    content.right().saturating_sub(2),
+                                    input_y.saturating_add(input_h.saturating_sub(1)),
                                     "…",
                                     Style::new().fg(p.muted).bg(p.input),
                                 );
