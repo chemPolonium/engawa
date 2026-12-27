@@ -74,11 +74,6 @@ impl Panel {
         }
     }
 
-    pub fn title_width(&self) -> u16 {
-        let width = text_width(&self.title()).saturating_add(2);
-        width.clamp(6, 24)
-    }
-
     pub fn path_for_context(&self) -> Option<String> {
         match &self.content {
             PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
@@ -631,7 +626,6 @@ impl Workspace {
                     .map(|p| LayoutPanel {
                         id: p.id,
                         weight: p.weight,
-                        title_width: p.title_width(),
                         title_text_width: text_width(&p.title()),
                         command_width: text_width(p.command.text()),
                     })

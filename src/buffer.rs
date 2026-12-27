@@ -87,6 +87,8 @@ pub struct LogicalBuffer {
     readonly: bool,
     single_line: bool,
     wrap: bool,
+    wrap_prefix: String,
+    wrap_prefix_style: Style,
     show_scrollbar: bool,
     follow_tail: bool,
     spans: Vec<BufferSpan>,
@@ -114,6 +116,8 @@ impl LogicalBuffer {
             readonly: true,
             single_line: false,
             wrap: false,
+            wrap_prefix: String::new(),
+            wrap_prefix_style: Style::new(),
             show_scrollbar: true,
             follow_tail: false,
             spans: Vec::new(),
@@ -141,6 +145,8 @@ impl LogicalBuffer {
             readonly: false,
             single_line,
             wrap: false,
+            wrap_prefix: String::new(),
+            wrap_prefix_style: Style::new(),
             show_scrollbar: !single_line,
             follow_tail: false,
             spans: Vec::new(),
@@ -169,9 +175,17 @@ impl LogicalBuffer {
     }
 
     /// Soft-wrap single-line content across the rendered rect height. Used by
-    /// panel tag/command bars so long command lists wrap like Acme tags.
+    /// column/panel menu bars so long menus wrap like Acme/Anvil tags.
     pub fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
+    }
+
+    /// Set the non-editable title prefix rendered inline before wrapped
+    /// single-line content (panel tag lines flow title + commands together).
+    pub fn set_wrap_prefix(&mut self, text: &str, style: Style) {
+        self.wrap_prefix.clear();
+        self.wrap_prefix.push_str(text);
+        self.wrap_prefix_style = style;
     }
 
     pub fn set_show_scrollbar(&mut self, show: bool) {
@@ -514,6 +528,19 @@ impl LogicalBuffer {
         out
     }
 
+    fn wrapped_content(&self) -> (Vec<char>, usize, usize) {
+        let mut chars: Vec<char> = self.wrap_prefix.chars().collect();
+        let prefix_len = chars.len();
+        let command = self.input.text();
+        let mut command_offset = prefix_len;
+        if prefix_len > 0 && !command.is_empty() {
+            chars.push(' ');
+            command_offset = chars.len();
+        }
+        chars.extend(command.chars());
+        (chars, prefix_len, command_offset)
+    }
+
     /// Wrap single-line characters into `(start, end)` global character ranges
     /// that fit `width` display cells.
     fn wrapped_rows(chars: &[char], width: usize) -> Vec<(usize, usize)> {
@@ -629,7 +656,7 @@ impl LogicalBuffer {
             return None;
         }
         if self.wrap && self.single_line {
-            let chars: Vec<char> = self.input.text().chars().collect();
+            let (chars, _prefix_len, command_offset) = self.wrapped_content();
             let rows = Self::wrapped_rows(&chars, area.w as usize);
             let row = (self.view_row + (y - area.y) as usize).min(rows.len().saturating_sub(1));
             let (start, end) = rows[row];
@@ -644,7 +671,11 @@ impl LogicalBuffer {
                 }
                 col += w;
             }
-            let char_idx = pointer_char?;
+            let combined = pointer_char?;
+            if combined < command_offset {
+                return None;
+            }
+            let char_idx = combined - command_offset;
             return self
                 .hotspots
                 .iter()
@@ -684,7 +715,8 @@ impl LogicalBuffer {
             return 0;
         }
         if self.wrap && self.single_line {
-            let chars: Vec<char> = self.input.text().chars().collect();
+            let (chars, _prefix_len, command_offset) = self.wrapped_content();
+            let command_total = self.input.text().chars().count();
             let rows = Self::wrapped_rows(&chars, area.w as usize);
             let clamped_y = y.clamp(area.y, area.bottom().saturating_sub(1));
             let row =
@@ -695,12 +727,12 @@ impl LogicalBuffer {
             for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
                 let w = char_width(*ch).max(1) as usize;
                 if target < col + w {
-                    let offset = if target > col + w / 2 { idx + 1 } else { idx };
-                    return offset.min(end).min(total);
+                    let combined = if target > col + w / 2 { idx + 1 } else { idx };
+                    return combined.saturating_sub(command_offset).min(command_total);
                 }
                 col += w;
             }
-            return end.min(total);
+            return end.saturating_sub(command_offset).min(command_total);
         }
         let ranges = self.line_ranges();
         let clamped_y = y.clamp(area.y, area.bottom().saturating_sub(1));
@@ -834,11 +866,13 @@ impl LogicalBuffer {
         if content.is_empty() || content.w == 0 {
             return BufferMetrics::default();
         }
-        let chars: Vec<char> = self.input.text().chars().collect();
+        let (chars, _prefix_len, command_offset) = self.wrapped_content();
         let rows = Self::wrapped_rows(&chars, content.w as usize);
         let total_lines = rows.len();
         let cursor_char = self.cursor();
-        let (cursor_row, cursor_col) = Self::wrapped_cursor_position(&chars, &rows, cursor_char);
+        let cursor_combined = command_offset.saturating_add(cursor_char).min(chars.len());
+        let (cursor_row, cursor_col) =
+            Self::wrapped_cursor_position(&chars, &rows, cursor_combined);
         if !self.readonly && self.scroll_to_cursor {
             let h = content.h as usize;
             if cursor_row < self.view_row {
@@ -869,7 +903,12 @@ impl LogicalBuffer {
             let y = content.y + screen_row;
             let mut col = 0u16;
             for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
-                let style = self.style_for_char(base, idx, selection, palette);
+                let style = if idx < command_offset {
+                    self.wrap_prefix_style
+                } else {
+                    let command_idx = idx - command_offset;
+                    self.style_for_char(base, command_idx, selection, palette)
+                };
                 let mut buf = [0u8; 4];
                 let cell = ch.encode_utf8(&mut buf);
                 if col < content.w {
@@ -894,7 +933,7 @@ impl LogicalBuffer {
             if let Some((cx, cy)) = cursor_screen {
                 if visible && self.composition.is_empty() {
                     let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
-                    let glyph = chars.get(cursor_char).copied().unwrap_or(' ');
+                    let glyph = chars.get(cursor_combined).copied().unwrap_or(' ');
                     let mut buf = [0u8; 4];
                     view.print(cx, cy, glyph.encode_utf8(&mut buf), cursor_style);
                 }
@@ -1392,6 +1431,46 @@ mod tests {
         );
         buf.cursor_from_screen(2, 1);
         assert_eq!(buf.cursor(), 8);
+    }
+
+    #[test]
+    fn wrapped_prefix_flows_into_command_text_and_maps_hits() {
+        let mut buf = LogicalBuffer::editable(true);
+        buf.set_wrap(true);
+        buf.set_wrap_prefix("Title", Style::new().bold());
+        buf.set_text("run stop");
+        buf.set_hotspots(vec![BufferHotspot::new(
+            4,
+            8,
+            HotspotAction::Command {
+                name: "stop".into(),
+            },
+        )]);
+        let palette = Theme::orange().palette;
+        let mut screen = Buffer::new(9, 3);
+        let mut view = screen.view();
+        let metrics = buf.render(
+            &mut view,
+            Rect::new(0, 0, 9, 2),
+            &palette,
+            Color::hex(0xFFFFFF),
+            true,
+            0,
+        );
+        assert_eq!(metrics.total_lines, 2);
+        let row0: String = (0..9).map(|x| screen.cell(x, 0).ch).collect();
+        let row1: String = (0..9).map(|x| screen.cell(x, 1).ch).collect();
+        assert_eq!(row0, "Title run");
+        assert_eq!(row1.trim_end(), " stop");
+        assert!(screen.cell(0, 0).style.mods.contains(canvat::Mods::BOLD));
+        assert_eq!(
+            buf.hotspot_at(1, 1),
+            Some(HotspotAction::Command {
+                name: "stop".into()
+            })
+        );
+        buf.cursor_from_screen(1, 1);
+        assert_eq!(buf.cursor(), 4);
     }
 
     #[test]

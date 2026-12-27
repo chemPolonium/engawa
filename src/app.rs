@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use canvat::{
     App, Context, Event, Key, KeyEvent, Line, MouseButton, MouseEvent, MouseKind, PointerShape,
-    Rect, RepaintHandle, Style, Theme, View, char_width, text_width,
+    Rect, RepaintHandle, Style, Theme, View, text_width,
 };
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
@@ -21,42 +21,6 @@ use crate::scheme::{
 use crate::tasks::{TaskKind, TaskManager, TaskStatus};
 use crate::terminal::default_shell_command;
 use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
-
-fn print_wrapped_text(view: &mut View<'_>, rect: Rect, text: &str, style: Style) {
-    if rect.is_empty() || rect.w == 0 {
-        return;
-    }
-    let mut col = 0u16;
-    let mut row = 0u16;
-    for ch in text.chars() {
-        if ch == '\n' {
-            row = row.saturating_add(1);
-            col = 0;
-            if row >= rect.h {
-                break;
-            }
-            continue;
-        }
-        let w = char_width(ch).max(1);
-        if col > 0 && col.saturating_add(w) > rect.w {
-            row = row.saturating_add(1);
-            col = 0;
-            if row >= rect.h {
-                break;
-            }
-        }
-        if col < rect.w {
-            let mut buf = [0u8; 4];
-            view.print(
-                rect.x.saturating_add(col),
-                rect.y.saturating_add(row),
-                ch.encode_utf8(&mut buf),
-                style,
-            );
-            col = col.saturating_add(w);
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragGesture {
@@ -4707,9 +4671,7 @@ impl App for EngawaApp {
                 let title = panel.title();
                 let header_bg = if focused { p.header } else { p.panel_alt };
                 view.fill_style(panel_geom.header, Style::new().fg(p.text).bg(header_bg));
-                print_wrapped_text(
-                    view,
-                    panel_geom.title_rect,
+                panel.command.set_wrap_prefix(
                     &title,
                     Style::new()
                         .fg(if focused { p.strong } else { p.text })

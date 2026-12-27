@@ -26,11 +26,9 @@ pub const MODE_BUTTON_WIDTH: u16 = 6;
 pub struct LayoutPanel {
     pub id: PanelId,
     pub weight: u16,
-    /// Width in cells of the fixed title column in the panel header.
-    pub title_width: u16,
-    /// Full display width of the title text, used to wrap long titles.
+    /// Full display width of the title text, flowed into the tag line.
     pub title_text_width: u16,
-    /// Display width of the panel command text, used to wrap the tag line.
+    /// Display width of the panel command text, flowed after the title.
     pub command_width: u16,
 }
 
@@ -58,7 +56,6 @@ pub struct PanelGeometry {
     pub index_in_column: usize,
     pub rect: Rect,
     pub header: Rect,
-    pub title_rect: Rect,
     pub command_bar: Rect,
     pub grip: Rect,
     pub content: Rect,
@@ -381,22 +378,22 @@ pub fn compute_layout(
             let h = heights.get(pi).copied().unwrap_or(0);
             let prect = Rect::new(body.x, y, body.w, h);
             y = y.saturating_add(h);
-            let title_w = if prect.w > 1 {
-                panel.title_width.min(prect.w.saturating_sub(1))
+            // Like Acme/Anvil tag lines, the title and menu commands flow
+            // together across the full header width, wrapping to new rows at
+            // the left edge. Only the rightmost cell on the first row is
+            // reserved for the drag square.
+            let has_grip = prect.w > 0 && prect.h > 0;
+            let tag_w = if prect.w > 0 {
+                prect.w.saturating_sub(1)
             } else {
                 0
             };
-            // The rightmost cell of the header is the drag square; the
-            // remaining width is split into title and wrapped command/tag
-            // columns.
-            let has_grip = prect.w > 0 && prect.h > 0;
-            let cmd_w = prect
-                .w
-                .saturating_sub(title_w)
-                .saturating_sub(u16::from(has_grip));
-            let needed = wrapped_line_count(panel.title_text_width, title_w)
-                .max(wrapped_line_count(panel.command_width, cmd_w))
-                .max(1);
+            let gap = u16::from(panel.title_text_width > 0 && panel.command_width > 0);
+            let flow_width = panel
+                .title_text_width
+                .saturating_add(gap)
+                .saturating_add(panel.command_width);
+            let needed = wrapped_line_count(flow_width, tag_w).max(1);
             // Keep at least one content row when the panel itself is short.
             let max_header_h = if prect.h > 0 {
                 prect.h.saturating_sub(1).max(1)
@@ -409,15 +406,12 @@ pub fn compute_layout(
                 0
             };
             let header = Rect::new(prect.x, prect.y, prect.w, header_h);
-            let title_rect = Rect::new(header.x, header.y, title_w, header_h);
             let grip = if has_grip && header_h > 0 {
                 Rect::new(header.right().saturating_sub(1), header.y, 1, 1)
             } else {
                 Rect::default()
             };
-            let cmd_x = title_rect.right();
-            let cmd_end = if grip.w > 0 { grip.x } else { header.right() };
-            let command_bar = Rect::new(cmd_x, header.y, cmd_end.saturating_sub(cmd_x), header_h);
+            let command_bar = Rect::new(header.x, header.y, tag_w, header_h);
             let content = Rect::new(
                 prect.x,
                 prect.y.saturating_add(header_h),
@@ -430,7 +424,6 @@ pub fn compute_layout(
                 index_in_column: pi,
                 rect: prect,
                 header,
-                title_rect,
                 command_bar,
                 grip,
                 content,
@@ -463,7 +456,6 @@ mod tests {
                 .map(|(pid, w)| LayoutPanel {
                     id: PanelId(*pid),
                     weight: *w,
-                    title_width: 8,
                     title_text_width: 0,
                     command_width: 0,
                 })
@@ -507,8 +499,8 @@ mod tests {
             panel.grip,
             Rect::new(panel.rect.right() - 1, panel.rect.y, 1, 1)
         );
-        assert_eq!(panel.title_rect.w, 8);
-        assert_eq!(panel.command_bar.x, panel.title_rect.right());
+        assert_eq!(panel.command_bar.x, panel.rect.x);
+        assert_eq!(panel.command_bar.w, panel.rect.w - 1);
         assert!(panel.content.h >= 1);
         assert!(right.panels.is_empty());
     }
@@ -538,7 +530,6 @@ mod tests {
             panels: vec![LayoutPanel {
                 id: PanelId(1),
                 weight: 10,
-                title_width: 8,
                 title_text_width: 0,
                 command_width: 0,
             }],
@@ -561,7 +552,6 @@ mod tests {
             panels: vec![LayoutPanel {
                 id: PanelId(1),
                 weight: 10,
-                title_width: 8,
                 title_text_width: 20,
                 command_width: 60,
             }],
@@ -570,7 +560,8 @@ mod tests {
         let panel = &layout.columns[0].panels[0];
         assert!(panel.header.h > 1);
         assert_eq!(panel.rect.h, panel.header.h + panel.content.h);
-        assert_eq!(panel.title_rect.h, panel.header.h);
+        assert_eq!(panel.command_bar.x, panel.rect.x);
+        assert_eq!(panel.command_bar.w, panel.rect.w - 1);
         assert_eq!(panel.command_bar.h, panel.header.h);
         assert_eq!(
             panel.grip,
