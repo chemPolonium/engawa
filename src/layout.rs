@@ -46,6 +46,8 @@ fn wrapped_line_count(text_width: u16, available: u16) -> u16 {
 pub struct LayoutColumn {
     pub id: ColumnId,
     pub weight: f32,
+    /// Display width of the column command text, used to wrap its menu bar.
+    pub command_width: u16,
     pub panels: Vec<LayoutPanel>,
 }
 
@@ -341,7 +343,21 @@ pub fn compute_layout(
 
     for (index, (column, rect)) in columns.iter().zip(column_rects.iter().copied()).enumerate() {
         let has_cmd = rect.h > 0 && rect.w > 0;
-        let command_bar = Rect::new(rect.x, rect.y, rect.w, u16::from(has_cmd));
+        // Reserve the rightmost cell of the first row for the grip; the column
+        // command menu wraps across as many rows as its text needs.
+        let cmd_w = if has_cmd { rect.w.saturating_sub(1) } else { 0 };
+        let needed_cmd_h = wrapped_line_count(column.command_width, cmd_w).max(1);
+        let max_cmd_h = if rect.h > 0 {
+            rect.h.saturating_sub(1).max(1)
+        } else {
+            0
+        };
+        let cmd_h = if has_cmd {
+            needed_cmd_h.min(max_cmd_h)
+        } else {
+            0
+        };
+        let command_bar = Rect::new(rect.x, rect.y, cmd_w, cmd_h);
         let grip = if has_cmd {
             Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1)
         } else {
@@ -349,9 +365,9 @@ pub fn compute_layout(
         };
         let body = Rect::new(
             rect.x,
-            rect.y.saturating_add(u16::from(has_cmd)),
+            rect.y.saturating_add(cmd_h),
             rect.w,
-            rect.h.saturating_sub(u16::from(has_cmd)),
+            rect.h.saturating_sub(cmd_h),
         );
         let panel_weights: Vec<u32> = column
             .panels
@@ -441,6 +457,7 @@ mod tests {
         LayoutColumn {
             id: ColumnId(id),
             weight,
+            command_width: 0,
             panels: panels
                 .iter()
                 .map(|(pid, w)| LayoutPanel {
@@ -475,7 +492,10 @@ mod tests {
         assert!(layout.divider_at(right.rect.x, 5).is_some());
         assert!(layout.divider_at(right.rect.x - 1, 5).is_some());
         // Column command bars, resize grips and panel header layout.
-        assert_eq!(left.command_bar, Rect::new(0, 1, left.rect.w, 1));
+        assert_eq!(
+            left.command_bar,
+            Rect::new(0, 1, left.rect.w.saturating_sub(1), 1)
+        );
         assert_eq!(left.grip, Rect::new(left.rect.right() - 1, 1, 1, 1));
         assert!(layout.column_grip_at(left.rect.right() - 1, 1).is_some());
         assert!(layout.column_grip_at(right.rect.right() - 1, 1).is_some());
@@ -510,10 +530,34 @@ mod tests {
     }
 
     #[test]
+    fn narrow_column_command_bar_wraps_and_pushes_panels_down() {
+        let columns = vec![LayoutColumn {
+            id: ColumnId(1),
+            weight: 1.0,
+            command_width: 60,
+            panels: vec![LayoutPanel {
+                id: PanelId(1),
+                weight: 10,
+                title_width: 8,
+                title_text_width: 0,
+                command_width: 0,
+            }],
+        }];
+        let layout = compute_layout(30, 20, 0, 0, &columns);
+        let column = &layout.columns[0];
+        assert!(column.command_bar.h > 1);
+        assert_eq!(column.command_bar.w, column.rect.w - 1);
+        assert_eq!(column.rect.h, column.command_bar.h + column.body.h);
+        assert_eq!(column.panels[0].rect.y, column.body.y);
+        assert_eq!(column.grip, Rect::new(column.rect.right() - 1, 1, 1, 1));
+    }
+
+    #[test]
     fn narrow_panel_header_wraps_title_and_commands() {
         let columns = vec![LayoutColumn {
             id: ColumnId(1),
             weight: 1.0,
+            command_width: 0,
             panels: vec![LayoutPanel {
                 id: PanelId(1),
                 weight: 10,

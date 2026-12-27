@@ -114,6 +114,7 @@ impl Column {
     fn new(id: ColumnId) -> Self {
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
+        command.set_wrap(true);
         command.set_text("dir edit repl tasks find term colleft colright close");
         Self {
             id,
@@ -623,6 +624,7 @@ impl Workspace {
             .map(|col| LayoutColumn {
                 id: col.id,
                 weight: col.weight,
+                command_width: text_width(col.command.text()),
                 panels: col
                     .panels
                     .iter()
@@ -813,6 +815,7 @@ impl Workspace {
                         .unwrap_or_default();
                     let mut command = LogicalBuffer::editable(true);
                     command.set_show_scrollbar(false);
+                    command.set_wrap(true);
                     command.set_text(command_text);
                     current_column = Some(Column {
                         id: ColumnId(next_column_id),
