@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use canvat::{Style, Theme};
+use canvat::{Style, Theme, text_width};
 
 use crate::buffer::{
     BufferHotspot, BufferSpan, Decoration, HotspotAction, LogicalBuffer, TaskHotspot,
@@ -114,6 +114,23 @@ pub fn path_segments(path: &Path) -> Vec<PathSegment> {
     segments
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryView {
+    /// Names only, arranged in columns like `ls` / Anvil.
+    Compact,
+    /// One entry per row with kind, size and modification time.
+    Detailed,
+}
+
+impl DirectoryView {
+    pub fn label(self) -> &'static str {
+        match self {
+            DirectoryView::Compact => "compact columns",
+            DirectoryView::Detailed => "detailed list",
+        }
+    }
+}
+
 pub struct DirectoryPanel {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -124,8 +141,11 @@ pub struct DirectoryPanel {
     pub sort: SortKey,
     pub filter: String,
     pub error: Option<String>,
+    pub view: DirectoryView,
     pub path_segments: Vec<PathSegment>,
     hovered_path: Option<PathBuf>,
+    view_width: u16,
+    grid_cols: usize,
     pub buffer: LogicalBuffer,
 }
 
@@ -146,8 +166,11 @@ impl DirectoryPanel {
             sort: SortKey::Name,
             filter: String::new(),
             error: None,
+            view: DirectoryView::Compact,
             path_segments: Vec::new(),
             hovered_path: None,
+            view_width: 0,
+            grid_cols: 1,
             buffer,
         };
         panel.reload();
@@ -159,6 +182,32 @@ impl DirectoryPanel {
             self.hovered_path = path;
             self.rebuild_buffer();
         }
+    }
+
+    /// Update the wrapping width used to lay out compact columns; rebuilds
+    /// the buffer only when the width actually changed.
+    pub fn set_view_width(&mut self, width: u16) {
+        let width = width.max(1);
+        if self.view_width != width {
+            self.view_width = width;
+            self.rebuild_buffer();
+        }
+    }
+
+    pub fn set_view(&mut self, view: DirectoryView) {
+        if self.view != view {
+            self.view = view;
+            self.rebuild_buffer();
+        }
+    }
+
+    pub fn toggle_view(&mut self) -> &'static str {
+        self.view = match self.view {
+            DirectoryView::Compact => DirectoryView::Detailed,
+            DirectoryView::Detailed => DirectoryView::Compact,
+        };
+        self.rebuild_buffer();
+        self.view.label()
     }
 
     pub fn reload(&mut self) {
@@ -288,6 +337,7 @@ impl DirectoryPanel {
             ));
         }
         self.path_segments = segments;
+        self.grid_cols = 1;
         if let Some(err) = &self.error {
             text.push_str("ERROR: ");
             let msg_start = text.chars().count();
@@ -313,6 +363,76 @@ impl DirectoryPanel {
                 end,
                 Style::new().fg(p.muted).italic(),
             ));
+        } else if self.view == DirectoryView::Compact {
+            let layout_width = usize::from(self.view_width.max(1));
+            let max_name = self
+                .entries
+                .iter()
+                .map(|entry| usize::from(text_width(&entry.name)))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let stride = max_name + 2;
+            let cols = ((layout_width + 2) / stride)
+                .max(1)
+                .min(self.entries.len())
+                .max(1);
+            self.grid_cols = cols;
+            for (row, chunk) in self.entries.chunks(cols).enumerate() {
+                for (slot, entry) in chunk.iter().enumerate() {
+                    let idx = row * cols + slot;
+                    let is_last = slot + 1 == chunk.len();
+                    let selected = self.selected.contains(&idx);
+                    let cursor = self.cursor == idx;
+                    let name_start = text.chars().count();
+                    text.push_str(&entry.name);
+                    let name_end = text.chars().count();
+                    let base_style = if entry.is_dir {
+                        Style::new().fg(p.accent).bold()
+                    } else {
+                        Style::new().fg(p.text)
+                    };
+                    let name_style = if selected {
+                        Style::new().fg(p.strong).bg(p.selection_row)
+                    } else if cursor {
+                        Style::new().fg(p.strong).bg(p.panel_alt)
+                    } else {
+                        base_style
+                    };
+                    spans.push(BufferSpan::new(name_start, name_end, name_style));
+                    if is_last {
+                        hotspots.push(BufferHotspot::new(
+                            name_start,
+                            name_end,
+                            HotspotAction::DirectoryRow(idx),
+                        ));
+                    } else {
+                        let name_width = usize::from(text_width(&entry.name));
+                        let pad_start = text.chars().count();
+                        text.push_str(&" ".repeat(stride.saturating_sub(name_width)));
+                        let pad_end = text.chars().count();
+                        if selected {
+                            spans.push(BufferSpan::new(
+                                pad_start,
+                                pad_end,
+                                Style::new().fg(p.strong).bg(p.selection_row),
+                            ));
+                        } else if cursor {
+                            spans.push(BufferSpan::new(
+                                pad_start,
+                                pad_end,
+                                Style::new().fg(p.strong).bg(p.panel_alt),
+                            ));
+                        }
+                        hotspots.push(BufferHotspot::new(
+                            name_start,
+                            pad_end,
+                            HotspotAction::DirectoryRow(idx),
+                        ));
+                    }
+                }
+                text.push('\n');
+            }
         } else {
             for (idx, entry) in self.entries.iter().enumerate() {
                 let line_start = text.chars().count();
@@ -372,23 +492,28 @@ impl DirectoryPanel {
         self.buffer.set_spans(spans);
         self.buffer.set_hotspots(hotspots);
         self.buffer.set_view_row(prev_view_row);
-        let rows: BTreeSet<usize> = self
-            .selected
-            .iter()
-            .map(|i| i + DIRECTORY_HEADER_LINES)
-            .collect();
-        self.buffer.set_selected_rows(rows);
-        let cursor = if self.cursor < self.entries.len() {
-            Some(self.cursor + DIRECTORY_HEADER_LINES)
+        if self.view == DirectoryView::Detailed {
+            let rows: BTreeSet<usize> = self
+                .selected
+                .iter()
+                .map(|i| i + DIRECTORY_HEADER_LINES)
+                .collect();
+            self.buffer.set_selected_rows(rows);
+            let cursor = if self.cursor < self.entries.len() {
+                Some(self.cursor + DIRECTORY_HEADER_LINES)
+            } else {
+                None
+            };
+            self.buffer.set_cursor_row(cursor);
         } else {
-            None
-        };
-        self.buffer.set_cursor_row(cursor);
+            self.buffer.set_selected_rows(BTreeSet::new());
+            self.buffer.set_cursor_row(None);
+        }
     }
 
     pub fn ensure_cursor_visible(&mut self, height: u16) {
-        self.buffer
-            .ensure_logical_row_visible(self.cursor + DIRECTORY_HEADER_LINES, height.max(1));
+        let row = DIRECTORY_HEADER_LINES + self.cursor / self.grid_cols.max(1);
+        self.buffer.ensure_logical_row_visible(row, height.max(1));
     }
 
     pub fn selection_or_cursor(&self) -> Vec<usize> {
@@ -476,6 +601,13 @@ impl DirectoryPanel {
         }
         self.cursor = next;
         self.rebuild_buffer();
+    }
+
+    /// Move the cursor by whole visual rows in compact multi-column view.
+    pub fn move_cursor_rows(&mut self, rows: i32, extend: bool) {
+        let cols = self.grid_cols.max(1) as i64;
+        let delta = (i64::from(rows) * cols).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.move_cursor(delta, extend);
     }
 
     pub fn toggle_cursor(&mut self) {
@@ -1292,6 +1424,35 @@ mod tests {
             .unwrap()
             .style;
         assert_ne!(plain.bg, p.accent_bg);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_compact_view_uses_columns_and_toggles_to_details() {
+        let dir = temp_dir("compact");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        assert_eq!(panel.view, DirectoryView::Compact);
+        panel.set_view_width(20);
+        // max name width 5 + 2 gap => 3 columns at width 20.
+        assert_eq!(panel.grid_cols, 3);
+        let line1 = panel.buffer.line(1).unwrap().to_string();
+        let line2 = panel.buffer.line(2).unwrap().to_string();
+        assert!(line1.contains("sub"), "{line1:?}");
+        assert!(line1.contains("a.txt"), "{line1:?}");
+        assert!(line1.contains("b.txt"), "{line1:?}");
+        assert!(line2.contains("c.txt"), "{line2:?}");
+        assert!(line2.contains("d.txt"), "{line2:?}");
+        assert!(!panel.buffer.text().contains("<DIR>"));
+        // Toggle to detailed rows and back.
+        assert_eq!(panel.toggle_view(), "detailed list");
+        assert!(panel.buffer.text().contains("<DIR>"));
+        assert!(panel.buffer.line(1).unwrap().contains("sub"));
+        assert_eq!(panel.toggle_view(), "compact columns");
+        assert!(!panel.buffer.text().contains("<DIR>"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

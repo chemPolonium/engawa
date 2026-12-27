@@ -37,6 +37,8 @@ cargo run --release
     `(context)` 查询，字符串形如 `panel:<column>:<panel>:<kind>:<path>`。
 - **文本自动折行**：列菜单、面板标题/命令栏、目录路径与文件列表、编辑器、REPL
   输入/输出、任务、搜索和输出面板都按可用宽度折行；REPL 输入折行时输入区自动向上扩展。
+- **目录视图**：目录面板默认采用类似 Linux `ls` 的无详细信息多列模式，只显示文件名；
+  用 `view` 命令可在多列模式和带类型/大小/时间的详细列表之间切换。
 - **面板拖动方块**：每个面板右上角的 `█`。左键拖动：
   - 同列内越过其他面板中点时重新排序；
   - 拖到其他列时按落点插入到该列；
@@ -111,7 +113,7 @@ cargo run --release
 
 - 全局：`col run hash cmp`
 - 列：`dir edit repl tasks find term colleft colright close`
-- 目录面板：`up cp mv rm ren bren mkdir touch ls paste`
+- 目录面板：`up cp mv rm ren bren mkdir touch ls paste view`
 - 编辑器面板：`save close`
 - REPL 面板：`stop clear close`
 - 任务面板：`clear close`
@@ -134,6 +136,7 @@ cargo run --release
 | `save` | 保存编辑器面板；untitled 缓冲区会提示保存路径 |
 | `hidden` | 显示/隐藏点文件 |
 | `sort` | 在名称 / 大小 / 时间排序间循环 |
+| `view` | 在无详细信息的多列目录视图和详细列表视图之间切换 |
 | `filter` | 按名称包含过滤目录面板 |
 | `find` | 在搜索面板中询问模式；在其它上下文中打开新的搜索面板 |
 | `clear` | 目录清过滤、REPL 清输出、任务清已完成项、搜索清结果 |
@@ -173,7 +176,7 @@ UI 线程从不执行 Scheme 代码；Scheme 调用宿主 API 时通过请求/�
 
 ```
 ls up open cp mv rm ren bren mkdir touch save close
-col dir edit repl tasks find hidden sort filter clear stop
+col dir edit repl tasks find hidden sort view filter clear stop
 hash cmp paste run term colleft colright
 ```
 

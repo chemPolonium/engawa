@@ -1153,6 +1153,16 @@ impl EngawaApp {
                     self.set_status(format!("Sorted by {}", next.label()));
                 }
             }
+            "view" => {
+                let pid = self.directory_context_panel(context)?;
+                let mut label = "compact columns";
+                if let Some(panel) = self.workspace.panel_mut(pid)
+                    && let PanelContent::Directory(dir) = &mut panel.content
+                {
+                    label = dir.toggle_view();
+                }
+                self.set_status(format!("Directory view: {label}"));
+            }
             "filter" => {
                 let pid = self.directory_context_panel(context)?;
                 let initial = self
@@ -2483,10 +2493,12 @@ impl EngawaApp {
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => match key.key {
-                    Key::Up => dir.move_cursor(-1, key.shift),
-                    Key::Down => dir.move_cursor(1, key.shift),
-                    Key::PageUp => dir.move_cursor(-(content_height as i32), key.shift),
-                    Key::PageDown => dir.move_cursor(content_height as i32, key.shift),
+                    Key::Up => dir.move_cursor_rows(-1, key.shift),
+                    Key::Down => dir.move_cursor_rows(1, key.shift),
+                    Key::Left => dir.move_cursor(-1, key.shift),
+                    Key::Right => dir.move_cursor(1, key.shift),
+                    Key::PageUp => dir.move_cursor_rows(-(content_height as i32), key.shift),
+                    Key::PageDown => dir.move_cursor_rows(content_height as i32, key.shift),
                     Key::Home => dir.move_cursor(-(dir.cursor as i32), key.shift),
                     Key::End => {
                         let max = dir.entries.len().saturating_sub(1) as i32;
@@ -4718,6 +4730,8 @@ impl App for EngawaApp {
                 // Panel content.
                 match &mut panel.content {
                     PanelContent::Directory(dir) => {
+                        let scrollbar = u16::from(panel_geom.content.w > 4);
+                        dir.set_view_width(panel_geom.content.w.saturating_sub(scrollbar));
                         dir.buffer.render(
                             view,
                             panel_geom.content,
@@ -4993,7 +5007,7 @@ mod tests {
         ] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
-                "directory" => "up cp mv rm ren bren mkdir touch ls paste",
+                "directory" => "up cp mv rm ren bren mkdir touch ls paste view",
                 "editor" => "save close",
                 "repl" => "stop clear close",
                 "tasks" => "clear close",

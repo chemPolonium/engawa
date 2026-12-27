@@ -345,6 +345,7 @@ fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
     action!("find");
     action!("hidden");
     action!("sort");
+    action!("view");
     action!("filter");
     action!("clear");
     action!("stop");
@@ -660,6 +661,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "find",
     "hidden",
     "sort",
+    "view",
     "filter",
     "clear",
     "stop",
