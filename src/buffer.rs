@@ -86,6 +86,7 @@ pub struct LogicalBuffer {
     input: TextInputState,
     readonly: bool,
     single_line: bool,
+    wrap: bool,
     show_scrollbar: bool,
     follow_tail: bool,
     spans: Vec<BufferSpan>,
@@ -112,6 +113,7 @@ impl LogicalBuffer {
             input,
             readonly: true,
             single_line: false,
+            wrap: false,
             show_scrollbar: true,
             follow_tail: false,
             spans: Vec::new(),
@@ -138,6 +140,7 @@ impl LogicalBuffer {
             input,
             readonly: false,
             single_line,
+            wrap: false,
             show_scrollbar: !single_line,
             follow_tail: false,
             spans: Vec::new(),
@@ -163,6 +166,12 @@ impl LogicalBuffer {
 
     pub fn is_single_line(&self) -> bool {
         self.single_line
+    }
+
+    /// Soft-wrap single-line content across the rendered rect height. Used by
+    /// panel tag/command bars so long command lists wrap like Acme tags.
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
     }
 
     pub fn set_show_scrollbar(&mut self, show: bool) {
@@ -505,6 +514,48 @@ impl LogicalBuffer {
         out
     }
 
+    /// Wrap single-line characters into `(start, end)` global character ranges
+    /// that fit `width` display cells.
+    fn wrapped_rows(chars: &[char], width: usize) -> Vec<(usize, usize)> {
+        if chars.is_empty() {
+            return vec![(0, 0)];
+        }
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        let mut start = 0usize;
+        let mut col = 0usize;
+        for (idx, ch) in chars.iter().enumerate() {
+            let w = char_width(*ch).max(1) as usize;
+            if col > 0 && col + w > width {
+                rows.push((start, idx));
+                start = idx;
+                col = 0;
+            }
+            col += w;
+        }
+        rows.push((start, chars.len()));
+        rows
+    }
+
+    fn wrapped_cursor_position(
+        chars: &[char],
+        rows: &[(usize, usize)],
+        cursor: usize,
+    ) -> (usize, u16) {
+        let cursor = cursor.min(chars.len());
+        for (row, (start, end)) in rows.iter().enumerate() {
+            let last_row = row + 1 == rows.len();
+            if cursor < *end || (last_row && cursor <= *end) {
+                let col = chars[*start..cursor.min(*end)]
+                    .iter()
+                    .map(|ch| char_width(*ch))
+                    .fold(0u16, u16::saturating_add);
+                return (row, col);
+            }
+        }
+        (rows.len().saturating_sub(1), 0)
+    }
+
     fn line_col_of_char(&self, ranges: &[(usize, usize)], char_index: usize) -> (usize, usize) {
         let total = self.input.text().chars().count();
         let idx = char_index.min(total);
@@ -577,6 +628,29 @@ impl LogicalBuffer {
         if area.is_empty() || !area.contains(x, y) {
             return None;
         }
+        if self.wrap && self.single_line {
+            let chars: Vec<char> = self.input.text().chars().collect();
+            let rows = Self::wrapped_rows(&chars, area.w as usize);
+            let row = (self.view_row + (y - area.y) as usize).min(rows.len().saturating_sub(1));
+            let (start, end) = rows[row];
+            let target = (x - area.x) as usize;
+            let mut col = 0usize;
+            let mut pointer_char = None;
+            for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
+                let w = char_width(*ch).max(1) as usize;
+                if target >= col && target < col + w {
+                    pointer_char = Some(idx);
+                    break;
+                }
+                col += w;
+            }
+            let char_idx = pointer_char?;
+            return self
+                .hotspots
+                .iter()
+                .find(|h| char_idx >= h.start && char_idx < h.end)
+                .map(|h| h.action.clone());
+        }
         let row = self.view_row + (y - area.y) as usize;
         let ranges = self.line_ranges();
         let (line_start, line_end) = *ranges.get(row)?;
@@ -605,11 +679,30 @@ impl LogicalBuffer {
     /// Convert a buffer-local cell to a character index for editing.
     fn char_index_at_point(&self, x: u16, y: u16) -> usize {
         let area = self.last_content;
-        let ranges = self.line_ranges();
         let total = self.input.text().chars().count();
         if area.is_empty() {
             return 0;
         }
+        if self.wrap && self.single_line {
+            let chars: Vec<char> = self.input.text().chars().collect();
+            let rows = Self::wrapped_rows(&chars, area.w as usize);
+            let clamped_y = y.clamp(area.y, area.bottom().saturating_sub(1));
+            let row =
+                (self.view_row + (clamped_y - area.y) as usize).min(rows.len().saturating_sub(1));
+            let (start, end) = rows[row];
+            let target = if x < area.x { 0 } else { (x - area.x) as usize };
+            let mut col = 0usize;
+            for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
+                let w = char_width(*ch).max(1) as usize;
+                if target < col + w {
+                    let offset = if target > col + w / 2 { idx + 1 } else { idx };
+                    return offset.min(end).min(total);
+                }
+                col += w;
+            }
+            return end.min(total);
+        }
+        let ranges = self.line_ranges();
         let clamped_y = y.clamp(area.y, area.bottom().saturating_sub(1));
         let row =
             (self.view_row + (clamped_y - area.y) as usize).min(ranges.len().saturating_sub(1));
@@ -714,6 +807,129 @@ impl LogicalBuffer {
         style
     }
 
+    /// Render a soft-wrapped single-line buffer (panel tag/command bars).
+    fn render_wrapped(
+        &mut self,
+        view: &mut View<'_>,
+        rect: Rect,
+        palette: &ThemePalette,
+        background: Color,
+        focused: bool,
+        ticks: u64,
+    ) -> BufferMetrics {
+        let has_scrollbar = self.show_scrollbar && rect.w > 4;
+        let content = Rect::new(
+            rect.x,
+            rect.y,
+            rect.w.saturating_sub(u16::from(has_scrollbar)),
+            rect.h,
+        );
+        self.last_content = content;
+        let base = Style::new().fg(palette.text).bg(background);
+        view.fill_style(content, base);
+        if has_scrollbar {
+            let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
+            view.fill_style(lane, Style::new().fg(palette.text).bg(background));
+        }
+        if content.is_empty() || content.w == 0 {
+            return BufferMetrics::default();
+        }
+        let chars: Vec<char> = self.input.text().chars().collect();
+        let rows = Self::wrapped_rows(&chars, content.w as usize);
+        let total_lines = rows.len();
+        let cursor_char = self.cursor();
+        let (cursor_row, cursor_col) = Self::wrapped_cursor_position(&chars, &rows, cursor_char);
+        if !self.readonly && self.scroll_to_cursor {
+            let h = content.h as usize;
+            if cursor_row < self.view_row {
+                self.view_row = cursor_row;
+            } else if cursor_row >= self.view_row + h {
+                self.view_row = cursor_row + 1 - h;
+            }
+            self.scroll_to_cursor = false;
+        }
+        let max_view_row = total_lines.saturating_sub(content.h as usize);
+        if self.follow_tail {
+            self.view_row = max_view_row;
+        }
+        self.view_row = self.view_row.min(max_view_row);
+
+        let selection = self.selection();
+        let preedit_active = !self.readonly && focused && !self.composition.is_empty();
+        let preedit_width = if preedit_active {
+            canvat::text_width(&self.composition)
+        } else {
+            0
+        };
+        for screen_row in 0..content.h {
+            let row_idx = self.view_row + screen_row as usize;
+            let Some(&(start, end)) = rows.get(row_idx) else {
+                break;
+            };
+            let y = content.y + screen_row;
+            let mut col = 0u16;
+            for (idx, ch) in chars.iter().enumerate().take(end).skip(start) {
+                let style = self.style_for_char(base, idx, selection, palette);
+                let mut buf = [0u8; 4];
+                let cell = ch.encode_utf8(&mut buf);
+                if col < content.w {
+                    view.print(content.x.saturating_add(col), y, cell, style);
+                }
+                col = col.saturating_add(char_width(*ch).max(1));
+            }
+        }
+
+        if !self.readonly && focused {
+            let cursor_screen =
+                if cursor_row >= self.view_row && cursor_row < self.view_row + content.h as usize {
+                    Some((
+                        content.x + cursor_col.min(content.w.saturating_sub(1)),
+                        content.y + (cursor_row - self.view_row) as u16,
+                    ))
+                } else {
+                    None
+                };
+            let elapsed = ticks.saturating_sub(self.last_activity_tick);
+            let visible = (elapsed / 6).is_multiple_of(2);
+            if let Some((cx, cy)) = cursor_screen {
+                if visible && self.composition.is_empty() {
+                    let cursor_style = Style::new().fg(palette.background).bg(palette.primary);
+                    let glyph = chars.get(cursor_char).copied().unwrap_or(' ');
+                    let mut buf = [0u8; 4];
+                    view.print(cx, cy, glyph.encode_utf8(&mut buf), cursor_style);
+                }
+                if !self.composition.is_empty() {
+                    let preedit_style = Style::new()
+                        .fg(palette.accent)
+                        .bg(palette.popup)
+                        .underline();
+                    view.print(cx, cy, &self.composition, preedit_style);
+                    let max_x = content.right().saturating_sub(1);
+                    view.set_ime_position(cx.saturating_add(preedit_width).min(max_x), cy);
+                } else {
+                    view.set_ime_position(cx, cy);
+                }
+            }
+        }
+
+        if has_scrollbar {
+            let mut scroll = ScrollState::with_len(total_lines);
+            scroll.set_viewport(content.h);
+            scroll.scroll_to(self.view_row);
+            let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
+            let style = palette.scrollbar_style();
+            scroll.draw_scrollbar(view, lane, &style);
+        }
+
+        BufferMetrics {
+            content,
+            total_lines,
+            visible_lines: content.h as usize,
+            cursor_line: cursor_row,
+            cursor_col: cursor_col as usize,
+        }
+    }
+
     /// Render into `rect` using Canvat grid primitives. Returns geometry metrics.
     pub fn render(
         &mut self,
@@ -726,6 +942,9 @@ impl LogicalBuffer {
     ) -> BufferMetrics {
         if rect.is_empty() {
             return BufferMetrics::default();
+        }
+        if self.wrap && self.single_line {
+            return self.render_wrapped(view, rect, palette, background, focused, ticks);
         }
         let lines: Vec<String> = self.input.text().split('\n').map(str::to_string).collect();
         let total_lines = lines.len();
@@ -1139,6 +1358,40 @@ mod tests {
             );
         }
         assert_eq!(buf.view_row(), 0);
+    }
+
+    #[test]
+    fn wrapped_single_line_renders_multiple_rows_and_maps_hits() {
+        let mut buf = LogicalBuffer::editable(true);
+        buf.set_wrap(true);
+        buf.set_text("aaa bbb ccc");
+        buf.set_hotspots(vec![BufferHotspot::new(
+            8,
+            11,
+            HotspotAction::Command { name: "ccc".into() },
+        )]);
+        let palette = Theme::orange().palette;
+        let mut screen = Buffer::new(6, 3);
+        let mut view = screen.view();
+        let metrics = buf.render(
+            &mut view,
+            Rect::new(0, 0, 6, 3),
+            &palette,
+            Color::hex(0xFFFFFF),
+            true,
+            0,
+        );
+        assert_eq!(metrics.total_lines, 2);
+        let row0: String = (0..6).map(|x| screen.cell(x, 0).ch).collect();
+        let row1: String = (0..6).map(|x| screen.cell(x, 1).ch).collect();
+        assert_eq!(row0, "aaa bb");
+        assert!(row1.starts_with("b ccc"), "{row1:?}");
+        assert_eq!(
+            buf.hotspot_at(2, 1),
+            Some(HotspotAction::Command { name: "ccc".into() })
+        );
+        buf.cursor_from_screen(2, 1);
+        assert_eq!(buf.cursor(), 8);
     }
 
     #[test]

@@ -239,6 +239,7 @@ impl Workspace {
         self.next_panel_id = self.next_panel_id.saturating_add(1);
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
+        command.set_wrap(true);
         command.set_text(Panel::default_command_text(content.kind_name()));
         Panel {
             id,
@@ -629,6 +630,8 @@ impl Workspace {
                         id: p.id,
                         weight: p.weight,
                         title_width: p.title_width(),
+                        title_text_width: text_width(&p.title()),
+                        command_width: text_width(p.command.text()),
                     })
                     .collect(),
             })
@@ -885,6 +888,7 @@ impl Workspace {
                     };
                     let mut command = LogicalBuffer::editable(true);
                     command.set_show_scrollbar(false);
+                    command.set_wrap(true);
                     command.set_text(command_text);
                     column.panels.push(Panel {
                         id: PanelId(next_panel_id),
