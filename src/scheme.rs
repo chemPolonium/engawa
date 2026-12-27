@@ -56,6 +56,7 @@ pub enum HostPayload {
     },
     Term {
         command: String,
+        title: Option<String>,
         context: InvocationContext,
     },
     OpenPath {
@@ -338,10 +339,29 @@ fn sync_term_command(engine: &Engine, slot: &Arc<Mutex<Result<String, String>>>)
     }
 }
 
+fn sync_term_title(engine: &Engine, slot: &Arc<Mutex<Result<Option<String>, String>>>) {
+    let next = match engine.extract_value("term-title") {
+        Ok(SteelVal::StringV(value)) => {
+            let title = value.to_string();
+            if title.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(title))
+            }
+        }
+        Ok(other) => Err(format!("term-title must be a string, got {other}")),
+        Err(_) => Ok(None),
+    };
+    if let Ok(mut guard) = slot.lock() {
+        *guard = next;
+    }
+}
+
 fn register_builtins(
     engine: &mut Engine,
     bridge: Arc<Bridge>,
     term_config: Arc<Mutex<Result<String, String>>>,
+    term_title: Arc<Mutex<Result<Option<String>, String>>>,
 ) {
     macro_rules! action {
         ($name:literal) => {{
@@ -387,16 +407,53 @@ fn register_builtins(
     {
         let bridge = Arc::clone(&bridge);
         let term_config = Arc::clone(&term_config);
+        let term_title = Arc::clone(&term_title);
         engine.register_fn("term", move || -> Result<(), String> {
             let command = term_config
                 .lock()
                 .map_err(|_| "term config lock poisoned".to_string())?
                 .clone()?;
+            let title = term_title
+                .lock()
+                .map_err(|_| "term title lock poisoned".to_string())?
+                .clone()?;
             let context = bridge.current_context();
             bridge
-                .request(HostPayload::Term { command, context })
+                .request(HostPayload::Term {
+                    command,
+                    title,
+                    context,
+                })
                 .map(|_| ())
         });
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "term-run",
+            move |command: String, title: String| -> Result<(), String> {
+                let command = command.trim().to_string();
+                if command.is_empty() {
+                    return Err("terminal command is empty".into());
+                }
+                let title = {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let context = bridge.current_context();
+                bridge
+                    .request(HostPayload::Term {
+                        command,
+                        title,
+                        context,
+                    })
+                    .map(|_| ())
+            },
+        );
     }
     engine.register_fn("%term-default", default_shell_command);
 
@@ -717,6 +774,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "paste",
     "run",
     "term",
+    "term-run",
     "colleft",
     "colright",
     "context",
@@ -764,13 +822,20 @@ fn scheme_worker(
     });
     let term_config: Arc<Mutex<Result<String, String>>> =
         Arc::new(Mutex::new(Ok(default_shell_command())));
-    register_builtins(&mut engine, Arc::clone(&bridge), Arc::clone(&term_config));
+    let term_title: Arc<Mutex<Result<Option<String>, String>>> = Arc::new(Mutex::new(Ok(None)));
+    register_builtins(
+        &mut engine,
+        Arc::clone(&bridge),
+        Arc::clone(&term_config),
+        Arc::clone(&term_title),
+    );
 
-    // `term` reads the Scheme variable `term-command` through a synchronized
-    // host slot, so redefining it in init.scm or at the REPL immediately
-    // changes which terminal command subsequent `term` invocations launch.
-    let _ = engine.run("(define term-command (%term-default))\n");
+    // `term` reads the Scheme variables `term-command` and `term-title`
+    // through synchronized host slots, so redefining them in init.scm or at
+    // the REPL immediately changes subsequent `term` invocations.
+    let _ = engine.run("(define term-command (%term-default))\n(define term-title \"\")\n");
     sync_term_command(&engine, &term_config);
+    sync_term_title(&engine, &term_title);
 
     // Optional user configuration file, evaluated once in the shared runtime.
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
@@ -780,6 +845,7 @@ fn scheme_worker(
         {
             let _ = engine.run(source);
             sync_term_command(&engine, &term_config);
+            sync_term_title(&engine, &term_title);
         }
     }
 
@@ -802,6 +868,7 @@ fn scheme_worker(
                     Err(err) => Err(err.to_string()),
                 };
                 sync_term_command(&engine, &term_config);
+                sync_term_title(&engine, &term_title);
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
                 let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::EvalDone { context, result });
@@ -826,6 +893,7 @@ fn scheme_worker(
                     Err(_) => Err(format!("undefined command: {name}")),
                 };
                 sync_term_command(&engine, &term_config);
+                sync_term_title(&engine, &term_title);
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
                 let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::InvokeDone {
@@ -965,21 +1033,23 @@ mod tests {
             }
             Err("timed out waiting for eval".into())
         }
-        fn invoke_term(runtime: &SchemeRuntime) -> String {
+        fn invoke_term(runtime: &SchemeRuntime) -> (String, Option<String>) {
             assert!(runtime.invoke("term", InvocationContext::Global));
             let deadline = Instant::now() + Duration::from_secs(10);
-            let mut command = None;
+            let mut captured = None;
             while Instant::now() < deadline {
                 for request in runtime.drain_host_requests() {
                     if let HostPayload::Term {
-                        command: requested, ..
+                        command: requested,
+                        title: requested_title,
+                        ..
                     } = &request.payload
                     {
-                        command = Some(requested.clone());
+                        captured = Some((requested.clone(), requested_title.clone()));
                     }
                     let _ = request.reply.send(HostReply::Void);
                 }
-                if command.is_some() {
+                if captured.is_some() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -997,23 +1067,57 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            command.expect("term should request host terminal launch")
+            captured.expect("term should request host terminal launch")
+        }
+        fn eval_term_run(runtime: &SchemeRuntime, code: &str) -> (String, Option<String>) {
+            assert!(runtime.eval(code, InvocationContext::Global));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut captured = None;
+            let mut done = false;
+            while Instant::now() < deadline && !(captured.is_some() && done) {
+                for request in runtime.drain_host_requests() {
+                    if let HostPayload::Term { command, title, .. } = &request.payload {
+                        captured = Some((command.clone(), title.clone()));
+                    }
+                    let _ = request.reply.send(HostReply::Void);
+                }
+                for event in runtime.drain_events() {
+                    if let SchemeEvent::EvalDone { result, .. } = event {
+                        result.expect("term-run eval should succeed");
+                        done = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done, "eval did not finish");
+            captured.expect("term-run should request host terminal launch")
         }
 
         let runtime = SchemeRuntime::start();
         let _ = wait_for_defined(&runtime, Duration::from_secs(30), |d| d.contains("term"));
         assert!(runtime.eval(
-            "(define term-command \"pwsh-test-one\")",
+            "(define term-command \"pwsh-test-one\")\n(define term-title \"PowerShell\")",
             InvocationContext::Global
         ));
         wait_eval(&runtime).expect("define term-command");
-        assert_eq!(invoke_term(&runtime), "pwsh-test-one");
+        assert_eq!(
+            invoke_term(&runtime),
+            ("pwsh-test-one".to_string(), Some("PowerShell".to_string()))
+        );
         assert!(runtime.eval(
-            "(set! term-command \"wsl-test-two\")",
+            "(set! term-command \"wsl-test-two\")\n(set! term-title \"WSL\")",
             InvocationContext::Global
         ));
         wait_eval(&runtime).expect("set! term-command");
-        assert_eq!(invoke_term(&runtime), "wsl-test-two");
+        assert_eq!(
+            invoke_term(&runtime),
+            ("wsl-test-two".to_string(), Some("WSL".to_string()))
+        );
+        // Arbitrary CLI tools can be launched with an explicit window title.
+        assert_eq!(
+            eval_term_run(&runtime, "(term-run \"lazygit\" \"Lazygit\")"),
+            ("lazygit".to_string(), Some("Lazygit".to_string()))
+        );
     }
 
     #[test]

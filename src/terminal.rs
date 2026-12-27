@@ -1779,6 +1779,7 @@ pub struct TerminalPanel {
     input: Arc<Mutex<pty::InputHandle>>,
     control: Arc<pty::PtyControl>,
     command_line: String,
+    title_override: Option<String>,
     cwd: PathBuf,
     last_cols: u16,
     last_rows: u16,
@@ -1818,6 +1819,7 @@ impl TerminalPanel {
             input: spawned.input,
             control: spawned.control,
             command_line,
+            title_override: None,
             cwd,
             last_cols: cols,
             last_rows: rows,
@@ -1828,6 +1830,16 @@ impl TerminalPanel {
         &self.command_line
     }
 
+    pub fn set_title_override(&mut self, title: Option<String>) {
+        self.title_override = title
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty());
+    }
+
+    pub fn title_override(&self) -> Option<&str> {
+        self.title_override.as_deref()
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -1836,10 +1848,12 @@ impl TerminalPanel {
         let Ok(state) = self.state.lock() else {
             return "terminal".into();
         };
-        let name = if state.title().is_empty() {
-            terminal_program_name(&self.command_line)
-        } else {
+        let name = if let Some(title) = &self.title_override {
+            title.clone()
+        } else if !state.title().is_empty() {
             state.title().to_string()
+        } else {
+            terminal_program_name(&self.command_line)
         };
         if state.exited() {
             format!("{name} (exited)")

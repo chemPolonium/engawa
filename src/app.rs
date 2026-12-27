@@ -587,15 +587,17 @@ impl EngawaApp {
                     HostReply::Err(err)
                 }
             },
-            HostPayload::Term { command, context } => {
-                match self.open_terminal_panel(command, &context) {
-                    Ok(()) => HostReply::Void,
-                    Err(err) => {
-                        self.set_error(err.clone());
-                        HostReply::Err(err)
-                    }
+            HostPayload::Term {
+                command,
+                title,
+                context,
+            } => match self.open_terminal_panel(command, title, &context) {
+                Ok(()) => HostReply::Void,
+                Err(err) => {
+                    self.set_error(err.clone());
+                    HostReply::Err(err)
                 }
-            }
+            },
             HostPayload::OpenPath { path, context } => {
                 let base = match &context {
                     InvocationContext::Panel { path: Some(p), .. } => {
@@ -860,6 +862,7 @@ impl EngawaApp {
     fn open_terminal_panel(
         &mut self,
         command: String,
+        title: Option<String>,
         context: &InvocationContext,
     ) -> Result<(), String> {
         let command = command.trim().to_string();
@@ -886,9 +889,10 @@ impl EngawaApp {
         };
         let id = self
             .workspace
-            .add_terminal_panel(
+            .add_terminal_panel_titled(
                 Some(target),
                 Some(command.clone()),
+                title.clone(),
                 Some(cwd),
                 self.repaint.clone(),
             )
@@ -1384,7 +1388,7 @@ impl EngawaApp {
                 );
             }
             "term" => {
-                self.open_terminal_panel(default_shell_command(), context)?;
+                self.open_terminal_panel(default_shell_command(), None, context)?;
             }
             "colleft" | "colright" => {
                 let col = self

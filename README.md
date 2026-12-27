@@ -71,9 +71,12 @@ cargo run --release
 - **编辑新缓冲区**：`edit` 直接在当前列打开一个空白的 untitled 编辑器面板，不再询问
   文件路径；`save` 或 `Ctrl+S` 对 untitled 缓冲区会弹出保存路径提示。
 - **终端协议面板**：`term` 在 Windows 上通过 ConPTY 启动真实终端程序。要启动的命令
-  保存在共享 Scheme 变量 `term-command` 中，可在 REPL 或 `~/.engawa/init.scm` 里
-  `(define term-command "pwsh -NoLogo")` 重新定义；初始值优先取环境变量
-  `ENGAWA_TERM`，否则 Windows 为 `%COMSPEC% /K`（通常 `cmd.exe`）、Unix 为 `$SHELL`。
+  和面板标题分别保存在共享 Scheme 变量 `term-command` / `term-title` 中，可在 REPL 或
+  `~/.engawa/init.scm` 里 `(define term-command "pwsh -NoLogo")`、
+  `(define term-title "PowerShell")` 重新定义；任意命令行工具可用
+  `(term-run "lazygit" "Lazygit")` 直接打开带自定义标题的终端面板。`term-command`
+  初始值优先取环境变量 `ENGAWA_TERM`，否则 Windows 为 `%COMSPEC% /K`（通常 `cmd.exe`）、
+  Unix 为 `$SHELL`。
   内建 VT/ANSI 模拟器支持光标移动、擦除、SGR 颜色、滚动区域、回滚缓冲、备用屏幕、
   OSC 标题、DA/DSR 应答、应用方向键、bracketed paste 与基础鼠标上报；可直接运行
   `vim`/`nvim`、`less`、`htop` 等基于终端协议的工具。
@@ -154,7 +157,7 @@ cargo run --release
 | `paste` | 把内部文件剪贴板粘贴到当前目录面板（剪切时移动） |
 | `run` | 提示输入命令并用系统 shell 在后台运行，输出进入输出面板 |
 | `colleft` / `colright` | 把当前列向左/右移动一位 |
-| `term` | 在当前列打开终端协议面板（Windows ConPTY；启动 Scheme 变量 `term-command` 中的命令） |
+| `term` | 在当前列打开终端协议面板（Windows ConPTY；启动 Scheme 变量 `term-command` 中的命令，标题取 `term-title`） |
 
 `cp`/`mv` 默认填入另一个目录面板路径（若存在）；目标文件已存在时弹出覆盖确认，
 可选择全部覆盖、跳过已存在文件（逐文件跳过，继续复制其余文件）或取消。
@@ -186,6 +189,7 @@ hash cmp paste run term colleft colright
 带参数的内置过程：
 
 ```scheme
+(term-run "lazygit" "Lazygit") ; 打开任意命令行工具并设置终端面板标题（标题可留空）
 (context)                      ; 当前执行上下文描述字符串
 (notify "message")             ; 设置状态栏消息
 (open-path "relative/or/abs")  ; 在上下文中打开目录或文本文件
@@ -215,8 +219,9 @@ hash cmp paste run term colleft colright
 ```
 
 `~/.engawa/init.scm` 如果存在，会在启动时于共享运行环境中求值一次。例如可在其中
-`(define term-command "pwsh -NoLogo")` 设置默认终端；在 REPL 中重新 `define` / `set!`
-该变量后，之后调用 `term` 会立即使用新命令。
+`(define term-command "pwsh -NoLogo")`、`(define term-title "PowerShell")` 设置默认终端
+及其标题；在 REPL 中重新 `define` / `set!` 这些变量后，之后调用 `term` 会立即使用新值。
+也可在 REPL 或命令中调用 `(term-run "命令" "窗口标题")` 启动任意命令行工具。
 
 ## 架构说明
 

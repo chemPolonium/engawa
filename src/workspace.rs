@@ -402,7 +402,19 @@ impl Workspace {
         cwd: Option<PathBuf>,
         repaint: Option<RepaintHandle>,
     ) -> Result<PanelId, String> {
-        let terminal = TerminalPanel::spawn(command_line, cwd, 80, 24, repaint)?;
+        self.add_terminal_panel_titled(column, command_line, None, cwd, repaint)
+    }
+
+    pub fn add_terminal_panel_titled(
+        &mut self,
+        column: Option<ColumnId>,
+        command_line: Option<String>,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        repaint: Option<RepaintHandle>,
+    ) -> Result<PanelId, String> {
+        let mut terminal = TerminalPanel::spawn(command_line, cwd, 80, 24, repaint)?;
+        terminal.set_title_override(title);
         Ok(self.add_panel(column, PanelContent::Terminal(terminal)))
     }
 
@@ -740,31 +752,39 @@ impl Workspace {
                 hex_encode(column.command.text())
             ));
             for panel in &column.panels {
-                let (first, second) = match &panel.content {
-                    PanelContent::Directory(dir) => (dir.path.display().to_string(), String::new()),
+                let (first, second, third) = match &panel.content {
+                    PanelContent::Directory(dir) => {
+                        (dir.path.display().to_string(), String::new(), String::new())
+                    }
                     PanelContent::Editor(ed) => match &ed.path {
-                        Some(path) => (path.display().to_string(), String::new()),
-                        None => (String::new(), ed.buffer.text().to_string()),
+                        Some(path) => (path.display().to_string(), String::new(), String::new()),
+                        None => (String::new(), ed.buffer.text().to_string(), String::new()),
                     },
-                    PanelContent::Search(search) => {
-                        (search.root.display().to_string(), search.pattern.clone())
-                    }
-                    PanelContent::Output(output) => {
-                        (output.buffer.text().to_string(), output.title.clone())
-                    }
+                    PanelContent::Search(search) => (
+                        search.root.display().to_string(),
+                        search.pattern.clone(),
+                        String::new(),
+                    ),
+                    PanelContent::Output(output) => (
+                        output.buffer.text().to_string(),
+                        output.title.clone(),
+                        String::new(),
+                    ),
                     PanelContent::Terminal(terminal) => (
                         terminal.cwd().display().to_string(),
                         terminal.command_line().to_string(),
+                        terminal.title_override().unwrap_or("").to_string(),
                     ),
-                    _ => (String::new(), String::new()),
+                    _ => (String::new(), String::new(), String::new()),
                 };
                 lines.push(format!(
-                    "panel\t{}\t{}\t{}\t{}\t{}",
+                    "panel\t{}\t{}\t{}\t{}\t{}\t{}",
                     panel.content.kind_name(),
                     panel.weight,
                     hex_encode(panel.command.text()),
                     hex_encode(&first),
-                    hex_encode(&second)
+                    hex_encode(&second),
+                    hex_encode(&third)
                 ));
             }
         }
@@ -841,6 +861,10 @@ impl Workspace {
                         .get(5)
                         .and_then(|s| hex_decode(s))
                         .unwrap_or_default();
+                    let third = fields
+                        .get(6)
+                        .and_then(|s| hex_decode(s))
+                        .unwrap_or_default();
                     let content = match kind {
                         "directory" => PanelContent::Directory(DirectoryPanel::open(&first)),
                         "editor" => {
@@ -877,7 +901,11 @@ impl Workspace {
                                 Some(PathBuf::from(first))
                             };
                             match TerminalPanel::spawn(command, cwd, 80, 24, repaint.clone()) {
-                                Ok(terminal) => PanelContent::Terminal(terminal),
+                                Ok(mut terminal) => {
+                                    terminal
+                                        .set_title_override(Some(third).filter(|t| !t.is_empty()));
+                                    PanelContent::Terminal(terminal)
+                                }
                                 Err(_) => continue,
                             }
                         }
