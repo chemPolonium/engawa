@@ -131,6 +131,29 @@ impl DirectoryView {
     }
 }
 
+/// Choose the maximum number of columns whose per-column maximum widths plus
+/// two-cell gaps fit in `width`. A single long name only widens its own
+/// column instead of forcing the whole listing to a single column.
+fn compact_grid_columns(name_widths: &[usize], width: usize) -> (usize, Vec<usize>) {
+    if name_widths.is_empty() {
+        return (1, vec![1]);
+    }
+    let max_name = name_widths.iter().copied().max().unwrap_or(1).max(1);
+    let max_cols = name_widths.len().min(width.div_ceil(3).max(1));
+    for cols in (2..=max_cols).rev() {
+        let mut column_widths = vec![0usize; cols];
+        for (idx, width) in name_widths.iter().enumerate() {
+            let slot = idx % cols;
+            column_widths[slot] = column_widths[slot].max(*width);
+        }
+        let total: usize = column_widths.iter().sum::<usize>() + 2 * (cols - 1);
+        if total <= width {
+            return (cols, column_widths);
+        }
+    }
+    (1, vec![max_name])
+}
+
 pub struct DirectoryPanel {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -365,18 +388,12 @@ impl DirectoryPanel {
             ));
         } else if self.view == DirectoryView::Compact {
             let layout_width = usize::from(self.view_width.max(1));
-            let max_name = self
+            let name_widths: Vec<usize> = self
                 .entries
                 .iter()
-                .map(|entry| usize::from(text_width(&entry.name)))
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let stride = max_name + 2;
-            let cols = ((layout_width + 2) / stride)
-                .max(1)
-                .min(self.entries.len())
-                .max(1);
+                .map(|entry| usize::from(text_width(&entry.name)).max(1))
+                .collect();
+            let (cols, column_widths) = compact_grid_columns(&name_widths, layout_width);
             self.grid_cols = cols;
             for (row, chunk) in self.entries.chunks(cols).enumerate() {
                 for (slot, entry) in chunk.iter().enumerate() {
@@ -409,7 +426,10 @@ impl DirectoryPanel {
                     } else {
                         let name_width = usize::from(text_width(&entry.name));
                         let pad_start = text.chars().count();
-                        text.push_str(&" ".repeat(stride.saturating_sub(name_width)));
+                        let pad = column_widths[slot]
+                            .saturating_add(2)
+                            .saturating_sub(name_width);
+                        text.push_str(&" ".repeat(pad));
                         let pad_end = text.chars().count();
                         if selected {
                             spans.push(BufferSpan::new(
@@ -1455,6 +1475,29 @@ mod tests {
         assert!(panel.buffer.line(1).unwrap().contains("sub"));
         assert_eq!(panel.toggle_view(), "compact columns");
         assert!(!panel.buffer.text().contains("<DIR>"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_view_keeps_columns_with_one_long_name() {
+        let dir = temp_dir("compact-long");
+        for name in [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "d.txt",
+            "e.txt",
+            "this-is-a-very-long-filename.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_view_width(40);
+        assert!(
+            panel.grid_cols >= 2,
+            "one long name should only widen its own column, got {} columns",
+            panel.grid_cols
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
