@@ -415,6 +415,7 @@ pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
             path: entry.path(),
             is_dir: file_type.map(|t| t.is_dir()).unwrap_or(false),
             is_symlink: file_type.map(|t| t.is_symlink()).unwrap_or(false),
+            is_parent: false,
             size: meta
                 .as_ref()
                 .map(|m| if m.is_dir() { 0 } else { m.len() })
@@ -560,6 +561,8 @@ pub struct DirEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// Synthetic `..` entry shown at the top of a directory listing.
+    pub is_parent: bool,
     pub size: u64,
     /// Unix seconds (0 when unavailable).
     pub modified: u64,

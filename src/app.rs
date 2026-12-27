@@ -32,8 +32,8 @@ enum DragGesture {
 impl DragGesture {
     fn verb(self) -> &'static str {
         match self {
-            DragGesture::Left => "copy",
-            DragGesture::Right => "move",
+            DragGesture::Left => "move",
+            DragGesture::Right => "copy",
             DragGesture::Both => "link",
         }
     }
@@ -3350,8 +3350,8 @@ impl EngawaApp {
         };
         if let Some((_, target)) = self.file_drop_target(layout, m) {
             match drag.gesture {
-                DragGesture::Left => self.request_transfer(drag.sources, target, false),
-                DragGesture::Right => self.request_transfer(drag.sources, target, true),
+                DragGesture::Left => self.request_transfer(drag.sources, target, true),
+                DragGesture::Right => self.request_transfer(drag.sources, target, false),
                 DragGesture::Both => self.link_files_to_directory(drag.sources, target),
             }
         } else {
@@ -4985,6 +4985,13 @@ mod tests {
         assert_eq!(app.workspace.panel_location(left_panel).unwrap().0, 1);
         assert_eq!(app.workspace.columns[0].panels.len(), 0);
         assert!(app.workspace.panel(right_panel).is_some());
+    }
+
+    #[test]
+    fn file_drag_gestures_map_to_move_copy_and_link() {
+        assert_eq!(DragGesture::Left.verb(), "move");
+        assert_eq!(DragGesture::Right.verb(), "copy");
+        assert_eq!(DragGesture::Both.verb(), "link");
     }
 
     #[test]

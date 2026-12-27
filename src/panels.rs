@@ -106,6 +106,9 @@ impl DirectoryPanel {
     }
 
     fn apply_view(&mut self) {
+        // Drop any previously synthesized `..` row before applying filters and
+        // sorting to the real directory entries again.
+        self.entries.retain(|entry| !entry.is_parent);
         let filter = self.filter.to_lowercase();
         self.entries.retain(|entry| {
             if !self.show_hidden && entry.name.starts_with('.') {
@@ -126,6 +129,26 @@ impl DirectoryPanel {
                 })
                 .then_with(|| a.name.cmp(&b.name))
         });
+        // Show `..` first unless a filter is active, a load error is being
+        // displayed, or this is already the filesystem root.
+        if self.error.is_none()
+            && self.filter.is_empty()
+            && let Some(parent) = self.path.parent()
+            && parent != self.path
+        {
+            self.entries.insert(
+                0,
+                DirEntry {
+                    name: "..".into(),
+                    path: parent.to_path_buf(),
+                    is_dir: true,
+                    is_symlink: false,
+                    is_parent: true,
+                    size: 0,
+                    modified: 0,
+                },
+            );
+        }
         if self.entries.is_empty() {
             self.cursor = 0;
         } else {
@@ -303,13 +326,17 @@ impl DirectoryPanel {
     }
 
     pub fn selection_or_cursor(&self) -> Vec<usize> {
-        if !self.selected.is_empty() {
+        let indices: Vec<usize> = if !self.selected.is_empty() {
             self.selected.iter().copied().collect()
         } else if self.cursor < self.entries.len() {
             vec![self.cursor]
         } else {
             Vec::new()
-        }
+        };
+        indices
+            .into_iter()
+            .filter(|i| self.entries.get(*i).is_some_and(|entry| !entry.is_parent))
+            .collect()
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1082,20 +1109,28 @@ mod tests {
         std::fs::write(dir.join(".hidden"), b"x").unwrap();
         let mut panel = DirectoryPanel::open(&dir);
         let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(names, vec!["beta", "alpha.txt"]);
+        assert_eq!(names, vec!["..", "beta", "alpha.txt"]);
+        assert!(panel.entries[0].is_parent);
+        assert_eq!(panel.entries[0].path, dir.parent().unwrap());
         assert!(panel.buffer.text().contains("alpha.txt"));
         // Hidden files appear when toggled.
         panel.toggle_hidden();
         assert!(panel.entries.iter().any(|e| e.name == ".hidden"));
         panel.toggle_hidden();
-        // Multi selection with ctrl and range.
+        // The synthetic `..` row can be selected for visuals but never becomes
+        // a file operation source.
         panel.click_row(0, false, false);
+        assert!(panel.cursor == 0);
+        assert!(panel.selected_paths().is_empty());
+        assert_eq!(panel.cursor_path(), dir.parent().map(Path::to_path_buf));
+        // Multi selection with ctrl and range.
+        panel.click_row(1, false, false);
         assert_eq!(panel.selected_paths(), vec![dir.join("beta")]);
-        panel.click_row(1, true, false);
+        panel.click_row(2, true, false);
         assert_eq!(panel.selected.len(), 2);
-        panel.click_row(0, false, true);
+        panel.click_row(1, false, true);
         assert_eq!(panel.selected.len(), 2);
-        // Filter and sort.
+        // Filter and sort (parent row is omitted while filtering).
         panel.set_filter("alpha".into());
         assert_eq!(panel.entries.len(), 1);
         assert_eq!(panel.entries[0].name, "alpha.txt");
@@ -1105,7 +1140,9 @@ mod tests {
         assert!(panel.buffer.text().contains("no matching entries"));
         panel.clear_filter();
         panel.set_sort(SortKey::Size);
-        assert_eq!(panel.entries[1].name, "alpha.txt");
+        assert_eq!(panel.entries.len(), 3);
+        assert_eq!(panel.entries[0].name, "..");
+        assert_eq!(panel.entries[2].name, "alpha.txt");
         // Buffer hotspot maps back to row 0.
         let mut screen = canvat::Buffer::new(80, 10);
         let mut view = screen.view();
