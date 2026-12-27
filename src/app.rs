@@ -4942,7 +4942,7 @@ mod tests {
         app.draw(&mut view);
         let row0: String = (0..40).map(|x| screen.cell(x, 0).ch).collect();
         assert!(
-            row0.contains("col dir edit repl tasks find"),
+            row0.contains("col run hash cmp"),
             "global command bar: {row0:?}"
         );
         let grip_count = app
@@ -4960,9 +4960,7 @@ mod tests {
     #[test]
     fn default_command_bars_contain_only_defined_short_names() {
         let mut app = EngawaApp::new();
-        app.workspace
-            .global_command
-            .set_text("col dir edit repl tasks find");
+        app.workspace.global_command.set_text("col run hash cmp");
         let mut bars: Vec<String> = vec![app.workspace.global_command.text().to_string()];
         for col in &mut app.workspace.columns {
             bars.push(col.command.text().to_string());

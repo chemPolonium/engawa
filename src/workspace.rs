@@ -200,7 +200,7 @@ impl Workspace {
         let start_dir = start_dir.as_ref().to_path_buf();
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
-        global_command.set_text("col dir edit repl tasks find run hash cmp term");
+        global_command.set_text("col run hash cmp");
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),

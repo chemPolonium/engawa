@@ -107,7 +107,7 @@ cargo run --release
 
 为了适配窄列，命令名保持简短。默认内容为：
 
-- 全局：`col dir edit repl tasks find run hash cmp term`
+- 全局：`col run hash cmp`
 - 列：`dir edit repl tasks find term colleft colright close`
 - 目录面板：`up cp mv rm ren bren mkdir touch ls paste`
 - 编辑器面板：`save close`
