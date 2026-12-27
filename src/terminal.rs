@@ -2321,7 +2321,17 @@ fn terminal_program_name(command_line: &str) -> String {
         .unwrap_or_else(|| "terminal".into())
 }
 
+fn explicit_term_command(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn default_shell_command() -> String {
+    if let Some(term) = explicit_term_command(std::env::var("ENGAWA_TERM").ok().as_deref()) {
+        return term;
+    }
     #[cfg(windows)]
     {
         let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
@@ -2689,6 +2699,16 @@ mod tests {
         assert!(
             text.contains("terminal-protocol-ok"),
             "ConPTY output not observed: {text:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_term_override_ignores_blank_values() {
+        assert_eq!(explicit_term_command(None), None);
+        assert_eq!(explicit_term_command(Some("   ")), None);
+        assert_eq!(
+            explicit_term_command(Some(" pwsh -NoLogo ")),
+            Some("pwsh -NoLogo".to_string())
         );
     }
 }
