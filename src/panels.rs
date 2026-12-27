@@ -57,6 +57,63 @@ impl SortKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathSegment {
+    /// Character range inside the first line of the directory buffer.
+    pub start: usize,
+    pub end: usize,
+    pub path: PathBuf,
+}
+
+/// Split `path` into clickable breadcrumb ranges, one per ancestor directory.
+/// Ranges are character offsets into `path.display()` and include a trailing
+/// separator on intermediate segments so hovering covers the whole level.
+pub fn path_segments(path: &Path) -> Vec<PathSegment> {
+    let display = path.display().to_string();
+    let total_chars = display.chars().count();
+    if total_chars == 0 {
+        return Vec::new();
+    }
+    let mut ancestors: Vec<PathBuf> = path.ancestors().map(Path::to_path_buf).collect();
+    ancestors.reverse();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for (index, ancestor) in ancestors.iter().enumerate() {
+        let prefix = ancestor.display().to_string();
+        if prefix.is_empty() || !display.starts_with(&prefix) {
+            continue;
+        }
+        let mut end = prefix.chars().count();
+        if end <= start {
+            continue;
+        }
+        if index + 1 < ancestors.len() && matches!(display.chars().nth(end), Some('\\' | '/')) {
+            end += 1;
+        }
+        if end > start {
+            segments.push(PathSegment {
+                start,
+                end,
+                path: ancestor.clone(),
+            });
+            start = end;
+        }
+    }
+    if start < total_chars {
+        if let Some(last) = segments.last_mut() {
+            last.end = total_chars;
+            last.path = path.to_path_buf();
+        } else {
+            segments.push(PathSegment {
+                start: 0,
+                end: total_chars,
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    segments
+}
+
 pub struct DirectoryPanel {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -67,6 +124,8 @@ pub struct DirectoryPanel {
     pub sort: SortKey,
     pub filter: String,
     pub error: Option<String>,
+    pub path_segments: Vec<PathSegment>,
+    hovered_path: Option<PathBuf>,
     pub buffer: LogicalBuffer,
 }
 
@@ -85,10 +144,19 @@ impl DirectoryPanel {
             sort: SortKey::Name,
             filter: String::new(),
             error: None,
+            path_segments: Vec::new(),
+            hovered_path: None,
             buffer: LogicalBuffer::readonly(),
         };
         panel.reload();
         panel
+    }
+
+    pub fn set_hovered_path(&mut self, path: Option<PathBuf>) {
+        if self.hovered_path != path {
+            self.hovered_path = path;
+            self.rebuild_buffer();
+        }
     }
 
     pub fn reload(&mut self) {
@@ -106,9 +174,6 @@ impl DirectoryPanel {
     }
 
     fn apply_view(&mut self) {
-        // Drop any previously synthesized `..` row before applying filters and
-        // sorting to the real directory entries again.
-        self.entries.retain(|entry| !entry.is_parent);
         let filter = self.filter.to_lowercase();
         self.entries.retain(|entry| {
             if !self.show_hidden && entry.name.starts_with('.') {
@@ -129,26 +194,6 @@ impl DirectoryPanel {
                 })
                 .then_with(|| a.name.cmp(&b.name))
         });
-        // Show `..` first unless a filter is active, a load error is being
-        // displayed, or this is already the filesystem root.
-        if self.error.is_none()
-            && self.filter.is_empty()
-            && let Some(parent) = self.path.parent()
-            && parent != self.path
-        {
-            self.entries.insert(
-                0,
-                DirEntry {
-                    name: "..".into(),
-                    path: parent.to_path_buf(),
-                    is_dir: true,
-                    is_symlink: false,
-                    is_parent: true,
-                    size: 0,
-                    modified: 0,
-                },
-            );
-        }
         if self.entries.is_empty() {
             self.cursor = 0;
         } else {
@@ -166,6 +211,7 @@ impl DirectoryPanel {
         self.anchor = None;
         self.filter.clear();
         self.error = None;
+        self.hovered_path = None;
         self.reload();
         self.buffer.set_view_row(0);
     }
@@ -212,16 +258,34 @@ impl DirectoryPanel {
         let mut spans = Vec::new();
         let mut hotspots = Vec::new();
         // First line inside the panel always shows the full current directory;
-        // the panel title only shows its short directory name.
+        // each ancestor segment is a clickable breadcrumb and drop target.
         let path_text = self.path.display().to_string();
         let path_end = path_text.chars().count();
         text.push_str(&path_text);
         text.push('\n');
-        spans.push(BufferSpan::new(
-            0,
-            path_end,
-            Style::new().fg(p.muted).bold(),
-        ));
+        let segments = path_segments(&self.path);
+        for segment in &segments {
+            let hovered = self.hovered_path.as_deref() == Some(segment.path.as_path());
+            let style = if hovered {
+                Style::new().fg(p.strong).bg(p.accent_bg).bold()
+            } else {
+                Style::new().fg(p.muted).bold()
+            };
+            spans.push(BufferSpan::new(segment.start, segment.end, style));
+            hotspots.push(BufferHotspot::new(
+                segment.start,
+                segment.end,
+                HotspotAction::DirectoryPath(segment.path.clone()),
+            ));
+        }
+        if segments.is_empty() && path_end > 0 {
+            spans.push(BufferSpan::new(
+                0,
+                path_end,
+                Style::new().fg(p.muted).bold(),
+            ));
+        }
+        self.path_segments = segments;
         if let Some(err) = &self.error {
             text.push_str("ERROR: ");
             let msg_start = text.chars().count();
@@ -326,17 +390,13 @@ impl DirectoryPanel {
     }
 
     pub fn selection_or_cursor(&self) -> Vec<usize> {
-        let indices: Vec<usize> = if !self.selected.is_empty() {
+        if !self.selected.is_empty() {
             self.selected.iter().copied().collect()
         } else if self.cursor < self.entries.len() {
             vec![self.cursor]
         } else {
             Vec::new()
-        };
-        indices
-            .into_iter()
-            .filter(|i| self.entries.get(*i).is_some_and(|entry| !entry.is_parent))
-            .collect()
+        }
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1109,28 +1169,20 @@ mod tests {
         std::fs::write(dir.join(".hidden"), b"x").unwrap();
         let mut panel = DirectoryPanel::open(&dir);
         let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(names, vec!["..", "beta", "alpha.txt"]);
-        assert!(panel.entries[0].is_parent);
-        assert_eq!(panel.entries[0].path, dir.parent().unwrap());
+        assert_eq!(names, vec!["beta", "alpha.txt"]);
         assert!(panel.buffer.text().contains("alpha.txt"));
         // Hidden files appear when toggled.
         panel.toggle_hidden();
         assert!(panel.entries.iter().any(|e| e.name == ".hidden"));
         panel.toggle_hidden();
-        // The synthetic `..` row can be selected for visuals but never becomes
-        // a file operation source.
-        panel.click_row(0, false, false);
-        assert!(panel.cursor == 0);
-        assert!(panel.selected_paths().is_empty());
-        assert_eq!(panel.cursor_path(), dir.parent().map(Path::to_path_buf));
         // Multi selection with ctrl and range.
-        panel.click_row(1, false, false);
+        panel.click_row(0, false, false);
         assert_eq!(panel.selected_paths(), vec![dir.join("beta")]);
-        panel.click_row(2, true, false);
+        panel.click_row(1, true, false);
         assert_eq!(panel.selected.len(), 2);
-        panel.click_row(1, false, true);
+        panel.click_row(0, false, true);
         assert_eq!(panel.selected.len(), 2);
-        // Filter and sort (parent row is omitted while filtering).
+        // Filter and sort.
         panel.set_filter("alpha".into());
         assert_eq!(panel.entries.len(), 1);
         assert_eq!(panel.entries[0].name, "alpha.txt");
@@ -1140,9 +1192,7 @@ mod tests {
         assert!(panel.buffer.text().contains("no matching entries"));
         panel.clear_filter();
         panel.set_sort(SortKey::Size);
-        assert_eq!(panel.entries.len(), 3);
-        assert_eq!(panel.entries[0].name, "..");
-        assert_eq!(panel.entries[2].name, "alpha.txt");
+        assert_eq!(panel.entries[1].name, "alpha.txt");
         // Buffer hotspot maps back to row 0.
         let mut screen = canvat::Buffer::new(80, 10);
         let mut view = screen.view();
@@ -1160,15 +1210,78 @@ mod tests {
             panel.buffer.line(0),
             Some(dir.display().to_string().as_str())
         );
-        assert_eq!(
-            panel.buffer.hotspot_at(1, 0),
-            None,
-            "path row is not a file row"
+        assert!(
+            matches!(
+                panel.buffer.hotspot_at(1, 0),
+                Some(HotspotAction::DirectoryPath(_))
+            ),
+            "path row exposes clickable directory breadcrumbs"
         );
         assert_eq!(
             panel.buffer.hotspot_at(1, 1),
             Some(HotspotAction::DirectoryRow(0))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_path_breadcrumbs_cover_ancestors_and_hover() {
+        let dir = temp_dir("crumbs");
+        let nested = dir.join("alpha").join("beta");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut panel = DirectoryPanel::open(&nested);
+        let display = nested.display().to_string();
+        assert_eq!(panel.buffer.line(0), Some(display.as_str()));
+        let total = display.chars().count();
+        let segments = panel.path_segments.clone();
+        assert!(segments.len() >= 3);
+        assert_eq!(segments.first().unwrap().start, 0);
+        assert_eq!(segments.last().unwrap().end, total);
+        assert_eq!(segments.last().unwrap().path, nested);
+        assert!(segments.iter().any(|s| s.path == dir));
+        assert!(segments.iter().any(|s| s.path == nested.parent().unwrap()));
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        let theme = canvat::Theme::orange();
+        let p = theme.palette;
+        let width = (total as u16).saturating_add(8);
+        let mut screen = canvat::Buffer::new(width, 10);
+        let mut view = screen.view();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, width, 10),
+            &p,
+            p.panel,
+            true,
+            0,
+        );
+        for segment in &segments {
+            assert_eq!(
+                panel.buffer.hotspot_at(segment.start as u16, 0),
+                Some(HotspotAction::DirectoryPath(segment.path.clone()))
+            );
+        }
+        let hovered = segments[1].clone();
+        panel.set_hovered_path(Some(hovered.path.clone()));
+        let style = panel
+            .buffer
+            .spans()
+            .iter()
+            .find(|s| s.start == hovered.start && s.end == hovered.end)
+            .unwrap()
+            .style;
+        assert_eq!(style.bg, p.accent_bg);
+        assert_eq!(style.fg, p.strong);
+        panel.set_hovered_path(None);
+        let plain = panel
+            .buffer
+            .spans()
+            .iter()
+            .find(|s| s.start == hovered.start && s.end == hovered.end)
+            .unwrap()
+            .style;
+        assert_ne!(plain.bg, p.accent_bg);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

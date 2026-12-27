@@ -1906,6 +1906,13 @@ impl TerminalPanel {
             .unwrap_or(0)
     }
 
+    pub fn scrollback_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.scrollback.len())
+            .unwrap_or(0)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);

@@ -8,6 +8,7 @@
 //! vector primitives without inventing a separate widget per panel type.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use canvat::{
     Color, Fill, Key, KeyEvent, MouseButton, MouseEvent, MouseKind, Rect, ScrollState, Style,
@@ -38,6 +39,7 @@ pub enum TaskHotspot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HotspotAction {
     Command { name: String },
+    DirectoryPath(PathBuf),
     DirectoryRow(usize),
     TaskAction { id: u64, action: TaskHotspot },
     SearchResult(String),

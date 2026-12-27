@@ -1718,6 +1718,15 @@ impl EngawaApp {
             self.set_error("destination must be an existing directory for multiple items");
             return;
         }
+        if target_is_dir
+            && !sources.is_empty()
+            && sources
+                .iter()
+                .all(|src| src.parent() == Some(target.as_path()))
+        {
+            self.set_status(format!("Items are already in {}", target.display()));
+            return;
+        }
         let conflicts = sources
             .iter()
             .filter(|src| {
@@ -2705,10 +2714,14 @@ impl EngawaApp {
                 | MouseKind::ScrollDown
         ) && let Some(pid) = self.workspace.focus_panel
             && let Some(geom) = layout.panel(pid)
+            && (geom.content.contains(m.x, m.y) || !matches!(m.kind, MouseKind::Move))
             && let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Terminal(terminal) = &mut panel.content
         {
             terminal.handle_mouse(m, geom.content, left, right);
+            if matches!(m.kind, MouseKind::Move) {
+                self.update_directory_path_hover(&layout, None);
+            }
             return;
         }
         let gesture = self.drag_gesture();
@@ -3171,7 +3184,59 @@ impl EngawaApp {
         }
     }
 
+    fn directory_path_segment_at(
+        &self,
+        layout: &WorkspaceLayout,
+        x: u16,
+        y: u16,
+    ) -> Option<(PanelId, PathBuf)> {
+        let geom = layout.panel_at(x, y)?;
+        let panel = self.workspace.panel(geom.id)?;
+        let PanelContent::Directory(dir) = &panel.content else {
+            return None;
+        };
+        match dir.buffer.hotspot_at(x, y) {
+            Some(HotspotAction::DirectoryPath(path)) => Some((geom.id, path)),
+            _ => None,
+        }
+    }
+
+    fn update_directory_path_hover(
+        &mut self,
+        layout: &WorkspaceLayout,
+        hovered: Option<(PanelId, PathBuf)>,
+    ) {
+        let ids: Vec<PanelId> = layout
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter().map(|panel| panel.id))
+            .collect();
+        for id in ids {
+            let next = match &hovered {
+                Some((hovered_id, path)) if *hovered_id == id => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(panel) = self.workspace.panel_mut(id)
+                && let PanelContent::Directory(dir) = &mut panel.content
+            {
+                dir.set_hovered_path(next);
+            }
+        }
+    }
+
+    fn clear_directory_path_hover(&mut self) {
+        for column in &mut self.workspace.columns {
+            for panel in &mut column.panels {
+                if let PanelContent::Directory(dir) = &mut panel.content {
+                    dir.set_hovered_path(None);
+                }
+            }
+        }
+    }
+
     fn update_hover_cursor(&mut self, ctx: &mut Context, layout: &WorkspaceLayout, m: MouseEvent) {
+        let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
+        self.update_directory_path_hover(layout, path_hit);
         if layout.grip_at(m.x, m.y).is_some() {
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
@@ -3224,7 +3289,8 @@ impl EngawaApp {
             if matches!(
                 hotspot,
                 Some(
-                    HotspotAction::DirectoryRow(_)
+                    HotspotAction::DirectoryPath(_)
+                        | HotspotAction::DirectoryRow(_)
                         | HotspotAction::SearchResult(_)
                         | HotspotAction::IpcRegion { .. }
                         | HotspotAction::Command { .. }
@@ -3302,6 +3368,15 @@ impl EngawaApp {
         m: MouseEvent,
     ) -> Option<(PanelId, PathBuf)> {
         let id = layout.panel_at(m.x, m.y)?.id;
+        let panel = self.workspace.panel(id)?;
+        let PanelContent::Directory(dir) = &panel.content else {
+            return None;
+        };
+        // A breadcrumb segment is a directory target even inside the panel the
+        // drag started from (for example moving a file to a parent folder).
+        if let Some(HotspotAction::DirectoryPath(path)) = dir.buffer.hotspot_at(m.x, m.y) {
+            return Some((id, path));
+        }
         if self
             .file_drag
             .as_ref()
@@ -3309,13 +3384,12 @@ impl EngawaApp {
         {
             return None;
         }
-        match self.workspace.panel(id).map(|p| &p.content) {
-            Some(PanelContent::Directory(dir)) => Some((id, dir.path.clone())),
-            _ => None,
-        }
+        Some((id, dir.path.clone()))
     }
 
     fn update_file_drag(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
+        let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
+        self.update_directory_path_hover(layout, path_hit);
         let target = self.file_drop_target(layout, m);
         let count = self
             .file_drag
@@ -3348,6 +3422,7 @@ impl EngawaApp {
         let Some(drag) = self.file_drag.take() else {
             return;
         };
+        self.clear_directory_path_hover();
         if let Some((_, target)) = self.file_drop_target(layout, m) {
             match drag.gesture {
                 DragGesture::Left => self.request_transfer(drag.sources, target, true),
@@ -3403,6 +3478,7 @@ impl EngawaApp {
         let mut open_cursor = false;
         let mut task_action: Option<(u64, TaskHotspot)> = None;
         let mut ipc_region: Option<String> = None;
+        let mut navigated_path: Option<PathBuf> = None;
         let mut search_open: Option<String> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
@@ -3416,6 +3492,13 @@ impl EngawaApp {
                             dir.buffer.hotspot_at(m.x, m.y)
                     {
                         ipc_region = Some(command);
+                    } else if left_button
+                        && let Some(HotspotAction::DirectoryPath(path)) =
+                            dir.buffer.hotspot_at(m.x, m.y)
+                    {
+                        dir.set_path(&path);
+                        dir.ensure_cursor_visible(content_h);
+                        navigated_path = Some(path);
                     } else if let Some(HotspotAction::DirectoryRow(row)) =
                         dir.buffer.hotspot_at(m.x, m.y)
                     {
@@ -3502,6 +3585,9 @@ impl EngawaApp {
                     let _ = terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
                 }
             }
+        }
+        if let Some(path) = navigated_path {
+            self.set_status(format!("Directory: {}", path.display()));
         }
         if handle_edit
             && let Some(panel) = self.workspace.panel_mut(pid)
@@ -4447,6 +4533,7 @@ impl App for EngawaApp {
                 }
                 self.pending_file_drag = None;
                 self.file_drag = None;
+                self.clear_directory_path_hover();
                 self.apply_composition(None);
                 ctx.reset_cursor();
             }
@@ -4995,6 +5082,44 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_segment_is_a_drop_target_inside_the_source_panel() {
+        let mut app = EngawaApp::new();
+        let panel_id = app.workspace.columns[0].panels[0].id;
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 30, 0);
+        let geom = layout.panel(panel_id).unwrap();
+        let (start, expected) = match &app.workspace.panel(panel_id).unwrap().content {
+            PanelContent::Directory(dir) => {
+                let segment = dir.path_segments.first().unwrap();
+                (segment.start, segment.path.clone())
+            }
+            _ => panic!("expected directory panel"),
+        };
+        let m = MouseEvent {
+            x: geom.content.x + start as u16,
+            y: geom.content.y,
+            x_frac: 0,
+            y_frac: 0,
+            kind: MouseKind::Move,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        app.file_drag = Some(FileDragState {
+            source_panel: panel_id,
+            sources: vec![expected.clone()],
+            hover_target: None,
+            gesture: DragGesture::Left,
+        });
+        assert_eq!(app.file_drop_target(&layout, m), Some((panel_id, expected)));
+    }
+
+    #[test]
     fn panel_drag_preview_resizes_stack_within_same_slot() {
         let mut app = EngawaApp::new();
         let left = app.workspace.columns[0].id;
@@ -5413,7 +5538,7 @@ mod tests {
                 .workspace
                 .panel(pid)
                 .is_some_and(|panel| match &panel.content {
-                    PanelContent::Terminal(terminal) => terminal.has_scrollback(),
+                    PanelContent::Terminal(terminal) => terminal.scrollback_len() >= 3,
                     _ => false,
                 });
             if ready {
