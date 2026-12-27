@@ -162,7 +162,7 @@ impl DirectoryPanel {
             selected: BTreeSet::new(),
             cursor: 0,
             anchor: None,
-            show_hidden: false,
+            show_hidden: true,
             sort: SortKey::Name,
             filter: String::new(),
             error: None,
@@ -1311,12 +1311,14 @@ mod tests {
         std::fs::write(dir.join(".hidden"), b"x").unwrap();
         let mut panel = DirectoryPanel::open(&dir);
         let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(names, vec!["beta", "alpha.txt"]);
+        assert_eq!(names, vec!["beta", ".hidden", "alpha.txt"]);
         assert!(panel.buffer.text().contains("alpha.txt"));
-        // Hidden files appear when toggled.
+        assert!(panel.buffer.text().contains(".hidden"));
+        // Dotfiles are shown by default and can be hidden with the toggle.
+        panel.toggle_hidden();
+        assert!(!panel.entries.iter().any(|e| e.name == ".hidden"));
         panel.toggle_hidden();
         assert!(panel.entries.iter().any(|e| e.name == ".hidden"));
-        panel.toggle_hidden();
         // Multi selection with ctrl and range.
         panel.click_row(0, false, false);
         assert_eq!(panel.selected_paths(), vec![dir.join("beta")]);
@@ -1334,7 +1336,7 @@ mod tests {
         assert!(panel.buffer.text().contains("no matching entries"));
         panel.clear_filter();
         panel.set_sort(SortKey::Size);
-        assert_eq!(panel.entries[1].name, "alpha.txt");
+        assert_eq!(panel.entries[2].name, "alpha.txt");
         // Buffer hotspot maps back to row 0.
         let mut screen = canvat::Buffer::new(200, 10);
         let mut view = screen.view();
