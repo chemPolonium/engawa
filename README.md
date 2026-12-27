@@ -70,9 +70,10 @@ cargo run --release
   关闭；也支持鼠标点击候选项。
 - **编辑新缓冲区**：`edit` 直接在当前列打开一个空白的 untitled 编辑器面板，不再询问
   文件路径；`save` 或 `Ctrl+S` 对 untitled 缓冲区会弹出保存路径提示。
-- **终端协议面板**：`term` 在 Windows 上通过 ConPTY 启动真实终端程序（默认
-  `%COMSPEC% /K`，通常为 `cmd.exe`）；可用环境变量 `ENGAWA_TERM` 覆盖默认终端命令
-  （如 `ENGAWA_TERM="pwsh -NoLogo"`，Unix 未设置时回退 `$SHELL`）。
+- **终端协议面板**：`term` 在 Windows 上通过 ConPTY 启动真实终端程序。要启动的命令
+  保存在共享 Scheme 变量 `term-command` 中，可在 REPL 或 `~/.engawa/init.scm` 里
+  `(define term-command "pwsh -NoLogo")` 重新定义；初始值优先取环境变量
+  `ENGAWA_TERM`，否则 Windows 为 `%COMSPEC% /K`（通常 `cmd.exe`）、Unix 为 `$SHELL`。
   内建 VT/ANSI 模拟器支持光标移动、擦除、SGR 颜色、滚动区域、回滚缓冲、备用屏幕、
   OSC 标题、DA/DSR 应答、应用方向键、bracketed paste 与基础鼠标上报；可直接运行
   `vim`/`nvim`、`less`、`htop` 等基于终端协议的工具。
@@ -153,7 +154,7 @@ cargo run --release
 | `paste` | 把内部文件剪贴板粘贴到当前目录面板（剪切时移动） |
 | `run` | 提示输入命令并用系统 shell 在后台运行，输出进入输出面板 |
 | `colleft` / `colright` | 把当前列向左/右移动一位 |
-| `term` | 在当前列打开终端协议面板（Windows ConPTY；默认命令优先取 `ENGAWA_TERM`，否则取 `%COMSPEC%` / `$SHELL`） |
+| `term` | 在当前列打开终端协议面板（Windows ConPTY；启动 Scheme 变量 `term-command` 中的命令） |
 
 `cp`/`mv` 默认填入另一个目录面板路径（若存在）；目标文件已存在时弹出覆盖确认，
 可选择全部覆盖、跳过已存在文件（逐文件跳过，继续复制其余文件）或取消。
@@ -213,7 +214,9 @@ hash cmp paste run term colleft colright
   (notify "greet finished"))
 ```
 
-`~/.engawa/init.scm` 如果存在，会在启动时于共享运行环境中求值一次。
+`~/.engawa/init.scm` 如果存在，会在启动时于共享运行环境中求值一次。例如可在其中
+`(define term-command "pwsh -NoLogo")` 设置默认终端；在 REPL 中重新 `define` / `set!`
+该变量后，之后调用 `term` 会立即使用新命令。
 
 ## 架构说明
 

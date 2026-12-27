@@ -19,6 +19,7 @@ use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 
 use crate::commands::InvocationContext;
+use crate::terminal::default_shell_command;
 
 #[derive(Default)]
 pub struct Notifier {
@@ -51,6 +52,10 @@ impl Notifier {
 pub enum HostPayload {
     Action {
         name: String,
+        context: InvocationContext,
+    },
+    Term {
+        command: String,
         context: InvocationContext,
     },
     OpenPath {
@@ -315,7 +320,29 @@ fn parse_string_reply(reply: HostReply) -> Result<String, String> {
     }
 }
 
-fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
+fn sync_term_command(engine: &Engine, slot: &Arc<Mutex<Result<String, String>>>) {
+    let next = match engine.extract_value("term-command") {
+        Ok(SteelVal::StringV(value)) => {
+            let command = value.to_string();
+            if command.trim().is_empty() {
+                Err("term-command is empty".to_string())
+            } else {
+                Ok(command)
+            }
+        }
+        Ok(other) => Err(format!("term-command must be a string, got {other}")),
+        Err(_) => Err("term-command is not defined".to_string()),
+    };
+    if let Ok(mut guard) = slot.lock() {
+        *guard = next;
+    }
+}
+
+fn register_builtins(
+    engine: &mut Engine,
+    bridge: Arc<Bridge>,
+    term_config: Arc<Mutex<Result<String, String>>>,
+) {
     macro_rules! action {
         ($name:literal) => {{
             let bridge = Arc::clone(&bridge);
@@ -354,9 +381,24 @@ fn register_builtins(engine: &mut Engine, bridge: Arc<Bridge>) {
     action!("cmp");
     action!("paste");
     action!("run");
-    action!("term");
     action!("colleft");
     action!("colright");
+
+    {
+        let bridge = Arc::clone(&bridge);
+        let term_config = Arc::clone(&term_config);
+        engine.register_fn("term", move || -> Result<(), String> {
+            let command = term_config
+                .lock()
+                .map_err(|_| "term config lock poisoned".to_string())?
+                .clone()?;
+            let context = bridge.current_context();
+            bridge
+                .request(HostPayload::Term { command, context })
+                .map(|_| ())
+        });
+    }
+    engine.register_fn("%term-default", default_shell_command);
 
     {
         let bridge = Arc::clone(&bridge);
@@ -620,7 +662,11 @@ fn collect_defined(engine: &Engine, builtin_names: &[&str]) -> Vec<String> {
         .map(|n| n.resolve().to_string())
         .collect();
     for name in globals {
-        if name.is_empty() || name.starts_with('#') || name.starts_with("mangler") {
+        if name.is_empty()
+            || name.starts_with('#')
+            || name.starts_with('%')
+            || name.starts_with("mangler")
+        {
             continue;
         }
         if let Ok(value) = engine.extract_value(&name)
@@ -716,7 +762,15 @@ fn scheme_worker(
         context,
         events: Sender::clone(&events),
     });
-    register_builtins(&mut engine, Arc::clone(&bridge));
+    let term_config: Arc<Mutex<Result<String, String>>> =
+        Arc::new(Mutex::new(Ok(default_shell_command())));
+    register_builtins(&mut engine, Arc::clone(&bridge), Arc::clone(&term_config));
+
+    // `term` reads the Scheme variable `term-command` through a synchronized
+    // host slot, so redefining it in init.scm or at the REPL immediately
+    // changes which terminal command subsequent `term` invocations launch.
+    let _ = engine.run("(define term-command (%term-default))\n");
+    sync_term_command(&engine, &term_config);
 
     // Optional user configuration file, evaluated once in the shared runtime.
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
@@ -725,6 +779,7 @@ fn scheme_worker(
             && let Ok(source) = std::fs::read_to_string(init)
         {
             let _ = engine.run(source);
+            sync_term_command(&engine, &term_config);
         }
     }
 
@@ -746,6 +801,7 @@ fn scheme_worker(
                     Ok(values) => Ok(format_values(&values)),
                     Err(err) => Err(err.to_string()),
                 };
+                sync_term_command(&engine, &term_config);
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
                 let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::EvalDone { context, result });
@@ -769,6 +825,7 @@ fn scheme_worker(
                     Ok(_) => Err(format!("{name} is not a procedure")),
                     Err(_) => Err(format!("undefined command: {name}")),
                 };
+                sync_term_command(&engine, &term_config);
                 let defined = collect_defined(&engine, BUILTIN_NAMES);
                 let completions = collect_completion_candidates(&engine, BUILTIN_NAMES);
                 let _ = events.send(SchemeEvent::InvokeDone {
@@ -892,6 +949,71 @@ mod tests {
             found_variable,
             "environment variables should be completion candidates"
         );
+    }
+
+    #[test]
+    fn term_command_variable_can_be_redefined_and_reused() {
+        fn wait_eval(runtime: &SchemeRuntime) -> Result<String, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                for event in runtime.drain_events() {
+                    if let SchemeEvent::EvalDone { result, .. } = event {
+                        return result;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err("timed out waiting for eval".into())
+        }
+        fn invoke_term(runtime: &SchemeRuntime) -> String {
+            assert!(runtime.invoke("term", InvocationContext::Global));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut command = None;
+            while Instant::now() < deadline {
+                for request in runtime.drain_host_requests() {
+                    if let HostPayload::Term {
+                        command: requested, ..
+                    } = &request.payload
+                    {
+                        command = Some(requested.clone());
+                    }
+                    let _ = request.reply.send(HostReply::Void);
+                }
+                if command.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Wait for the invoke completion so the worker is ready for the
+            // next eval/invoke cycle.
+            let done_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < done_deadline {
+                let done = runtime
+                    .drain_events()
+                    .into_iter()
+                    .any(|event| matches!(event, SchemeEvent::InvokeDone { .. }));
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            command.expect("term should request host terminal launch")
+        }
+
+        let runtime = SchemeRuntime::start();
+        let _ = wait_for_defined(&runtime, Duration::from_secs(30), |d| d.contains("term"));
+        assert!(runtime.eval(
+            "(define term-command \"pwsh-test-one\")",
+            InvocationContext::Global
+        ));
+        wait_eval(&runtime).expect("define term-command");
+        assert_eq!(invoke_term(&runtime), "pwsh-test-one");
+        assert!(runtime.eval(
+            "(set! term-command \"wsl-test-two\")",
+            InvocationContext::Global
+        ));
+        wait_eval(&runtime).expect("set! term-command");
+        assert_eq!(invoke_term(&runtime), "wsl-test-two");
     }
 
     #[test]

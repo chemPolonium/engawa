@@ -587,6 +587,15 @@ impl EngawaApp {
                     HostReply::Err(err)
                 }
             },
+            HostPayload::Term { command, context } => {
+                match self.open_terminal_panel(command, &context) {
+                    Ok(()) => HostReply::Void,
+                    Err(err) => {
+                        self.set_error(err.clone());
+                        HostReply::Err(err)
+                    }
+                }
+            }
             HostPayload::OpenPath { path, context } => {
                 let base = match &context {
                     InvocationContext::Panel { path: Some(p), .. } => {
@@ -846,6 +855,50 @@ impl EngawaApp {
                 Err(err)
             }
         }
+    }
+
+    fn open_terminal_panel(
+        &mut self,
+        command: String,
+        context: &InvocationContext,
+    ) -> Result<(), String> {
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            return Err("terminal command is empty".into());
+        }
+        let target = self
+            .target_column_for_context(context)
+            .ok_or_else(|| "no target column".to_string())?;
+        let cwd = match context {
+            InvocationContext::Panel {
+                path: Some(path), ..
+            } => {
+                let path = PathBuf::from(path);
+                if path.is_dir() {
+                    path
+                } else {
+                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    })
+                }
+            }
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let id = self
+            .workspace
+            .add_terminal_panel(
+                Some(target),
+                Some(command.clone()),
+                Some(cwd),
+                self.repaint.clone(),
+            )
+            .map_err(|err| format!("open terminal: {err}"))?;
+        self.workspace.focus_panel = Some(id);
+        self.workspace.active_column = Some(target);
+        self.workspace.focus_command = None;
+        self.repl_completion = None;
+        self.set_status(format!("Opened terminal ({command})"));
+        Ok(())
     }
 
     fn execute_action(&mut self, name: &str, context: &InvocationContext) -> Result<(), String> {
@@ -1331,33 +1384,7 @@ impl EngawaApp {
                 );
             }
             "term" => {
-                let target = self
-                    .target_column_for_context(context)
-                    .ok_or_else(|| "no target column".to_string())?;
-                let cwd = match context {
-                    InvocationContext::Panel {
-                        path: Some(path), ..
-                    } => {
-                        let path = PathBuf::from(path);
-                        if path.is_dir() {
-                            path
-                        } else {
-                            path.parent().map(Path::to_path_buf).unwrap_or_else(|| {
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                            })
-                        }
-                    }
-                    _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                };
-                let id = self
-                    .workspace
-                    .add_terminal_panel(Some(target), None, Some(cwd), self.repaint.clone())
-                    .map_err(|err| format!("open terminal: {err}"))?;
-                self.workspace.focus_panel = Some(id);
-                self.workspace.active_column = Some(target);
-                self.workspace.focus_command = None;
-                self.repl_completion = None;
-                self.set_status(format!("Opened terminal ({})", default_shell_command()));
+                self.open_terminal_panel(default_shell_command(), context)?;
             }
             "colleft" | "colright" => {
                 let col = self
