@@ -8,6 +8,14 @@ Engawa (縁側) is the Japanese wooden veranda along the edge of a house — a q
 
 Engawa is also an Acme-inspired programmable file manager prototype written in Rust, built on Canvat and Steel Scheme. It is a file manager first and a text-editing and programmable work environment second; the default two-column layout is only an initial arrangement, not a fixed dual-pane file-manager mode. We hope this app can become a calm, programmable edge between you and your files — a place to browse, edit, and script at your own pace, like an engawa overlooking a garden.
 
+## Screenshot & Demo
+
+![Engawa screenshot](demo/engawa-screenshot.png)
+
+<video src="demo/engawa-demo.mp4" controls width="100%"></video>
+
+[Watch the demo video (MP4)](demo/engawa-demo.mp4)
+
 ## Running
 
 ```powershell
@@ -216,9 +224,7 @@ cargo run --release --bin demo_video -- --smoke --out demo/smoke.ppm
 
 The generated demo is [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4) (2240×1596, 24 FPS): it exercises directory hover/selection, `Space` quick preview, `F2` inline rename, switching between compact multi-column and detailed list views, adding a new column, opening a REPL, defining a Scheme command and invoking it from a panel command bar, dragging a panel to another column, dragging a file into an empty column to open an editor, and the pointer/drag-line/key HUD overlay. The demo workspace is created under the relative `target/engawa-demo` directory and removed afterwards, so frames and screenshots contain only demo files and no user-specific paths.
 
-The script also writes a clean high-resolution screenshot (without the synthetic HUD/pointer overlay) to [`demo/engawa-screenshot.png`](demo/engawa-screenshot.png):
-
-![Engawa screenshot](demo/engawa-screenshot.png)
+The script also writes a clean high-resolution screenshot (without the synthetic HUD/pointer overlay) to [`demo/engawa-screenshot.png`](demo/engawa-screenshot.png); both are shown in [Screenshot & Demo](#screenshot--demo).
 
 ## Architecture
 
