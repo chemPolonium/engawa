@@ -91,7 +91,7 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "up cp mv rm ren bren mkdir touch ls paste view fset close",
+            "directory" => "up cp mv rm ren bren wdir mkdir touch ls paste view fset close",
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
@@ -949,6 +949,7 @@ impl Workspace {
                                 | "up cp mv rm ren bren mkdir touch ls paste view"
                                 | "up cp mv rm ren bren mkdir touch ls paste view close"
                                 | "up cp mv rm ren bren mkdir touch ls paste view fset close"
+                                | "up cp mv rm ren bren wdir mkdir touch ls paste view fset close"
                         )
                     {
                         command_text = Panel::default_command_text("directory").to_string();
@@ -1100,6 +1101,11 @@ impl Workspace {
             for panel in &mut column.panels {
                 panel.command.clear_composition();
                 match &mut panel.content {
+                    PanelContent::Directory(dir) => {
+                        if let Some(edit) = &mut dir.edit {
+                            edit.buffer.clear_composition();
+                        }
+                    }
                     PanelContent::Editor(ed) => ed.buffer.clear_composition(),
                     PanelContent::Repl(repl) => repl.input.clear_composition(),
                     _ => {}

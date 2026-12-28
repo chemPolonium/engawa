@@ -301,6 +301,7 @@ enum ConfirmPurpose {
     },
     BatchRename {
         pairs: Vec<(PathBuf, PathBuf)>,
+        panel: Option<PanelId>,
     },
     CloseApp,
 }
@@ -1271,6 +1272,34 @@ impl EngawaApp {
     }
 
     fn execute_action(&mut self, name: &str, context: &InvocationContext) -> Result<(), String> {
+        if matches!(
+            name,
+            "ls" | "up"
+                | "open"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "ren"
+                | "bren"
+                | "mkdir"
+                | "touch"
+                | "hidden"
+                | "sort"
+                | "view"
+                | "filter"
+                | "clear"
+                | "paste"
+        ) && let Some(pid) = Self::context_panel_id(context)
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| match &panel.content {
+                    PanelContent::Directory(dir) => dir.is_editing(),
+                    _ => false,
+                })
+        {
+            return Err("commit or cancel WDired edit first".into());
+        }
         match name {
             "ls" => {
                 let pid = self.directory_context_panel(context)?;
@@ -1472,11 +1501,42 @@ impl EngawaApp {
                 );
             }
             "save" => {
-                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
+                if let Some(pid) = Self::context_panel_id(context)
+                    && self.workspace.panel(pid).is_some_and(|panel| {
+                        matches!(&panel.content, PanelContent::Directory(dir) if dir.is_editing())
+                    })
+                {
+                    self.commit_wdir_edit(pid)?;
+                } else if let Some(fs_pid) = self.fileset_panel_for_action(context) {
                     self.open_export_fileset_prompt(fs_pid)?;
                 } else {
                     let pid = self.editor_context_panel(context)?;
                     self.save_editor_panel(pid)?;
+                }
+            }
+            "wdir" => {
+                let pid = self.directory_context_panel(context)?;
+                let editing = self
+                    .workspace
+                    .panel(pid)
+                    .is_some_and(|panel| match &panel.content {
+                        PanelContent::Directory(dir) => dir.is_editing(),
+                        _ => false,
+                    });
+                if editing {
+                    self.commit_wdir_edit(pid)?;
+                } else {
+                    let result = if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Directory(dir) = &mut panel.content
+                    {
+                        dir.begin_wdir_edit()
+                    } else {
+                        Err("directory panel no longer exists".into())
+                    };
+                    result?;
+                    self.workspace.focus_panel = Some(pid);
+                    self.workspace.focus_command = None;
+                    self.set_status("WDired: edit file names; Enter/Ctrl+S commit; Esc cancel");
                 }
             }
             "add" => {
@@ -1879,6 +1939,54 @@ impl EngawaApp {
             column,
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         ))
+    }
+
+    fn open_rename_confirm(&mut self, pairs: Vec<(PathBuf, PathBuf)>, panel: Option<PanelId>) {
+        let mut message = String::new();
+        for (index, (source, target)) in pairs.iter().take(3).enumerate() {
+            if index > 0 {
+                message.push('\n');
+            }
+            let source_name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let target_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            message.push_str(&format!("{source_name} -> {target_name}"));
+        }
+        if pairs.len() > 3 {
+            message.push_str(&format!("\n… and {} more file(s)", pairs.len() - 3));
+        }
+        self.modal = Some(Modal::Confirm {
+            title: format!("Confirm batch rename ({} file(s))", pairs.len()),
+            message,
+            purpose: ConfirmPurpose::BatchRename { pairs, panel },
+            allow_skip: false,
+        });
+    }
+
+    fn commit_wdir_edit(&mut self, pid: PanelId) -> Result<(), String> {
+        let Some(panel) = self.workspace.panel(pid) else {
+            return Err("directory panel no longer exists".into());
+        };
+        let PanelContent::Directory(dir) = &panel.content else {
+            return Err("not a directory panel".into());
+        };
+        let pairs = dir.wdir_rename_plan()?;
+        if pairs.is_empty() {
+            if let Some(panel) = self.workspace.panel_mut(pid)
+                && let PanelContent::Directory(dir) = &mut panel.content
+            {
+                dir.cancel_wdir_edit();
+            }
+            self.set_status("No file name changes");
+            return Ok(());
+        }
+        self.open_rename_confirm(pairs, Some(pid));
+        Ok(())
     }
 
     fn open_prompt(&mut self, title: &str, initial: &str, purpose: PromptPurpose) {
@@ -2356,30 +2464,7 @@ impl EngawaApp {
             PromptPurpose::BatchRename { paths } => {
                 match build_batch_rename_pairs(&paths, &value) {
                     Ok(pairs) => {
-                        let mut message = String::new();
-                        for (index, (source, target)) in pairs.iter().take(3).enumerate() {
-                            if index > 0 {
-                                message.push('\n');
-                            }
-                            let source_name = source
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            let target_name = target
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            message.push_str(&format!("{source_name} -> {target_name}"));
-                        }
-                        if pairs.len() > 3 {
-                            message.push_str(&format!("\n… and {} more file(s)", pairs.len() - 3));
-                        }
-                        self.modal = Some(Modal::Confirm {
-                            title: format!("Confirm batch rename ({} file(s))", pairs.len()),
-                            message,
-                            purpose: ConfirmPurpose::BatchRename { pairs },
-                            allow_skip: false,
-                        });
+                        self.open_rename_confirm(pairs, None);
                         Ok(())
                     }
                     Err(err) => Err(err),
@@ -2677,8 +2762,14 @@ impl EngawaApp {
             ConfirmPurpose::CloseColumn { column } => {
                 self.workspace.remove_column(column);
             }
-            ConfirmPurpose::BatchRename { pairs } => match apply_batch_rename(&pairs) {
+            ConfirmPurpose::BatchRename { pairs, panel } => match apply_batch_rename(&pairs) {
                 Ok(()) => {
+                    if let Some(pid) = panel
+                        && let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Directory(dir) = &mut panel.content
+                    {
+                        dir.cancel_wdir_edit();
+                    }
                     self.workspace.refresh_directories();
                     self.workspace.remap_file_set_paths(&pairs);
                     self.set_status(format!("Renamed {} file(s)", pairs.len()));
@@ -2706,7 +2797,7 @@ impl EngawaApp {
             .workspace
             .panel(pid)
             .and_then(|panel| match &panel.content {
-                PanelContent::Directory(dir) => Some(dir.selected_paths()),
+                PanelContent::Directory(dir) if !dir.is_editing() => Some(dir.selected_paths()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -2778,6 +2869,17 @@ impl EngawaApp {
         };
         let selected = if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
+                PanelContent::Directory(dir) => {
+                    if let Some(edit) = &mut dir.edit {
+                        if cut {
+                            edit.buffer.cut_selection()
+                        } else {
+                            edit.buffer.copy_selection()
+                        }
+                    } else {
+                        None
+                    }
+                }
                 PanelContent::Editor(ed) => {
                     if cut {
                         ed.buffer.cut_selection()
@@ -3372,9 +3474,8 @@ impl EngawaApp {
             && !key.alt
             && key.is_ctrl('l')
             && let Some(pid) = self.workspace.focus_panel
-            && matches!(
-                self.workspace.panel(pid).map(|p| &p.content),
-                Some(PanelContent::Directory(_))
+            && self.workspace.panel(pid).is_some_and(
+                |panel| matches!(&panel.content, PanelContent::Directory(dir) if !dir.is_editing()),
             )
         {
             self.open_path_prompt(pid);
@@ -3440,9 +3541,8 @@ impl EngawaApp {
             && !key.alt
             && key.is_ctrl('v')
             && let Some(pid) = self.workspace.focus_panel
-            && matches!(
-                self.workspace.panel(pid).map(|p| &p.content),
-                Some(PanelContent::Directory(_))
+            && self.workspace.panel(pid).is_some_and(
+                |panel| matches!(&panel.content, PanelContent::Directory(dir) if !dir.is_editing()),
             )
             && self.file_clipboard.is_some()
         {
@@ -3487,7 +3587,12 @@ impl EngawaApp {
         if self.handle_repl_completion_key(key) {
             return;
         }
-        if key.key == Key::Tab && !key.ctrl && !key.alt {
+        let directory_editing = self.workspace.focus_panel.is_some_and(|pid| {
+            self.workspace.panel(pid).is_some_and(
+                |panel| matches!(&panel.content, PanelContent::Directory(dir) if dir.is_editing()),
+            )
+        });
+        if key.key == Key::Tab && !key.ctrl && !key.alt && !directory_editing {
             self.cycle_focus_panel(key.shift);
             return;
         }
@@ -3506,51 +3611,69 @@ impl EngawaApp {
         let mut preview_cursor = false;
         let mut repl_completion_update: Option<bool> = None;
         let mut close_repl_completion = false;
+        let mut cancel_dir_edit = false;
+        let mut commit_dir_edit = false;
 
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
-                PanelContent::Directory(dir) => match key.key {
-                    Key::Left if key.alt => {
-                        if dir.go_back() {
-                            status_update = Some(format!("Directory: {}", dir.path.display()));
+                PanelContent::Directory(dir) => {
+                    if let Some(edit) = dir.edit.as_mut() {
+                        match key.key {
+                            Key::Esc if !key.ctrl && !key.alt => cancel_dir_edit = true,
+                            Key::Enter if !key.ctrl && !key.alt => commit_dir_edit = true,
+                            _ => {
+                                edit.buffer.handle_key(key, ctx.ticks());
+                            }
+                        }
+                    } else {
+                        match key.key {
+                            Key::Left if key.alt => {
+                                if dir.go_back() {
+                                    status_update =
+                                        Some(format!("Directory: {}", dir.path.display()));
+                                }
+                            }
+                            Key::Right if key.alt => {
+                                if dir.go_forward() {
+                                    status_update =
+                                        Some(format!("Directory: {}", dir.path.display()));
+                                }
+                            }
+                            Key::Up => dir.move_cursor_rows(-1, key.shift),
+                            Key::Down => dir.move_cursor_rows(1, key.shift),
+                            Key::Left => dir.move_cursor(-1, key.shift),
+                            Key::Right => dir.move_cursor(1, key.shift),
+                            Key::PageUp => {
+                                dir.move_cursor_rows(-(content_height as i32), key.shift)
+                            }
+                            Key::PageDown => dir.move_cursor_rows(content_height as i32, key.shift),
+                            Key::Home => dir.move_cursor(-(dir.cursor as i32), key.shift),
+                            Key::End => {
+                                let max = dir.entries.len().saturating_sub(1) as i32;
+                                dir.move_cursor(max, key.shift);
+                            }
+                            Key::Char('/') if !key.ctrl && !key.alt => filter_prompt = true,
+                            Key::Char(' ') if !key.ctrl && !key.alt => preview_cursor = true,
+                            Key::Char(' ') if key.ctrl => dir.toggle_cursor(),
+                            Key::Char(ch) if !key.ctrl && !key.alt => {
+                                dir.type_ahead(ch, ctx.ticks());
+                            }
+                            Key::Enter => open_dir = true,
+                            Key::Backspace => parent_dir = true,
+                            Key::Esc => dir.clear_selection(),
+                            Key::Delete => {
+                                status_update =
+                                    Some("Use the `rm` command to delete selected files".into());
+                            }
+                            Key::F(2) => rename_cursor = true,
+                            Key::F(5) => {
+                                dir.refresh();
+                                status_update = Some("Directory refreshed".into());
+                            }
+                            _ => {}
                         }
                     }
-                    Key::Right if key.alt => {
-                        if dir.go_forward() {
-                            status_update = Some(format!("Directory: {}", dir.path.display()));
-                        }
-                    }
-                    Key::Up => dir.move_cursor_rows(-1, key.shift),
-                    Key::Down => dir.move_cursor_rows(1, key.shift),
-                    Key::Left => dir.move_cursor(-1, key.shift),
-                    Key::Right => dir.move_cursor(1, key.shift),
-                    Key::PageUp => dir.move_cursor_rows(-(content_height as i32), key.shift),
-                    Key::PageDown => dir.move_cursor_rows(content_height as i32, key.shift),
-                    Key::Home => dir.move_cursor(-(dir.cursor as i32), key.shift),
-                    Key::End => {
-                        let max = dir.entries.len().saturating_sub(1) as i32;
-                        dir.move_cursor(max, key.shift);
-                    }
-                    Key::Char('/') if !key.ctrl && !key.alt => filter_prompt = true,
-                    Key::Char(' ') if !key.ctrl && !key.alt => preview_cursor = true,
-                    Key::Char(' ') if key.ctrl => dir.toggle_cursor(),
-                    Key::Char(ch) if !key.ctrl && !key.alt => {
-                        dir.type_ahead(ch, ctx.ticks());
-                    }
-                    Key::Enter => open_dir = true,
-                    Key::Backspace => parent_dir = true,
-                    Key::Esc => dir.clear_selection(),
-                    Key::Delete => {
-                        status_update =
-                            Some("Use the `rm` command to delete selected files".into());
-                    }
-                    Key::F(2) => rename_cursor = true,
-                    Key::F(5) => {
-                        dir.refresh();
-                        status_update = Some("Directory refreshed".into());
-                    }
-                    _ => {}
-                },
+                }
                 PanelContent::Editor(ed) => {
                     let before = ed.buffer.text().to_string();
                     if ed.buffer.handle_key(key, ctx.ticks()) && ed.buffer.text() != before {
@@ -3661,6 +3784,17 @@ impl EngawaApp {
         }
         if let Some(msg) = status_update {
             self.set_status(msg);
+        }
+        if cancel_dir_edit {
+            if let Some(panel) = self.workspace.panel_mut(pid)
+                && let PanelContent::Directory(dir) = &mut panel.content
+            {
+                dir.cancel_wdir_edit();
+            }
+            self.set_status("WDired edit cancelled");
+        }
+        if commit_dir_edit && let Err(err) = self.commit_wdir_edit(pid) {
+            self.set_error(err);
         }
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
@@ -4258,6 +4392,13 @@ impl EngawaApp {
         };
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
+                PanelContent::Directory(dir) => {
+                    if let Some(edit) = &mut dir.edit
+                        && let Some(text) = text
+                    {
+                        edit.buffer.set_composition(text);
+                    }
+                }
                 PanelContent::Editor(ed) => {
                     if let Some(text) = text {
                         ed.buffer.set_composition(text);
@@ -4327,6 +4468,9 @@ impl EngawaApp {
         let PanelContent::Directory(dir) = &panel.content else {
             return None;
         };
+        if dir.is_editing() {
+            return None;
+        }
         match dir.buffer.hotspot_at(x, y) {
             Some(HotspotAction::DirectoryPath(path)) => Some((geom.id, path)),
             _ => None,
@@ -4344,6 +4488,9 @@ impl EngawaApp {
         let PanelContent::Directory(dir) = &panel.content else {
             return None;
         };
+        if dir.is_editing() {
+            return None;
+        }
         match dir.buffer.hotspot_at(x, y) {
             Some(HotspotAction::DirectoryRow(row)) => Some((geom.id, row)),
             _ => None,
@@ -4459,7 +4606,13 @@ impl EngawaApp {
             && let Some(panel) = self.workspace.panel(geom.id)
         {
             let hotspot = match &panel.content {
-                PanelContent::Directory(dir) => dir.buffer.hotspot_at(m.x, m.y),
+                PanelContent::Directory(dir) => {
+                    if dir.is_editing() {
+                        None
+                    } else {
+                        dir.buffer.hotspot_at(m.x, m.y)
+                    }
+                }
                 PanelContent::Editor(ed) => ed.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Tasks(tasks) => tasks.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Search(search) => search.buffer.hotspot_at(m.x, m.y),
@@ -4496,6 +4649,7 @@ impl EngawaApp {
                 return;
             }
             let editable = match &panel.content {
+                PanelContent::Directory(dir) => dir.is_editing() && m.y > geom.content.y,
                 PanelContent::Editor(_) => true,
                 PanelContent::Repl(repl) => {
                     let input_top = geom
@@ -4520,7 +4674,11 @@ impl EngawaApp {
         if let Some(panel) = self.workspace.panel_mut(geom.id) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => {
-                    dir.buffer.scroll_by(delta);
+                    if let Some(edit) = &mut dir.edit {
+                        edit.buffer.scroll_by(delta);
+                    } else {
+                        dir.buffer.scroll_by(delta);
+                    }
                 }
                 PanelContent::Editor(ed) => {
                     ed.buffer.scroll_by(delta);
@@ -4895,7 +5053,11 @@ impl EngawaApp {
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => {
-                    if left_button
+                    if let Some(edit) = dir.edit.as_mut() {
+                        if left_button && m.y > geom.content.y {
+                            edit.buffer.handle_mouse_edit(m, ctx.ticks());
+                        }
+                    } else if left_button
                         && let Some(HotspotAction::IpcRegion { command }) =
                             dir.buffer.hotspot_at(m.x, m.y)
                     {
@@ -5492,6 +5654,11 @@ impl EngawaApp {
         let mut handled_repl = false;
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
+                PanelContent::Directory(dir) => {
+                    if let Some(edit) = &mut dir.edit {
+                        edit.buffer.paste_text(&text);
+                    }
+                }
                 PanelContent::Editor(ed) => {
                     ed.buffer.paste_text(&text);
                 }
@@ -6380,16 +6547,52 @@ impl App for EngawaApp {
                 // Panel content.
                 match &mut panel.content {
                     PanelContent::Directory(dir) => {
-                        let scrollbar = u16::from(panel_geom.content.w > 4);
-                        dir.set_view_width(panel_geom.content.w.saturating_sub(scrollbar));
-                        dir.buffer.render(
-                            view,
-                            panel_geom.content,
-                            &p,
-                            p.panel,
-                            focused,
-                            self.ticks,
-                        );
+                        let content = panel_geom.content;
+                        if dir.edit.is_none() {
+                            let scrollbar = u16::from(content.w > 4);
+                            dir.set_view_width(content.w.saturating_sub(scrollbar));
+                        }
+                        if let Some(edit) = dir.edit.as_mut() {
+                            if content.h > 0 {
+                                let header = Rect::new(content.x, content.y, content.w, 1);
+                                let header_bg = if focused { p.header } else { p.panel_alt };
+                                let label = format!(
+                                    "WDired {} · {} file(s) · Enter/Ctrl+S commit · Esc cancel",
+                                    dir.path.display(),
+                                    edit.originals.len()
+                                );
+                                let mut header_view = view.region(header);
+                                header_view.fill_style(
+                                    Rect::new(0, 0, header.w, 1),
+                                    Style::new().fg(p.accent).bg(header_bg),
+                                );
+                                header_view.print(
+                                    0,
+                                    0,
+                                    &label,
+                                    Style::new().fg(p.accent).bg(header_bg).bold(),
+                                );
+                            }
+                            if content.h > 1 {
+                                let edit_rect = Rect::new(
+                                    content.x,
+                                    content.y.saturating_add(1),
+                                    content.w,
+                                    content.h.saturating_sub(1),
+                                );
+                                edit.buffer.render(
+                                    view,
+                                    edit_rect,
+                                    &p,
+                                    p.input,
+                                    focused && self.modal.is_none(),
+                                    self.ticks,
+                                );
+                            }
+                        } else {
+                            dir.buffer
+                                .render(view, content, &p, p.panel, focused, self.ticks);
+                        }
                     }
                     PanelContent::Editor(ed) => {
                         ed.buffer.render(
@@ -6712,7 +6915,7 @@ mod tests {
         ] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
-                "directory" => "up cp mv rm ren bren mkdir touch ls paste view fset close",
+                "directory" => "up cp mv rm ren bren wdir mkdir touch ls paste view fset close",
                 "editor" => "save close",
                 "repl" => "stop clear close",
                 "tasks" => "clear close",
@@ -7321,6 +7524,121 @@ mod tests {
             PanelContent::FileSet(set) => assert!(set.is_empty()),
             _ => panic!("expected file set"),
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn wdir_edit_commits_through_confirmation_and_esc_cancels() {
+        let base = temp_base("wdir");
+        let a = base.join("a.txt");
+        let b = base.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        let context = app.workspace.context_for_panel(pid).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("wdir", &context).unwrap();
+        {
+            let Some(crate::workspace::Panel {
+                content: PanelContent::Directory(dir),
+                ..
+            }) = app.workspace.panel_mut(pid)
+            else {
+                panic!("directory panel missing");
+            };
+            assert!(dir.is_editing());
+            let edit = dir.edit.as_mut().unwrap();
+            assert_eq!(edit.buffer.text(), "a.txt\nb.txt");
+            edit.buffer.set_text("photo_1.txt\nphoto_2.txt");
+        }
+        // No filesystem change while editing.
+        assert!(a.exists() && b.exists());
+        let mut screen = Buffer::new(120, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let rendered: String = (0..34)
+            .map(|y| (0..120).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("WDired"), "{rendered}");
+        assert!(rendered.contains("photo_1.txt"), "{rendered}");
+        app.execute_action("save", &context).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                purpose: ConfirmPurpose::BatchRename { .. },
+                ..
+            })
+        ));
+        app.submit_confirm(&mut ctx, false);
+        assert!(base.join("photo_1.txt").exists());
+        assert!(base.join("photo_2.txt").exists());
+        assert!(!a.exists() && !b.exists());
+        match &app.workspace.panel(pid).unwrap().content {
+            PanelContent::Directory(dir) => assert!(!dir.is_editing()),
+            _ => panic!("directory panel missing"),
+        }
+
+        // Esc cancels edits without touching the filesystem.
+        let context = app.workspace.context_for_panel(pid).unwrap();
+        app.execute_action("wdir", &context).unwrap();
+        {
+            let Some(crate::workspace::Panel {
+                content: PanelContent::Directory(dir),
+                ..
+            }) = app.workspace.panel_mut(pid)
+            else {
+                panic!("directory panel missing");
+            };
+            dir.edit
+                .as_mut()
+                .unwrap()
+                .buffer
+                .set_text("cancelled_1.txt\ncancelled_2.txt");
+        }
+        app.handle_key(
+            &mut ctx,
+            KeyEvent {
+                key: Key::Esc,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+        );
+        match &app.workspace.panel(pid).unwrap().content {
+            PanelContent::Directory(dir) => assert!(!dir.is_editing()),
+            _ => panic!("directory panel missing"),
+        }
+        assert!(base.join("photo_1.txt").exists());
+        assert!(base.join("photo_2.txt").exists());
+        assert!(!base.join("cancelled_1.txt").exists());
+
+        // Conflicting names stay in edit mode and report an error.
+        app.execute_action("wdir", &context).unwrap();
+        {
+            let Some(crate::workspace::Panel {
+                content: PanelContent::Directory(dir),
+                ..
+            }) = app.workspace.panel_mut(pid)
+            else {
+                panic!("directory panel missing");
+            };
+            dir.edit
+                .as_mut()
+                .unwrap()
+                .buffer
+                .set_text("same.txt\nsame.txt");
+        }
+        let err = app.execute_action("save", &context).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(matches!(
+            &app.workspace.panel(pid).unwrap().content,
+            PanelContent::Directory(dir) if dir.is_editing()
+        ));
         std::fs::remove_dir_all(base).unwrap();
     }
 

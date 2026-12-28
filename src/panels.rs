@@ -155,6 +155,13 @@ fn compact_grid_columns(name_widths: &[usize], width: usize) -> (usize, Vec<usiz
     (1, vec![max_name])
 }
 
+pub struct DirectoryEdit {
+    /// Paths in editable-line order. Unchanged lines still occupy their slot,
+    /// so the line count must match the editable buffer.
+    pub originals: Vec<PathBuf>,
+    pub buffer: LogicalBuffer,
+}
+
 pub struct DirectoryPanel {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -178,6 +185,7 @@ pub struct DirectoryPanel {
     loading: bool,
     pending_load: Option<Receiver<Result<Vec<DirEntry>, String>>>,
     repaint: Option<RepaintHandle>,
+    pub edit: Option<DirectoryEdit>,
     pub buffer: LogicalBuffer,
 }
 
@@ -210,6 +218,7 @@ impl DirectoryPanel {
             loading,
             pending_load: None,
             repaint: None,
+            edit: None,
             buffer,
         };
         panel.rebuild_buffer();
@@ -329,7 +338,73 @@ impl DirectoryPanel {
     }
 
     pub fn refresh(&mut self) {
+        if self.edit.is_some() {
+            return;
+        }
         self.reload_for_view_change();
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// Start WDired-style editable file list mode. The filesystem is untouched
+    /// until the caller commits the returned edit buffer.
+    pub fn begin_wdir_edit(&mut self) -> Result<(), String> {
+        if self.edit.is_some() {
+            return Ok(());
+        }
+        if self.loading {
+            return Err("directory is still loading".into());
+        }
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.entries.is_empty() {
+            return Err("directory is empty".into());
+        }
+        let originals: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let names = self
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cursor_offset: usize = self
+            .entries
+            .iter()
+            .take(self.cursor.min(self.entries.len()))
+            .map(|entry| entry.name.chars().count() + 1)
+            .sum();
+        let mut buffer = LogicalBuffer::editable(false);
+        buffer.set_show_scrollbar(true);
+        buffer.set_wrap(false);
+        buffer.set_text(&names);
+        buffer.set_cursor(cursor_offset.min(names.chars().count()));
+        self.edit = Some(DirectoryEdit { originals, buffer });
+        Ok(())
+    }
+
+    pub fn cancel_wdir_edit(&mut self) {
+        self.edit = None;
+    }
+
+    /// Build the rename plan from the edited buffer text without touching the
+    /// filesystem. Returns an empty vector when nothing changed.
+    pub fn wdir_rename_plan(&self) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let Some(edit) = &self.edit else {
+            return Ok(Vec::new());
+        };
+        let text = edit.buffer.text();
+        let new_names: Vec<String> = text
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r').to_string())
+            .collect();
+        build_exact_rename_plan(&edit.originals, &new_names)
     }
 
     pub fn persistence_state(&self) -> String {
@@ -496,6 +571,7 @@ impl DirectoryPanel {
         if path == self.path {
             return;
         }
+        self.edit = None;
         if record_history {
             self.history_back.push(self.path.clone());
             if self.history_back.len() > 64 {
@@ -1678,6 +1754,59 @@ pub fn normalize_file_set_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Build an exact rename plan from edited names (WDired). Same-count names
+/// map one-to-one in order; conflicts and duplicate targets are rejected before
+/// any filesystem change. Returns only entries whose name actually changes.
+pub fn build_exact_rename_plan(
+    originals: &[PathBuf],
+    new_names: &[String],
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if originals.len() != new_names.len() {
+        return Err(format!(
+            "file count changed: expected {}, found {} line(s)",
+            originals.len(),
+            new_names.len()
+        ));
+    }
+    let mut targets = Vec::with_capacity(originals.len());
+    let mut seen_targets = BTreeSet::new();
+    for (path, name) in originals.iter().zip(new_names.iter()) {
+        if name.is_empty() {
+            return Err("file name cannot be empty".into());
+        }
+        if name.contains('/') || name.contains('\\') {
+            return Err(format!(
+                "file name cannot contain path separators: {name:?}"
+            ));
+        }
+        if name == "." || name == ".." {
+            return Err(format!("invalid file name: {name:?}"));
+        }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let target = parent.join(name);
+        if !seen_targets.insert(target.clone()) {
+            return Err(format!("duplicate target name: {name}"));
+        }
+        targets.push((path.clone(), target));
+    }
+    let moved_sources: BTreeSet<PathBuf> = targets
+        .iter()
+        .filter(|(src, target)| src != target)
+        .map(|(src, _)| src.clone())
+        .collect();
+    let mut pairs = Vec::new();
+    for (source, target) in targets {
+        if source == target {
+            continue;
+        }
+        if target.exists() && !moved_sources.contains(&target) {
+            return Err(format!("destination already exists: {}", target.display()));
+        }
+        pairs.push((source, target));
+    }
+    Ok(pairs)
+}
+
 /// Build old -> new paths for batch rename. Supported placeholders:
 /// `{n}` (1-based index), `{name}` (stem), `{ext}` (extension with dot),
 /// `{old}` (old full file name).
@@ -2340,6 +2469,79 @@ mod tests {
         panel.clear();
         assert!(panel.is_empty());
         assert!(panel.buffer.text().contains("0 files"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_rename_plan_and_wdir_edit_validate_before_touching_disk() {
+        let dir = temp_dir("wdir-plan");
+        let a = dir.join("a_one.txt");
+        let b = dir.join("b_two.txt");
+        let c = dir.join("c_existing.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::write(&c, b"c").unwrap();
+
+        // Swapping two names is allowed because both sources are moved.
+        let swap = build_exact_rename_plan(
+            &[a.clone(), b.clone()],
+            &["b_two.txt".into(), "a_one.txt".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            swap,
+            vec![
+                (a.clone(), dir.join("b_two.txt")),
+                (b.clone(), dir.join("a_one.txt"))
+            ]
+        );
+        // Renaming onto an unrelated existing file is rejected.
+        assert!(
+            build_exact_rename_plan(
+                &[a.clone(), b.clone()],
+                &["a_one.txt".into(), "c_existing.txt".into()]
+            )
+            .is_err()
+        );
+        // Duplicate targets, path separators, invalid names, and count changes fail.
+        assert!(
+            build_exact_rename_plan(
+                &[a.clone(), b.clone()],
+                &["same.txt".into(), "same.txt".into()]
+            )
+            .is_err()
+        );
+        assert!(build_exact_rename_plan(std::slice::from_ref(&a), &["sub/a.txt".into()]).is_err());
+        assert!(build_exact_rename_plan(std::slice::from_ref(&a), &["..".into()]).is_err());
+        assert!(build_exact_rename_plan(std::slice::from_ref(&a), &[]).is_err());
+
+        let mut panel = DirectoryPanel::open(dir.clone());
+        panel.begin_wdir_edit().unwrap();
+        assert!(panel.is_editing());
+        assert_eq!(
+            panel.edit.as_ref().unwrap().originals,
+            vec![a.clone(), b.clone(), c.clone()]
+        );
+        // Edit the buffer only: disk files stay untouched until commit.
+        panel
+            .edit
+            .as_mut()
+            .unwrap()
+            .buffer
+            .set_text("a_renamed.txt\nb_two.txt\nc_existing.txt");
+        assert!(a.exists());
+        let plan = panel.wdir_rename_plan().unwrap();
+        assert_eq!(plan, vec![(a.clone(), dir.join("a_renamed.txt"))]);
+        panel
+            .edit
+            .as_mut()
+            .unwrap()
+            .buffer
+            .set_text("b_two.txt\nb_two.txt\nc_existing.txt");
+        assert!(panel.wdir_rename_plan().is_err());
+        panel.cancel_wdir_edit();
+        assert!(!panel.is_editing());
+        assert!(a.exists() && b.exists() && c.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

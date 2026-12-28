@@ -44,6 +44,7 @@ cargo run --release
   - Invocations always carry an explicit execution context (global / column / panel / REPL); Scheme can query it with `(context)`, producing strings such as `panel:<column>:<panel>:<kind>:<path>`.
 - **Automatic text wrapping**: column menus, panel titles/command bars, directory paths and file lists, the editor, REPL input/output, task, search, and output panels all wrap to the available width. When REPL input wraps, the input area grows upward automatically.
 - **Directory view**: directory panels default to a detail-free multi-column mode similar to Linux `ls`, displaying only file names. Each column width is computed from the longest name in that column, and the layout tries the maximum number of columns that fit, so one long name only widens its own column. Ordering is row-major (keeping the Anvil style: Up/Down move by whole rows, Left/Right move by cells). Use the `view` command to switch between the multi-column mode and a detailed list with type/size/modification time. Dotfiles starting with `.` are shown by default; `hidden` toggles them. View mode, sort order, and the dotfile toggle persist with the layout. Directory contents are read on a background thread and show `(loading...)` while loading, so the UI is not blocked. Hover highlighting, Shift range selection, alphanumeric type-ahead jump, and Enter/double-click opening are all supported in multi-column mode.
+- **WDired editable file list**: in a directory panel, `wdir` turns the file list itself into an editable multiline buffer (one file name per line) without touching the filesystem. The panel header shows `WDired <path> · N file(s) · Enter/Ctrl+S commit · Esc cancel`. Edit file names or extensions in place (with normal text editing, selection, undo, copy/paste, IME, and mouse support). `Enter` / `Ctrl+S` / `wdir` builds an exact one-to-one rename plan, validates line count, empty/invalid names, duplicate targets and existing-destination conflicts, then opens the batch-rename confirmation preview; `Esc` discards the edit and restores browsing. Swaps and rename chains are applied with the same conflict-safe two-phase rename as `bren`, and File Set paths are remapped on success.
 - **File Set (`+Files`)**: a special character-buffer panel listing arbitrary paths from any location (not limited to one parent directory). Its default command bar is `add cp mv rm ren export hash clear close`.
   - Drag selected files from any directory panel and drop them anywhere on a File Set panel to add them without copying or moving; duplicate paths are ignored. Dropping OS files onto a focused File Set panel also adds them.
   - Click a path, or move with `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` and press `Enter`, to open the file or navigate to the directory.
@@ -92,6 +93,9 @@ cargo run --release
 | Directory panel drag and drop | Drop on directory content/breadcrumb: left move, right copy, both link; drop on a File Set panel to add paths; drop on panel title, column title/empty column, global bar, or middle-drag: open at the target |
 | File Set panel `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` | Move the path cursor |
 | File Set panel click path / `Enter` | Open the selected file or directory |
+| Directory WDired `Enter` / `Ctrl+S` / `wdir` | Build the rename plan, validate conflicts, and show the preview confirmation |
+| Directory WDired `Esc` | Cancel editing without changing the filesystem |
+| Directory WDired text keys | Edit file names in place (`Ctrl+Z`/`Ctrl+Y`, `Ctrl+A`, `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, IME, mouse selection) |
 | `Ctrl+V` | Paste text (delivered by Canvat as `Event::Paste`); when a directory panel is focused, paste the internal file clipboard (cut entries move) |
 | `Ctrl+Z` / `Ctrl+Y` | Editor undo / redo |
 | Directory panel `Up`/`Down`/`Left`/`Right`/`PageUp`/`PageDown`/`Home`/`End` | Move the cursor by grid row/column |
@@ -119,7 +123,7 @@ Command names are kept short to fit narrow columns. Defaults:
 
 - Global: `col run hash cmp`
 - Column: `dir fset edit repl tasks find term colleft colright close`
-- Directory panel: `up cp mv rm ren bren mkdir touch ls paste view fset close`
+- Directory panel: `up cp mv rm ren bren wdir mkdir touch ls paste view fset close`
 - File Set panel: `add cp mv rm ren export hash clear close`
 - Editor panel: `save close`
 - REPL panel: `stop clear close`
@@ -140,7 +144,8 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `ren` | Rename one selected directory entry, or batch-rename all File Set paths using a template |
 | `mkdir` | Create a directory |
 | `touch` | Create a file and open it in an editor |
-| `save` | Save the editor panel (untitled buffers prompt for a path); in a File Set context, export the set |
+| `save` | Save the editor panel (untitled buffers prompt for a path); commit a WDired directory edit; in a File Set context, export the set |
+| `wdir` | Enter WDired editable file-list mode in a directory panel; while editing, build and preview the rename plan |
 | `hidden` | Toggle visibility of dotfiles starting with `.` (shown by default) |
 | `sort` | Cycle sorting by name / size / time |
 | `view` | Toggle between the detail-free multi-column directory view and the detailed list |
@@ -163,7 +168,7 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `colleft` / `colright` | Move the current column one position left/right |
 | `term` | Open a terminal protocol panel in the current column (Windows ConPTY; runs the command in Scheme variable `term-command` with title from `term-title`) |
 
-`cp`/`mv` default to another directory panel's path when one exists. Existing destination files open an overwrite confirmation offering overwrite all, skip existing files (skip each existing file and continue copying the rest), or cancel. `rm` shows a confirmation dialog first; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. A File Set can gather paths from multiple directories, convert search results with `fset`, export/import a `.fset` text list, and run `cp`/`mv`/`rm`/`ren`/`hash` over all members; its paths are persisted with the workspace layout and remapped after batch rename. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
+`cp`/`mv` default to another directory panel's path when one exists. Existing destination files open an overwrite confirmation offering overwrite all, skip existing files (skip each existing file and continue copying the rest), or cancel. `rm` shows a confirmation dialog first; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. WDired (`wdir`) edits the directory list itself as a multiline buffer and only builds the rename plan on commit (`Enter` / `Ctrl+S` / `wdir`); validation catches changed line counts, empty names, path separators, duplicate targets, and existing-destination conflicts before the preview confirmation, while `Esc` discards the edit. A File Set can gather paths from multiple directories, convert search results with `fset`, export/import a `.fset` text list, and run `cp`/`mv`/`rm`/`ren`/`hash` over all members; its paths are persisted with the workspace layout and remapped after batch rename. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
 
 ## Shared Scheme Kernel
 
@@ -174,7 +179,7 @@ The whole workspace uses a single Steel (R7RS Scheme) engine running on a dedica
 Zero-argument built-ins that act on the current invocation context (using the same public API as user-defined commands):
 
 ```
-ls up open cp mv rm ren bren mkdir touch save close
+ls up open cp mv rm ren bren wdir mkdir touch save close
 col dir edit repl tasks find fset add export hidden sort view filter clear stop
 hash cmp paste run term colleft colright
 ```
@@ -302,6 +307,7 @@ Tests run headlessly and off-screen: layout/command/buffer/task/filesystem/searc
 - The IPC/plugin boundary is currently in-process request/response types and an event queue, with no named-pipe/local-socket transport or dynamic host loading.
 - Search panel results and task list state do not persist with the workspace layout; output panel text and File Set panel paths are saved with the layout, and very large external command output can make the state file large.
 - File Sets are flat path lists with no glob syntax inside `add` (use Scheme `(list-files ...)` plus `filter` for predicates); copy/move/delete tasks change the filesystem asynchronously and do not automatically prune entries that become missing (missing paths are shown in the error color), while batch rename does remap set paths.
+- WDired currently edits file names and extensions in place within the same directory; changing permissions or moving entries to another path is not implemented yet, and the editable line count is fixed (add/remove files with normal directory commands instead).
 - Directories are read in one background pass; very large directories show `(loading...)` until the first load completes and cannot browse partial contents during that time.
 - Internal directory-panel drop supports left-move, right-copy, and both-link; Explorer drag-in currently only copies. Use file-clipboard cut+paste or `mv`/`paste` for moves.
 - The terminal protocol backend currently implements only Windows ConPTY; Unix pseudo-terminals are not wired up yet. The VT emulator covers the common subset needed by CLI/TUI tools but does not yet support terminal text selection, OSC 52 clipboard, sixel/Kitty graphics protocols.

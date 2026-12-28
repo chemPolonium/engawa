@@ -392,6 +392,7 @@ fn register_builtins(
     action!("mv");
     action!("rm");
     action!("ren");
+    action!("wdir");
     action!("mkdir");
     action!("touch");
     action!("save");
@@ -841,6 +842,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "mv",
     "rm",
     "ren",
+    "wdir",
     "mkdir",
     "touch",
     "save",
