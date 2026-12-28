@@ -3,13 +3,11 @@
 //! Usage:
 //!   cargo run --release --bin demo_video -- [--out demo/engawa-demo.mp4] [--fps 24]
 //!       [--font-height 32] [--crf 13] [--screenshot demo/engawa-screenshot.png]
-//!       [--webp demo/engawa-demo.webp]
 //!
 //! The demo drives the real `EngawaApp` event loop without a window, renders
 //! each frame through Canvat's off-screen renderer, overlays a mouse/keyboard
 //! HUD, and pipes raw RGBA frames to `ffmpeg`. It also saves a clean PNG
-//! screenshot of the final three-column state and a web-friendly animated WebP
-//! that GitHub renders inline as an image in README files.
+//! screenshot of the final three-column state.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -25,7 +23,6 @@ use engawa::workspace::{CommandTarget, PanelContent};
 
 fn main() -> Result<(), String> {
     let mut out = PathBuf::from("demo/engawa-demo.mp4");
-    let mut webp = PathBuf::from("demo/engawa-demo.webp");
     let mut screenshot = PathBuf::from("demo/engawa-screenshot.png");
     let mut fps = 24u32;
     let mut font_height = 32i32;
@@ -44,12 +41,6 @@ fn main() -> Result<(), String> {
                 screenshot = PathBuf::from(
                     args.next()
                         .ok_or_else(|| "--screenshot requires a path".to_string())?,
-                );
-            }
-            "--webp" => {
-                webp = PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| "--webp requires a path".to_string())?,
                 );
             }
             "--fps" => {
@@ -448,48 +439,8 @@ fn main() -> Result<(), String> {
     if !status.success() {
         return Err(format!("ffmpeg exited with {status}"));
     }
-    write_webp(&out, &webp)?;
     let _ = std::fs::remove_dir_all(&base);
-    println!(
-        "wrote {}, {}, and {}",
-        out.display(),
-        webp.display(),
-        screenshot.display()
-    );
-    Ok(())
-}
-
-/// Encode a GitHub-friendly animated WebP from the MP4. GitHub renders WebP
-/// images inline in READMEs, while a relative MP4 link cannot autoplay.
-fn write_webp(source: &Path, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(source)
-        .args([
-            "-vf",
-            "fps=15,scale=1600:-1:flags=lanczos",
-            "-c:v",
-            "libwebp_anim",
-            "-loop",
-            "0",
-            "-q:v",
-            "80",
-            "-preset",
-            "picture",
-        ])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| format!("run ffmpeg for WebP: {err}"))?;
-    if !status.success() {
-        return Err(format!("ffmpeg WebP exited with {status}"));
-    }
+    println!("wrote {} and {}", out.display(), screenshot.display());
     Ok(())
 }
 
