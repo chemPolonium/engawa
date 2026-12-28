@@ -5710,6 +5710,10 @@ impl EngawaApp {
         &mut self.workspace
     }
 
+    pub fn is_command_defined(&self, name: &str) -> bool {
+        self.defined.contains(name)
+    }
+
     pub fn snapshot_json(&self) -> String {
         let mut out = String::new();
         out.push('{');

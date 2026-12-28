@@ -180,6 +180,10 @@ impl HeadlessSession {
         self.app.status_text()
     }
 
+    pub fn pointer_cell(&self) -> (u16, u16) {
+        self.pointer_cell
+    }
+
     pub fn set_hud(&mut self, label: impl Into<String>) {
         self.hud_label = label.into();
     }

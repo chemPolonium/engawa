@@ -212,7 +212,7 @@ cargo run --release --bin demo_video -- --out demo/engawa-demo.mp4 --fps 24
 cargo run --release --bin demo_video -- --smoke --out demo/smoke.ppm
 ```
 
-The generated demo is [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4): it exercises directory hover/selection, `Space` quick preview, `F2` inline rename, dragging a file into an empty column to open an editor, and the pointer/drag-line/key HUD overlay.
+The generated demo is [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4): it exercises directory hover/selection, `Space` quick preview, `F2` inline rename, switching between compact multi-column and detailed list views, adding a new column, opening a REPL, defining a Scheme command and invoking it from a panel command bar, dragging a panel to another column, dragging a file into an empty column to open an editor, and the pointer/drag-line/key HUD overlay.
 
 ## Architecture
 
