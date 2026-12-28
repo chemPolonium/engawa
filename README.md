@@ -10,7 +10,9 @@ Engawa is also an Acme-inspired programmable file manager prototype written in R
 
 ## Screenshot & Demo
 
+<div>
 <video src="https://github.com/user-attachments/assets/964f37e5-1e9d-47e4-94a1-0c63434e412e" width="300" />
+</div>
 
 ![Engawa screenshot](demo/engawa-screenshot.png)
 
