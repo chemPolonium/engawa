@@ -2,14 +2,16 @@
 //!
 //! Usage:
 //!   cargo run --release --bin demo_video -- [--out demo/engawa-demo.mp4] [--fps 24]
+//!       [--font-height 32] [--crf 13] [--screenshot demo/engawa-screenshot.png]
 //!
 //! The demo drives the real `EngawaApp` event loop without a window, renders
 //! each frame through Canvat's off-screen renderer, overlays a mouse/keyboard
-//! HUD, and pipes raw RGBA frames to `ffmpeg`.
+//! HUD, and pipes raw RGBA frames to `ffmpeg`. It also saves a clean PNG
+//! screenshot of the final three-column state.
 
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -21,7 +23,10 @@ use engawa::workspace::{CommandTarget, PanelContent};
 
 fn main() -> Result<(), String> {
     let mut out = PathBuf::from("demo/engawa-demo.mp4");
+    let mut screenshot = PathBuf::from("demo/engawa-screenshot.png");
     let mut fps = 24u32;
+    let mut font_height = 32i32;
+    let mut crf = 13u32;
     let mut smoke = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -32,6 +37,12 @@ fn main() -> Result<(), String> {
                         .ok_or_else(|| "--out requires a path".to_string())?,
                 );
             }
+            "--screenshot" => {
+                screenshot = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--screenshot requires a path".to_string())?,
+                );
+            }
             "--fps" => {
                 fps = args
                     .next()
@@ -39,12 +50,28 @@ fn main() -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --fps".to_string())?;
             }
+            "--font-height" => {
+                font_height = args
+                    .next()
+                    .ok_or_else(|| "--font-height requires a number".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --font-height".to_string())?;
+            }
+            "--crf" => {
+                crf = args
+                    .next()
+                    .ok_or_else(|| "--crf requires a number".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --crf".to_string())?;
+            }
             "--smoke" => smoke = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
-    let base = std::env::temp_dir().join("engawa-demo");
+    // Use a short work-relative demo directory so screenshots and frames never
+    // show any user-specific filesystem paths.
+    let base = PathBuf::from("target").join("engawa-demo");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("docs")).unwrap();
     std::fs::write(
@@ -63,6 +90,7 @@ fn main() -> Result<(), String> {
     let width = 140;
     let height = 38;
     let mut session = HeadlessSession::new(width, height, &base);
+    session.set_font_height(font_height);
     session.tick(1);
 
     if smoke {
@@ -117,7 +145,7 @@ fn main() -> Result<(), String> {
             "-preset",
             "veryfast",
             "-crf",
-            "22",
+            &crf.to_string(),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -391,6 +419,16 @@ fn main() -> Result<(), String> {
     )?;
     session.set_hud("Dropped on an empty column: opened here");
     render_frames(&mut session, &mut stdin, 26)?;
+
+    // Save a clean screenshot of the final three-column state (no HUD/pointer).
+    session.set_pointer_overlay(false);
+    session.set_hud("");
+    session.tick(1);
+    let screenshot_frame = session.render_frame()?;
+    write_frame(&mut stdin, &screenshot_frame)?;
+    write_png(&screenshot_frame, &screenshot)?;
+    session.set_pointer_overlay(true);
+
     session.set_hud("Headless demo complete");
     render_frames(&mut session, &mut stdin, 30)?;
 
@@ -402,7 +440,53 @@ fn main() -> Result<(), String> {
         return Err(format!("ffmpeg exited with {status}"));
     }
     let _ = std::fs::remove_dir_all(&base);
-    println!("wrote {}", out.display());
+    println!("wrote {} and {}", out.display(), screenshot.display());
+    Ok(())
+}
+
+fn write_png(frame: &HeadlessFrame, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let mut encoder = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{}x{}", frame.width, frame.height),
+            "-i",
+            "-",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|err| format!("spawn ffmpeg for screenshot: {err}"))?;
+    {
+        let mut stdin = encoder
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg screenshot stdin unavailable".to_string())?;
+        write_frame(&mut stdin, frame)?;
+    }
+    let status = encoder
+        .wait()
+        .map_err(|err| format!("wait ffmpeg for screenshot: {err}"))?;
+    if !status.success() {
+        return Err(format!("ffmpeg screenshot exited with {status}"));
+    }
     Ok(())
 }
 

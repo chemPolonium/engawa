@@ -131,6 +131,7 @@ pub struct HeadlessSession {
     drag_origin: Option<(u16, u16)>,
     click_flash: u8,
     hud_label: String,
+    show_pointer: bool,
 }
 
 impl HeadlessSession {
@@ -149,7 +150,20 @@ impl HeadlessSession {
             drag_origin: None,
             click_flash: 0,
             hud_label: String::new(),
+            show_pointer: true,
         }
+    }
+
+    /// Set the off-screen font height in pixels (16 by default). Increase it
+    /// for high-resolution frames/screenshots while keeping the same grid.
+    pub fn set_font_height(&mut self, font_height: i32) {
+        self.render_options.font_height = font_height.max(8);
+    }
+
+    /// Toggle the synthetic pointer/drag-line overlay (useful for clean
+    /// screenshots). The pointer overlay is enabled by default.
+    pub fn set_pointer_overlay(&mut self, visible: bool) {
+        self.show_pointer = visible;
     }
 
     pub fn app(&self) -> &EngawaApp {
@@ -319,7 +333,9 @@ impl HeadlessSession {
         let mut rgba = image.to_rgba();
         let cell_w = (width / u32::from(screen.width())).max(1);
         let cell_h = (height / u32::from(screen.height())).max(1);
-        self.draw_pointer(&mut rgba, width, height, cell_w, cell_h);
+        if self.show_pointer {
+            self.draw_pointer(&mut rgba, width, height, cell_w, cell_h);
+        }
         if self.click_flash > 0 {
             self.click_flash = self.click_flash.saturating_sub(1);
         }
