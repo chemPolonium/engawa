@@ -57,6 +57,7 @@ pub enum HostPayload {
     Term {
         command: String,
         title: Option<String>,
+        cwd: Option<String>,
         context: InvocationContext,
     },
     OpenPath {
@@ -422,6 +423,7 @@ fn register_builtins(
                 .request(HostPayload::Term {
                     command,
                     title,
+                    cwd: None,
                     context,
                 })
                 .map(|_| ())
@@ -449,6 +451,44 @@ fn register_builtins(
                     .request(HostPayload::Term {
                         command,
                         title,
+                        cwd: None,
+                        context,
+                    })
+                    .map(|_| ())
+            },
+        );
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "term-run-in",
+            move |command: String, title: String, cwd: String| -> Result<(), String> {
+                let command = command.trim().to_string();
+                if command.is_empty() {
+                    return Err("terminal command is empty".into());
+                }
+                let title = {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let cwd = {
+                    let trimmed = cwd.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let context = bridge.current_context();
+                bridge
+                    .request(HostPayload::Term {
+                        command,
+                        title,
+                        cwd,
                         context,
                     })
                     .map(|_| ())
@@ -775,6 +815,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "run",
     "term",
     "term-run",
+    "term-run-in",
     "colleft",
     "colright",
     "context",
@@ -1033,7 +1074,7 @@ mod tests {
             }
             Err("timed out waiting for eval".into())
         }
-        fn invoke_term(runtime: &SchemeRuntime) -> (String, Option<String>) {
+        fn invoke_term(runtime: &SchemeRuntime) -> (String, Option<String>, Option<String>) {
             assert!(runtime.invoke("term", InvocationContext::Global));
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut captured = None;
@@ -1042,10 +1083,15 @@ mod tests {
                     if let HostPayload::Term {
                         command: requested,
                         title: requested_title,
+                        cwd: requested_cwd,
                         ..
                     } = &request.payload
                     {
-                        captured = Some((requested.clone(), requested_title.clone()));
+                        captured = Some((
+                            requested.clone(),
+                            requested_title.clone(),
+                            requested_cwd.clone(),
+                        ));
                     }
                     let _ = request.reply.send(HostReply::Void);
                 }
@@ -1069,21 +1115,30 @@ mod tests {
             }
             captured.expect("term should request host terminal launch")
         }
-        fn eval_term_run(runtime: &SchemeRuntime, code: &str) -> (String, Option<String>) {
+        fn eval_term_run(
+            runtime: &SchemeRuntime,
+            code: &str,
+        ) -> (String, Option<String>, Option<String>) {
             assert!(runtime.eval(code, InvocationContext::Global));
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut captured = None;
             let mut done = false;
             while Instant::now() < deadline && !(captured.is_some() && done) {
                 for request in runtime.drain_host_requests() {
-                    if let HostPayload::Term { command, title, .. } = &request.payload {
-                        captured = Some((command.clone(), title.clone()));
+                    if let HostPayload::Term {
+                        command,
+                        title,
+                        cwd,
+                        ..
+                    } = &request.payload
+                    {
+                        captured = Some((command.clone(), title.clone(), cwd.clone()));
                     }
                     let _ = request.reply.send(HostReply::Void);
                 }
                 for event in runtime.drain_events() {
                     if let SchemeEvent::EvalDone { result, .. } = event {
-                        result.expect("term-run eval should succeed");
+                        result.expect("term eval should succeed");
                         done = true;
                     }
                 }
@@ -1102,7 +1157,11 @@ mod tests {
         wait_eval(&runtime).expect("define term-command");
         assert_eq!(
             invoke_term(&runtime),
-            ("pwsh-test-one".to_string(), Some("PowerShell".to_string()))
+            (
+                "pwsh-test-one".to_string(),
+                Some("PowerShell".to_string()),
+                None
+            )
         );
         assert!(runtime.eval(
             "(set! term-command \"wsl-test-two\")\n(set! term-title \"WSL\")",
@@ -1111,12 +1170,20 @@ mod tests {
         wait_eval(&runtime).expect("set! term-command");
         assert_eq!(
             invoke_term(&runtime),
-            ("wsl-test-two".to_string(), Some("WSL".to_string()))
+            ("wsl-test-two".to_string(), Some("WSL".to_string()), None)
         );
         // Arbitrary CLI tools can be launched with an explicit window title.
         assert_eq!(
             eval_term_run(&runtime, "(term-run \"lazygit\" \"Lazygit\")"),
-            ("lazygit".to_string(), Some("Lazygit".to_string()))
+            ("lazygit".to_string(), Some("Lazygit".to_string()), None)
+        );
+        assert_eq!(
+            eval_term_run(&runtime, "(term-run-in \"cargo\" \"Cargo\" \"C:/work\")",),
+            (
+                "cargo".to_string(),
+                Some("Cargo".to_string()),
+                Some("C:/work".to_string())
+            )
         );
     }
 

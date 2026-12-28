@@ -246,7 +246,7 @@ impl Default for EngawaApp {
 impl EngawaApp {
     pub fn new() -> Self {
         let start_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let workspace = Workspace::new(start_dir);
+        let workspace = Workspace::new_deferred(start_dir);
         let tasks = TaskManager::new();
         let scheme = SchemeRuntime::start();
         let mut repl_env = builtin_names();
@@ -420,6 +420,7 @@ impl EngawaApp {
     }
 
     fn process_background(&mut self, ctx: &mut Context) {
+        self.workspace.poll_directory_loads();
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
         for event in self.scheme.drain_events() {
@@ -590,8 +591,9 @@ impl EngawaApp {
             HostPayload::Term {
                 command,
                 title,
+                cwd,
                 context,
-            } => match self.open_terminal_panel(command, title, &context) {
+            } => match self.open_terminal_panel(command, title, cwd, &context) {
                 Ok(()) => HostReply::Void,
                 Err(err) => {
                     self.set_error(err.clone());
@@ -863,6 +865,7 @@ impl EngawaApp {
         &mut self,
         command: String,
         title: Option<String>,
+        cwd: Option<String>,
         context: &InvocationContext,
     ) -> Result<(), String> {
         let command = command.trim().to_string();
@@ -872,20 +875,31 @@ impl EngawaApp {
         let target = self
             .target_column_for_context(context)
             .ok_or_else(|| "no target column".to_string())?;
-        let cwd = match context {
-            InvocationContext::Panel {
-                path: Some(path), ..
-            } => {
-                let path = PathBuf::from(path);
-                if path.is_dir() {
-                    path
-                } else {
-                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| {
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                    })
-                }
+        let cwd = if let Some(cwd) = cwd {
+            let path = PathBuf::from(cwd);
+            if !path.is_dir() {
+                return Err(format!(
+                    "terminal cwd is not a directory: {}",
+                    path.display()
+                ));
             }
-            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            path
+        } else {
+            match context {
+                InvocationContext::Panel {
+                    path: Some(path), ..
+                } => {
+                    let path = PathBuf::from(path);
+                    if path.is_dir() {
+                        path
+                    } else {
+                        path.parent().map(Path::to_path_buf).unwrap_or_else(|| {
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                        })
+                    }
+                }
+                _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            }
         };
         let id = self
             .workspace
@@ -1388,7 +1402,7 @@ impl EngawaApp {
                 );
             }
             "term" => {
-                self.open_terminal_panel(default_shell_command(), None, context)?;
+                self.open_terminal_panel(default_shell_command(), None, None, context)?;
             }
             "colleft" | "colright" => {
                 let col = self
@@ -2536,6 +2550,9 @@ impl EngawaApp {
                         dir.move_cursor(max, key.shift);
                     }
                     Key::Char(' ') if !key.ctrl => dir.toggle_cursor(),
+                    Key::Char(ch) if !key.ctrl && !key.alt => {
+                        dir.type_ahead(ch, ctx.ticks);
+                    }
                     Key::Enter => open_dir = true,
                     Key::Backspace => parent_dir = true,
                     Key::Esc => dir.clear_selection(),
@@ -3244,6 +3261,23 @@ impl EngawaApp {
         }
     }
 
+    fn directory_entry_at(
+        &self,
+        layout: &WorkspaceLayout,
+        x: u16,
+        y: u16,
+    ) -> Option<(PanelId, usize)> {
+        let geom = layout.panel_at(x, y)?;
+        let panel = self.workspace.panel(geom.id)?;
+        let PanelContent::Directory(dir) = &panel.content else {
+            return None;
+        };
+        match dir.buffer.hotspot_at(x, y) {
+            Some(HotspotAction::DirectoryRow(row)) => Some((geom.id, row)),
+            _ => None,
+        }
+    }
+
     fn update_directory_path_hover(
         &mut self,
         layout: &WorkspaceLayout,
@@ -3267,11 +3301,35 @@ impl EngawaApp {
         }
     }
 
-    fn clear_directory_path_hover(&mut self) {
+    fn update_directory_entry_hover(
+        &mut self,
+        layout: &WorkspaceLayout,
+        hovered: Option<(PanelId, usize)>,
+    ) {
+        let ids: Vec<PanelId> = layout
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter().map(|panel| panel.id))
+            .collect();
+        for id in ids {
+            let next = match hovered {
+                Some((hovered_id, row)) if hovered_id == id => Some(row),
+                _ => None,
+            };
+            if let Some(panel) = self.workspace.panel_mut(id)
+                && let PanelContent::Directory(dir) = &mut panel.content
+            {
+                dir.set_hovered_entry(next);
+            }
+        }
+    }
+
+    fn clear_directory_hover(&mut self) {
         for column in &mut self.workspace.columns {
             for panel in &mut column.panels {
                 if let PanelContent::Directory(dir) = &mut panel.content {
                     dir.set_hovered_path(None);
+                    dir.set_hovered_entry(None);
                 }
             }
         }
@@ -3280,6 +3338,8 @@ impl EngawaApp {
     fn update_hover_cursor(&mut self, ctx: &mut Context, layout: &WorkspaceLayout, m: MouseEvent) {
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
+        let entry_hit = self.directory_entry_at(layout, m.x, m.y);
+        self.update_directory_entry_hover(layout, entry_hit);
         if layout.grip_at(m.x, m.y).is_some() {
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
@@ -3358,7 +3418,13 @@ impl EngawaApp {
             }
             let editable = match &panel.content {
                 PanelContent::Editor(_) => true,
-                PanelContent::Repl(_) => m.y == geom.content.bottom().saturating_sub(1),
+                PanelContent::Repl(repl) => {
+                    let input_top = geom
+                        .content
+                        .bottom()
+                        .saturating_sub(repl_input_height(&repl.input, geom.content));
+                    m.y >= input_top && m.y < geom.content.bottom()
+                }
                 PanelContent::Terminal(_) => true,
                 _ => false,
             };
@@ -3435,6 +3501,7 @@ impl EngawaApp {
     fn update_file_drag(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
+        self.update_directory_entry_hover(layout, None);
         let target = self.file_drop_target(layout, m);
         let count = self
             .file_drag
@@ -3467,7 +3534,7 @@ impl EngawaApp {
         let Some(drag) = self.file_drag.take() else {
             return;
         };
-        self.clear_directory_path_hover();
+        self.clear_directory_hover();
         if let Some((_, target)) = self.file_drop_target(layout, m) {
             match drag.gesture {
                 DragGesture::Left => self.request_transfer(drag.sources, target, true),
@@ -4567,16 +4634,17 @@ impl App for EngawaApp {
             let handle = ctx.repaint_handle();
             self.repaint = Some(handle.clone());
             self.scheme.set_repaint_handle(handle.clone());
-            self.tasks.set_repaint_handle(handle);
+            self.tasks.set_repaint_handle(handle.clone());
             self.initialized = true;
             if let Some(encoded) = ctx.state_value("layout").map(str::to_owned)
                 && let Some(data) = crate::workspace::hex_decode(&encoded)
                 && self
                     .workspace
-                    .restore_persistence_with(&data, self.repaint.clone())
+                    .restore_persistence_with(&data, Some(handle.clone()))
             {
                 self.last_saved_layout = Some(data);
             }
+            self.workspace.set_repaint_handle(handle);
             self.refresh_command_annotations();
         }
         self.process_background(ctx);
@@ -4596,7 +4664,7 @@ impl App for EngawaApp {
                 }
                 self.pending_file_drag = None;
                 self.file_drag = None;
-                self.clear_directory_path_hover();
+                self.clear_directory_hover();
                 self.apply_composition(None);
                 ctx.reset_cursor();
             }
@@ -5195,6 +5263,30 @@ mod tests {
         assert_eq!(after[0], before[0] + 4);
         assert_eq!(after[1], before[1] - 4);
         assert_eq!(app.workspace.panel_location(second), Some((0, 1)));
+    }
+
+    #[test]
+    fn compact_grid_enter_opens_selected_directory() {
+        let base = temp_base("compact-enter");
+        let inner = base.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(base.join("file.txt"), b"x").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        if let Some(panel) = app.workspace.panel_mut(pid)
+            && let PanelContent::Directory(dir) = &mut panel.content
+        {
+            dir.click_row(0, false, false);
+            assert_eq!(dir.cursor_entry().unwrap().name, "inner");
+        }
+        app.open_directory_cursor(pid).unwrap();
+        if let Some(panel) = app.workspace.panel(pid)
+            && let PanelContent::Directory(dir) = &panel.content
+        {
+            assert_eq!(dir.path, inner);
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -135,6 +135,7 @@ pub struct Workspace {
     pub focus_panel: Option<PanelId>,
     pub focus_command: Option<CommandTarget>,
     pub active_column: Option<ColumnId>,
+    repaint: Option<RepaintHandle>,
 }
 
 #[derive(Clone)]
@@ -197,7 +198,16 @@ impl Workspace {
 
 impl Workspace {
     pub fn new(start_dir: impl AsRef<Path>) -> Self {
-        let start_dir = start_dir.as_ref().to_path_buf();
+        Self::build(start_dir.as_ref().to_path_buf(), false)
+    }
+
+    /// Build the initial workspace with directory panels deferred until a
+    /// repaint handle is attached and a background directory read can start.
+    pub fn new_deferred(start_dir: impl AsRef<Path>) -> Self {
+        Self::build(start_dir.as_ref().to_path_buf(), true)
+    }
+
+    fn build(start_dir: PathBuf, deferred: bool) -> Self {
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
         global_command.set_text("col run hash cmp");
@@ -209,11 +219,16 @@ impl Workspace {
             focus_panel: None,
             focus_command: None,
             active_column: None,
+            repaint: None,
         };
         // Acme-style initial layout: left column opens the current directory,
         // right column is empty and waits for the user to open content.
         let left = workspace.make_column();
-        let dir = DirectoryPanel::open(start_dir);
+        let dir = if deferred {
+            DirectoryPanel::open_deferred(start_dir)
+        } else {
+            DirectoryPanel::open(start_dir)
+        };
         let panel_id = workspace.push_panel_into(left, PanelContent::Directory(dir), 20);
         let right = workspace.make_column();
         workspace.global_command.set_cursor(0);
@@ -221,6 +236,30 @@ impl Workspace {
         workspace.active_column = Some(left);
         let _ = right;
         workspace
+    }
+
+    pub fn set_repaint_handle(&mut self, handle: RepaintHandle) {
+        self.repaint = Some(handle.clone());
+        for column in &mut self.columns {
+            for panel in &mut column.panels {
+                if let PanelContent::Directory(dir) = &mut panel.content {
+                    dir.ensure_load_started(Some(handle.clone()));
+                }
+            }
+        }
+    }
+
+    /// Poll background directory reads; returns true when any panel changed.
+    pub fn poll_directory_loads(&mut self) -> bool {
+        let mut changed = false;
+        for column in &mut self.columns {
+            for panel in &mut column.panels {
+                if let PanelContent::Directory(dir) = &mut panel.content {
+                    changed |= dir.poll_load();
+                }
+            }
+        }
+        changed
     }
 
     fn make_column(&mut self) -> ColumnId {
@@ -358,7 +397,13 @@ impl Workspace {
     }
 
     pub fn add_directory_panel(&mut self, column: Option<ColumnId>, path: PathBuf) -> PanelId {
-        self.add_panel(column, PanelContent::Directory(DirectoryPanel::open(path)))
+        self.add_panel(
+            column,
+            PanelContent::Directory(DirectoryPanel::open_with_repaint(
+                path,
+                self.repaint.clone(),
+            )),
+        )
     }
 
     pub fn add_editor_panel(
@@ -753,9 +798,11 @@ impl Workspace {
             ));
             for panel in &column.panels {
                 let (first, second, third) = match &panel.content {
-                    PanelContent::Directory(dir) => {
-                        (dir.path.display().to_string(), String::new(), String::new())
-                    }
+                    PanelContent::Directory(dir) => (
+                        dir.path.display().to_string(),
+                        String::new(),
+                        dir.persistence_state(),
+                    ),
                     PanelContent::Editor(ed) => match &ed.path {
                         Some(path) => (path.display().to_string(), String::new(), String::new()),
                         None => (String::new(), ed.buffer.text().to_string(), String::new()),
@@ -866,7 +913,12 @@ impl Workspace {
                         .and_then(|s| hex_decode(s))
                         .unwrap_or_default();
                     let content = match kind {
-                        "directory" => PanelContent::Directory(DirectoryPanel::open(&first)),
+                        "directory" => {
+                            let mut dir =
+                                DirectoryPanel::open_with_repaint(&first, repaint.clone());
+                            dir.apply_persistence_state(&third);
+                            PanelContent::Directory(dir)
+                        }
                         "editor" => {
                             if first.is_empty() {
                                 let mut editor = EditorPanel::new_untitled();
@@ -1134,6 +1186,12 @@ mod tests {
         {
             editor.buffer.insert_text("draft text");
         }
+        let dir_panel = workspace.columns[1].panels[0].id;
+        if let Some(panel) = workspace.panel_mut(dir_panel)
+            && let PanelContent::Directory(dir) = &mut panel.content
+        {
+            dir.apply_persistence_state("detailed:size:0");
+        }
         let serialized = workspace.serialize_persistence();
         let encoded = hex_encode(&serialized);
         let decoded = hex_decode(&encoded).unwrap();
@@ -1148,6 +1206,9 @@ mod tests {
             restored.columns[1].panels[0].content,
             PanelContent::Directory(_)
         ));
+        if let PanelContent::Directory(dir) = &restored.columns[1].panels[0].content {
+            assert_eq!(dir.persistence_state(), "detailed:size:0");
+        }
         match &restored.columns[1].panels[1].content {
             PanelContent::Output(out) => {
                 assert_eq!(out.title, "note");

@@ -15,7 +15,7 @@ cargo run --release
 - 窗口/任务栏图标在构建时由 `build.rs` 调用 Windows SDK 的 `rc.exe` 将 `Engawa.ico`
   编译为资源并链接进 exe，运行时通过 `WindowConfig::icon_resource(1)` 加载；不再依赖
   可执行文件旁边的 `.ico` 文件。
-- 依赖本地同级的 Canvat 源码（`../canvat`）以及纯 Rust 的 R7RS Scheme 实现
+- 依赖固定到 git rev 的 Canvat 源码以及纯 Rust 的 R7RS Scheme 实现
   `steel-core` 0.8.3。
 
 ## 界面与交互
@@ -38,9 +38,12 @@ cargo run --release
 - **文本自动折行**：列菜单、面板标题/命令栏、目录路径与文件列表、编辑器、REPL
   输入/输出、任务、搜索和输出面板都按可用宽度折行；REPL 输入折行时输入区自动向上扩展。
 - **目录视图**：目录面板默认采用类似 Linux `ls` 的无详细信息多列模式，只显示文件名；
-  每列宽度按该列自身最长文件名计算，并尝试能放下的最大列数，单个长文件名只加宽所在列。
+  每列宽度按该列自身最长文件名计算，并尝试能放下的最大列数，单个长文件名只加宽所在列；
+  排列顺序为行优先（保持 Anvil 风格，上下键按整行移动，左右键按单元格移动）。
   用 `view` 命令可在多列模式和带类型/大小/时间的详细列表之间切换。以 `.` 开头的
-  点文件默认显示，可用 `hidden` 命令切换隐藏/显示。
+  点文件默认显示，可用 `hidden` 命令切换隐藏/显示；视图模式、排序和点文件开关随布局
+  持久化。目录内容在后台线程读取，加载时显示 `(loading...)`，不会阻塞 UI；悬停高亮、
+  Shift 范围选择、数字/字母 type-ahead 跳转和回车/双击打开均在多列模式下支持。
 - **面板拖动方块**：每个面板右上角的 `█`。左键拖动：
   - 同列内越过其他面板中点时重新排序；
   - 拖到其他列时按落点插入到该列；
@@ -76,7 +79,7 @@ cargo run --release
   和面板标题分别保存在共享 Scheme 变量 `term-command` / `term-title` 中，可在 REPL 或
   `~/.engawa/init.scm` 里 `(define term-command "pwsh -NoLogo")`、
   `(define term-title "PowerShell")` 重新定义；任意命令行工具可用
-  `(term-run "lazygit" "Lazygit")` 直接打开带自定义标题的终端面板。`term-command`
+  `(term-run "lazygit" "Lazygit")` 或 `(term-run-in "cargo" "Cargo" "路径")` 直接打开带自定义标题和工作目录的终端面板。`term-command`
   初始值优先取环境变量 `ENGAWA_TERM`，否则 Windows 为 `%COMSPEC% /K`（通常 `cmd.exe`）、
   Unix 为 `$SHELL`。
   内建 VT/ANSI 模拟器支持光标移动、擦除、SGR 颜色、滚动区域、回滚缓冲、备用屏幕、
@@ -192,6 +195,7 @@ hash cmp paste run term colleft colright
 
 ```scheme
 (term-run "lazygit" "Lazygit") ; 打开任意命令行工具并设置终端面板标题（标题可留空）
+(term-run-in "cargo" "Cargo" "C:/path/to/repo") ; 同上，并指定工作目录
 (context)                      ; 当前执行上下文描述字符串
 (notify "message")             ; 设置状态栏消息
 (open-path "relative/or/abs")  ; 在上下文中打开目录或文本文件
@@ -223,7 +227,8 @@ hash cmp paste run term colleft colright
 `~/.engawa/init.scm` 如果存在，会在启动时于共享运行环境中求值一次。例如可在其中
 `(define term-command "pwsh -NoLogo")`、`(define term-title "PowerShell")` 设置默认终端
 及其标题；在 REPL 中重新 `define` / `set!` 这些变量后，之后调用 `term` 会立即使用新值。
-也可在 REPL 或命令中调用 `(term-run "命令" "窗口标题")` 启动任意命令行工具。
+也可在 REPL 或命令中调用 `(term-run "命令" "窗口标题")` 启动任意命令行工具，
+或用 `(term-run-in "命令" "窗口标题" "工作目录")` 指定工作目录。
 
 ## 架构说明
 
@@ -283,12 +288,12 @@ UI 绘制测试使用 `canvat::Buffer` 离屏渲染，不需要打开真实窗�
   不会覆盖已存在的路径。
 - IPC/插件边界目前是进程内请求/响应类型与事件队列，未附带命名管道/本地套接字传输或动态加载宿主。
 - 搜索面板结果与任务列表状态不随工作空间布局持久化；输出面板文本会随布局保存，过大的外部命令输出可能让状态文件变长。
-- 目录面板一次同步读取整个目录；超大目录首次列目录可能短暂停顿。
+- 目录在后台线程一次性读取完整列表，超大目录首次加载完成前显示 `(loading...)`，期间无法浏览该项部分内容。
 - 目录面板内部拖放支持左键移动、右键复制、双键创建链接；Explorer 拖入当前只做复制，移动请使用文件剪贴板剪切+粘贴或 `mv`/`paste`。
 - 终端协议后端目前仅实现 Windows ConPTY；Unix 伪终端尚未接入。VT 模拟器覆盖常见
   CLI/TUI 所需子集，尚未支持终端文本选区、OSC 52 剪贴板、六宫格/Kitty 图形协议。
 - 终端面板采用网格原生渲染而非 `LogicalBuffer`；其进程在关闭面板时终止，布局恢复会
   重新启动记录的终端命令。
-- 依赖本地同级 Canvat 路径；发布前可改为固定 git rev 或 crates.io 版本。
+- 依赖 Canvat 固定到 git rev `d34c23c4f408c2ea4f7c68332f9c9635efacd852`；更新时需显式更改 rev。
 - 体积主要来自 `steel-core` Scheme 编译器/VM/数值库与内嵌 prelude；`canvat` 仅约
   200 KiB 代码。当前接受默认 release 配置形成的大约 8 MB 体积，不额外定制体积优化。

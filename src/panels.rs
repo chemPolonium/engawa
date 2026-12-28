@@ -4,9 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-use canvat::{Style, Theme, text_width};
+use canvat::{RepaintHandle, Style, Theme, text_width};
 
 use crate::buffer::{
     BufferHotspot, BufferSpan, Decoration, HotspotAction, LogicalBuffer, TaskHotspot,
@@ -167,16 +168,21 @@ pub struct DirectoryPanel {
     pub view: DirectoryView,
     pub path_segments: Vec<PathSegment>,
     hovered_path: Option<PathBuf>,
+    hovered_entry: Option<usize>,
+    type_ahead: String,
+    type_ahead_tick: u64,
     view_width: u16,
     grid_cols: usize,
+    loading: bool,
+    pending_load: Option<Receiver<Result<Vec<DirEntry>, String>>>,
+    repaint: Option<RepaintHandle>,
     pub buffer: LogicalBuffer,
 }
 
 const DIRECTORY_HEADER_LINES: usize = 1;
 
 impl DirectoryPanel {
-    pub fn open(path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref().to_path_buf();
+    fn empty(path: PathBuf, loading: bool) -> Self {
         let mut buffer = LogicalBuffer::readonly();
         buffer.set_wrap(true);
         let mut panel = Self {
@@ -192,12 +198,167 @@ impl DirectoryPanel {
             view: DirectoryView::Compact,
             path_segments: Vec::new(),
             hovered_path: None,
+            hovered_entry: None,
+            type_ahead: String::new(),
+            type_ahead_tick: 0,
             view_width: 0,
             grid_cols: 1,
+            loading,
+            pending_load: None,
+            repaint: None,
             buffer,
         };
-        panel.reload();
+        panel.rebuild_buffer();
         panel
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let mut panel = Self::empty(path.as_ref().to_path_buf(), false);
+        panel.reload_sync();
+        panel
+    }
+
+    /// Create a panel whose directory is not read yet; call
+    /// `ensure_load_started` once a repaint handle is available.
+    pub fn open_deferred(path: impl AsRef<Path>) -> Self {
+        Self::empty(path.as_ref().to_path_buf(), true)
+    }
+
+    /// Synchronous when no repaint handle is available (tests/offline), async
+    /// in the running application.
+    pub fn open_with_repaint(path: impl AsRef<Path>, repaint: Option<RepaintHandle>) -> Self {
+        match repaint {
+            Some(handle) => {
+                let mut panel = Self::empty(path.as_ref().to_path_buf(), true);
+                panel.start_async_load(Some(handle));
+                panel
+            }
+            None => Self::open(path),
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn ensure_load_started(&mut self, repaint: Option<RepaintHandle>) {
+        if self.loading && self.pending_load.is_none() {
+            self.start_async_load(repaint);
+        }
+    }
+
+    pub fn start_async_load(&mut self, repaint: Option<RepaintHandle>) {
+        if let Some(handle) = repaint {
+            self.repaint = Some(handle);
+        }
+        let handle = self.repaint.clone();
+        self.loading = true;
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.pending_load = Some(rx);
+        let path = self.path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("engawa-dir-load".into())
+            .spawn(move || {
+                let result = fs_ops::read_directory(&path).map_err(|err| err.to_string());
+                let _ = tx.send(result);
+                if let Some(handle) = handle {
+                    handle.request_repaint();
+                }
+            });
+        if spawned.is_err() {
+            self.pending_load = None;
+            self.reload_sync();
+        } else if self.entries.is_empty() {
+            self.rebuild_buffer();
+        }
+    }
+
+    pub fn poll_load(&mut self) -> bool {
+        let Some(rx) = self.pending_load.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.apply_load_result(result);
+                true
+            }
+            Err(TryRecvError::Empty) => {
+                self.pending_load = Some(rx);
+                false
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.apply_load_result(Err("directory load failed".into()));
+                true
+            }
+        }
+    }
+
+    fn apply_load_result(&mut self, result: Result<Vec<DirEntry>, String>) {
+        self.loading = false;
+        match result {
+            Ok(entries) => {
+                self.entries = entries;
+                self.error = None;
+            }
+            Err(err) => {
+                self.entries.clear();
+                self.error = Some(err);
+            }
+        }
+        self.apply_view();
+    }
+
+    fn reload_sync(&mut self) {
+        self.pending_load = None;
+        self.loading = false;
+        let result = fs_ops::read_directory(&self.path).map_err(|err| err.to_string());
+        self.apply_load_result(result);
+    }
+
+    fn reload_for_view_change(&mut self) {
+        if self.repaint.is_some() {
+            self.start_async_load(None);
+        } else {
+            self.reload_sync();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.reload_for_view_change();
+    }
+
+    pub fn persistence_state(&self) -> String {
+        let view = match self.view {
+            DirectoryView::Compact => "compact",
+            DirectoryView::Detailed => "detailed",
+        };
+        format!(
+            "{view}:{}:{}",
+            self.sort.label(),
+            u8::from(self.show_hidden)
+        )
+    }
+
+    pub fn apply_persistence_state(&mut self, state: &str) {
+        let mut parts = state.split(':');
+        match parts.next() {
+            Some("detailed") => self.view = DirectoryView::Detailed,
+            Some("compact") => self.view = DirectoryView::Compact,
+            _ => {}
+        }
+        match parts.next() {
+            Some("size") => self.sort = SortKey::Size,
+            Some("time") | Some("modified") => self.sort = SortKey::Modified,
+            Some("name") => self.sort = SortKey::Name,
+            _ => {}
+        }
+        match parts.next() {
+            Some("0") | Some("false") => self.show_hidden = false,
+            Some("1") | Some("true") => self.show_hidden = true,
+            _ => {}
+        }
+        self.apply_view();
     }
 
     pub fn set_hovered_path(&mut self, path: Option<PathBuf>) {
@@ -205,6 +366,46 @@ impl DirectoryPanel {
             self.hovered_path = path;
             self.rebuild_buffer();
         }
+    }
+
+    pub fn set_hovered_entry(&mut self, entry: Option<usize>) {
+        let entry = entry
+            .filter(|index| self.view == DirectoryView::Compact && *index < self.entries.len());
+        if self.hovered_entry != entry {
+            self.hovered_entry = entry;
+            self.rebuild_buffer();
+        }
+    }
+
+    pub fn type_ahead(&mut self, ch: char, tick: u64) -> bool {
+        if !ch.is_control() {
+            let fresh =
+                self.type_ahead.is_empty() || tick.saturating_sub(self.type_ahead_tick) > 120;
+            if fresh {
+                self.type_ahead.clear();
+            }
+            self.type_ahead_tick = tick;
+            self.type_ahead.extend(ch.to_lowercase());
+            if self.entries.is_empty() {
+                return true;
+            }
+            let prefix = self.type_ahead.clone();
+            let len = self.entries.len();
+            let start_offset = usize::from(!fresh);
+            for offset in start_offset..len + start_offset {
+                let index = (self.cursor + offset) % len;
+                if self.entries[index].name.to_lowercase().starts_with(&prefix) {
+                    self.cursor = index;
+                    self.selected.clear();
+                    self.selected.insert(index);
+                    self.anchor = Some(index);
+                    self.rebuild_buffer();
+                    return true;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Update the wrapping width used to lay out compact columns; rebuilds
@@ -233,21 +434,8 @@ impl DirectoryPanel {
         self.view.label()
     }
 
-    pub fn reload(&mut self) {
-        match fs_ops::read_directory(&self.path) {
-            Ok(entries) => {
-                self.entries = entries;
-                self.error = None;
-            }
-            Err(err) => {
-                self.entries.clear();
-                self.error = Some(err.to_string());
-            }
-        }
-        self.apply_view();
-    }
-
     fn apply_view(&mut self) {
+        self.hovered_entry = None;
         let filter = self.filter.to_lowercase();
         self.entries.retain(|entry| {
             if !self.show_hidden && entry.name.starts_with('.') {
@@ -286,7 +474,15 @@ impl DirectoryPanel {
         self.filter.clear();
         self.error = None;
         self.hovered_path = None;
-        self.reload();
+        self.hovered_entry = None;
+        self.type_ahead.clear();
+        if self.repaint.is_some() {
+            self.entries.clear();
+            self.pending_load = None;
+            self.start_async_load(None);
+        } else {
+            self.reload_sync();
+        }
         self.buffer.set_view_row(0);
     }
 
@@ -301,18 +497,14 @@ impl DirectoryPanel {
         false
     }
 
-    pub fn refresh(&mut self) {
-        self.reload();
-    }
-
     pub fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
-        self.reload();
+        self.reload_for_view_change();
     }
 
     pub fn set_sort(&mut self, sort: SortKey) {
         self.sort = sort;
-        self.reload();
+        self.reload_for_view_change();
     }
 
     pub fn set_filter(&mut self, filter: String) {
@@ -322,7 +514,7 @@ impl DirectoryPanel {
 
     pub fn clear_filter(&mut self) {
         self.filter.clear();
-        self.apply_view();
+        self.reload_for_view_change();
     }
 
     pub fn rebuild_buffer(&mut self) {
@@ -372,6 +564,16 @@ impl DirectoryPanel {
                 Style::new().fg(p.error).bold(),
             ));
             spans.push(BufferSpan::new(msg_start, end, Style::new().fg(p.error)));
+        } else if self.loading && self.entries.is_empty() {
+            let start = text.chars().count();
+            let msg = "(loading...)";
+            text.push_str(msg);
+            let end = text.chars().count();
+            spans.push(BufferSpan::new(
+                start,
+                end,
+                Style::new().fg(p.muted).italic(),
+            ));
         } else if self.entries.is_empty() {
             let msg = if self.filter.is_empty() {
                 "(empty directory)"
@@ -401,6 +603,7 @@ impl DirectoryPanel {
                     let is_last = slot + 1 == chunk.len();
                     let selected = self.selected.contains(&idx);
                     let cursor = self.cursor == idx;
+                    let hovered = self.hovered_entry == Some(idx);
                     let name_start = text.chars().count();
                     text.push_str(&entry.name);
                     let name_end = text.chars().count();
@@ -413,6 +616,8 @@ impl DirectoryPanel {
                         Style::new().fg(p.strong).bg(p.selection_row)
                     } else if cursor {
                         Style::new().fg(p.strong).bg(p.panel_alt)
+                    } else if hovered {
+                        Style::new().fg(p.strong).bg(p.accent_bg)
                     } else {
                         base_style
                     };
@@ -442,6 +647,12 @@ impl DirectoryPanel {
                                 pad_start,
                                 pad_end,
                                 Style::new().fg(p.strong).bg(p.panel_alt),
+                            ));
+                        } else if hovered {
+                            spans.push(BufferSpan::new(
+                                pad_start,
+                                pad_end,
+                                Style::new().fg(p.strong).bg(p.accent_bg),
                             ));
                         }
                         hotspots.push(BufferHotspot::new(
@@ -565,6 +776,7 @@ impl DirectoryPanel {
         if row >= self.entries.len() {
             return;
         }
+        self.type_ahead.clear();
         if shift && let Some(anchor) = self.anchor {
             let (lo, hi) = if anchor <= row {
                 (anchor, row)
@@ -600,6 +812,7 @@ impl DirectoryPanel {
         if self.entries.is_empty() {
             return;
         }
+        self.type_ahead.clear();
         let next = (self.cursor as i64 + i64::from(delta)).clamp(0, self.entries.len() as i64 - 1)
             as usize;
         if extend {
@@ -634,6 +847,7 @@ impl DirectoryPanel {
         if self.cursor >= self.entries.len() {
             return;
         }
+        self.type_ahead.clear();
         if !self.selected.remove(&self.cursor) {
             self.selected.insert(self.cursor);
         }
@@ -647,6 +861,7 @@ impl DirectoryPanel {
     }
 
     pub fn clear_selection(&mut self) {
+        self.type_ahead.clear();
         self.selected.clear();
         self.anchor = None;
         self.rebuild_buffer();
@@ -1469,12 +1684,120 @@ mod tests {
         assert!(line2.contains("c.txt"), "{line2:?}");
         assert!(line2.contains("d.txt"), "{line2:?}");
         assert!(!panel.buffer.text().contains("<DIR>"));
+        // Compact cells map each grid column to its own directory row.
+        let theme = canvat::Theme::orange();
+        let path_rows = (dir.display().to_string().chars().count() as u16).div_ceil(20);
+        let entry_y = path_rows;
+        let mut screen = canvat::Buffer::new(20, entry_y + 2);
+        let mut view = screen.view();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, 20, entry_y + 2),
+            &theme.palette,
+            theme.palette.panel,
+            true,
+            0,
+        );
+        let grid_row = panel.buffer.line(1).unwrap().to_string();
+        assert!(grid_row.starts_with("sub"), "{grid_row:?}");
+        assert_eq!(
+            panel.buffer.hotspot_at(0, entry_y),
+            Some(HotspotAction::DirectoryRow(0))
+        );
+        let second_col = grid_row.find("a.txt").unwrap() as u16;
+        assert_eq!(
+            panel.buffer.hotspot_at(second_col, entry_y),
+            Some(HotspotAction::DirectoryRow(1))
+        );
+        // Hover highlights an entry cell without selecting it.
+        panel.set_hovered_entry(Some(1));
+        assert!(
+            panel
+                .buffer
+                .spans()
+                .iter()
+                .any(|span| span.style.bg == theme.palette.accent_bg)
+        );
+        panel.set_hovered_entry(None);
+        assert!(
+            !panel
+                .buffer
+                .spans()
+                .iter()
+                .any(|span| span.style.bg == theme.palette.accent_bg)
+        );
+        // Shift-click selects a range across compact cells.
+        panel.click_row(0, false, false);
+        panel.click_row(2, false, true);
+        assert_eq!(panel.selection_or_cursor(), vec![0, 1, 2]);
+        panel.clear_selection();
         // Toggle to detailed rows and back.
         assert_eq!(panel.toggle_view(), "detailed list");
         assert!(panel.buffer.text().contains("<DIR>"));
         assert!(panel.buffer.line(1).unwrap().contains("sub"));
         assert_eq!(panel.toggle_view(), "compact columns");
         assert!(!panel.buffer.text().contains("<DIR>"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_type_ahead_jumps_to_matches() {
+        let dir = temp_dir("typeahead");
+        for name in ["apple.txt", "apricot.txt", "banana.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        assert!(panel.type_ahead('a', 0));
+        assert_eq!(panel.cursor_entry().unwrap().name, "apple.txt");
+        assert!(panel.type_ahead('p', 1));
+        assert_eq!(panel.cursor_entry().unwrap().name, "apricot.txt");
+        // Timeout starts a new search prefix.
+        assert!(panel.type_ahead('b', 500));
+        assert_eq!(panel.cursor_entry().unwrap().name, "banana.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_async_load_polls_result() {
+        let dir = temp_dir("async");
+        std::fs::write(dir.join("later.txt"), b"x").unwrap();
+        let mut panel = DirectoryPanel::open_deferred(&dir);
+        assert!(panel.is_loading());
+        assert!(panel.entries.is_empty());
+        assert!(panel.buffer.text().contains("(loading...)"));
+        panel.ensure_load_started(None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut changed = false;
+        while std::time::Instant::now() < deadline {
+            if panel.poll_load() {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(changed, "background loader should finish");
+        assert!(!panel.is_loading());
+        assert_eq!(panel.entries.len(), 1);
+        assert_eq!(panel.entries[0].name, "later.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_view_state_roundtrips() {
+        let dir = temp_dir("viewstate");
+        std::fs::write(dir.join("visible.txt"), b"x").unwrap();
+        std::fs::write(dir.join(".dot"), b"x").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_sort(SortKey::Size);
+        panel.set_view(DirectoryView::Detailed);
+        panel.toggle_hidden();
+        let state = panel.persistence_state();
+        let mut restored = DirectoryPanel::open(&dir);
+        restored.apply_persistence_state(&state);
+        assert_eq!(restored.view, DirectoryView::Detailed);
+        assert_eq!(restored.sort, SortKey::Size);
+        assert!(!restored.show_hidden);
+        assert!(!restored.entries.iter().any(|e| e.name == ".dot"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
