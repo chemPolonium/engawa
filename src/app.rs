@@ -1,5 +1,6 @@
 //! Canvat application shell: event routing, drawing and command dispatch.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{
-    EditorPanel, HelpPanel, SearchMode, SortKey, apply_batch_rename, build_batch_rename_pairs,
+    EditorPanel, HelpPanel, SearchMode, apply_batch_rename, build_batch_rename_pairs,
 };
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
@@ -182,6 +183,7 @@ enum ScrollTarget {
     FileSet,
     Help,
     Output,
+    Places,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +408,7 @@ pub struct EngawaApp {
     initialized: bool,
     last_task_status: HashMap<u64, TaskStatus>,
     file_clipboard: Option<FileClipboard>,
+    pending_clipboard: Option<String>,
     pending_file_drag: Option<PendingFileDrag>,
     file_drag: Option<FileDragState>,
     scroll_drag: Option<ScrollDragState>,
@@ -457,6 +460,7 @@ impl EngawaApp {
             initialized: false,
             last_task_status: HashMap::new(),
             file_clipboard: None,
+            pending_clipboard: None,
             pending_file_drag: None,
             file_drag: None,
             scroll_drag: None,
@@ -730,18 +734,11 @@ impl EngawaApp {
         }
     }
 
-    fn process_background(&mut self, ctx: &mut dyn AppContext) {
-        self.flush_autosave(false);
-        let now = std::time::Instant::now();
-        if self
-            .last_watch_poll
-            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(750))
-        {
-            self.last_watch_poll = Some(now);
-            self.workspace.poll_directory_watches();
-        }
-        self.workspace.poll_directory_loads();
+    fn flush_pending_clipboards(&mut self, ctx: &mut dyn AppContext) {
         let mut clipboard_writes = Vec::new();
+        if let Some(text) = self.pending_clipboard.take() {
+            clipboard_writes.push(text);
+        }
         for column in &self.workspace.columns {
             for panel in &column.panels {
                 if let PanelContent::Terminal(terminal) = &panel.content
@@ -754,6 +751,20 @@ impl EngawaApp {
         for text in clipboard_writes {
             ctx.set_clipboard(text);
         }
+    }
+
+    fn process_background(&mut self, ctx: &mut dyn AppContext) {
+        self.flush_autosave(false);
+        let now = std::time::Instant::now();
+        if self
+            .last_watch_poll
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(750))
+        {
+            self.last_watch_poll = Some(now);
+            self.workspace.poll_directory_watches();
+        }
+        self.workspace.poll_directory_loads();
+        self.flush_pending_clipboards(ctx);
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
         for event in self.scheme.drain_events() {
@@ -1299,6 +1310,40 @@ impl EngawaApp {
         }
     }
 
+    fn selected_action_paths(&self, context: &InvocationContext) -> Result<Vec<PathBuf>, String> {
+        if let Some(pid) = self.fileset_panel_for_action(context) {
+            if let Some(path) = self
+                .workspace
+                .panel(pid)
+                .and_then(|panel| match &panel.content {
+                    PanelContent::FileSet(file_set) => file_set.selected_path().cloned(),
+                    _ => None,
+                })
+            {
+                return Ok(vec![path]);
+            }
+            let all = self.fileset_paths(pid);
+            if all.is_empty() {
+                return Err("file set is empty".into());
+            }
+            return Ok(all);
+        }
+        let pid = self.directory_context_panel(context)?;
+        let paths = self
+            .workspace
+            .panel(pid)
+            .and_then(|panel| match &panel.content {
+                PanelContent::Directory(dir) => Some(dir.selected_paths()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            Err("no item selected".into())
+        } else {
+            Ok(paths)
+        }
+    }
+
     fn tasks_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
         if let Some(pid) = Self::context_panel_id(context) {
             return match self.workspace.panel(pid) {
@@ -1544,6 +1589,7 @@ impl EngawaApp {
                 | "touch"
                 | "hidden"
                 | "sort"
+                | "dirfirst"
                 | "view"
                 | "filter"
                 | "clear"
@@ -1583,11 +1629,13 @@ impl EngawaApp {
                         .workspace
                         .panel(pid)
                         .and_then(|p| match &p.content {
-                            PanelContent::Directory(d) => Some(d.path.display().to_string()),
+                            PanelContent::Directory(d) => Some(d.path.clone()),
                             _ => None,
-                        })
-                        .unwrap_or_default();
-                    self.set_status(format!("Directory: {path}"));
+                        });
+                    if let Some(path) = path {
+                        self.workspace.note_directory_visit(&path);
+                        self.set_status(format!("Directory: {}", path.display()));
+                    }
                 }
             }
             "open" => {
@@ -2161,13 +2209,9 @@ impl EngawaApp {
                 if let Some(panel) = self.workspace.panel_mut(pid)
                     && let PanelContent::Directory(dir) = &mut panel.content
                 {
-                    let next = match dir.sort {
-                        SortKey::Name => SortKey::Size,
-                        SortKey::Size => SortKey::Modified,
-                        SortKey::Modified => SortKey::Name,
-                    };
-                    dir.set_sort(next);
-                    self.set_status(format!("Sorted by {}", next.label()));
+                    let next = dir.cycle_sort();
+                    let dirs_note = if dir.dirs_first { ", dirs first" } else { "" };
+                    self.set_status(format!("Sorted by {}{dirs_note}", next.label()));
                 }
             }
             "view" => {
@@ -2179,6 +2223,99 @@ impl EngawaApp {
                     label = dir.toggle_view();
                 }
                 self.set_status(format!("Directory view: {label}"));
+            }
+            "dirfirst" => {
+                let pid = self.directory_context_panel(context)?;
+                let mut dirs_first = true;
+                if let Some(panel) = self.workspace.panel_mut(pid)
+                    && let PanelContent::Directory(dir) = &mut panel.content
+                {
+                    dirs_first = dir.toggle_dirs_first();
+                }
+                self.set_status(format!(
+                    "Directory sorting: {}",
+                    if dirs_first {
+                        "directories first"
+                    } else {
+                        "mixed directories and files"
+                    }
+                ));
+            }
+            "places" => {
+                let target = self.target_column_for_context(context);
+                let id = self.workspace.add_places_panel(target);
+                if let Some(column) = self.workspace.panel_column(id) {
+                    self.workspace.active_column = Some(column);
+                }
+                self.workspace.focus_panel = Some(id);
+                self.workspace.focus_command = None;
+                self.set_status("Places: favorites, drives, and recent directories");
+            }
+            "fav" => {
+                let path = match context {
+                    InvocationContext::Panel {
+                        kind,
+                        path: Some(path),
+                        ..
+                    } if kind == "directory" => PathBuf::from(path),
+                    _ => self
+                        .workspace
+                        .focus_panel
+                        .and_then(|pid| self.workspace.panel(pid))
+                        .and_then(|panel| match &panel.content {
+                            PanelContent::Directory(dir) => Some(dir.path.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| "favorite requires a directory panel".to_string())?,
+                };
+                let added = self.workspace.toggle_favorite_dir(&path);
+                self.set_status(format!(
+                    "{} favorite: {}",
+                    if added { "Added" } else { "Removed" },
+                    path.display()
+                ));
+            }
+            "sysopen" => {
+                let paths = self.selected_action_paths(context)?;
+                let mut opened = 0usize;
+                let mut first_error = None;
+                for path in &paths {
+                    match crate::fs_ops::open_with_system(path) {
+                        Ok(()) => opened += 1,
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+                self.set_status(format!(
+                    "Opened {opened} item(s) with the system application"
+                ));
+            }
+            "reveal" => {
+                let paths = self.selected_action_paths(context)?;
+                let path = paths
+                    .first()
+                    .ok_or_else(|| "no item selected".to_string())?;
+                crate::fs_ops::reveal_in_file_manager(path)?;
+                self.set_status(format!("Revealed in file manager: {}", path.display()));
+            }
+            "copypath" => {
+                let paths = self.selected_action_paths(context)?;
+                let text = paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.pending_clipboard = Some(text);
+                self.set_status(format!(
+                    "Copied {} path(s) to the system clipboard",
+                    paths.len()
+                ));
             }
             "filter" => {
                 if let Some(pid) = Self::context_panel_id(context) {
@@ -2288,6 +2425,9 @@ impl EngawaApp {
                         PanelContent::Terminal(terminal) => {
                             terminal.clear();
                             message = "Terminal cleared";
+                        }
+                        PanelContent::Places(_) => {
+                            message = "Places are updated automatically";
                         }
                         PanelContent::Editor(_) | PanelContent::Output(_) => {
                             return Err("clear is not available in this panel".into());
@@ -2734,8 +2874,8 @@ impl EngawaApp {
                 && let PanelContent::Directory(dir) = &mut panel.content
             {
                 dir.set_path(&entry_path);
-                dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
             }
+            self.workspace.note_directory_visit(&entry_path);
             self.set_status(format!("Directory: {}", entry_path.display()));
             Ok(())
         } else {
@@ -2756,6 +2896,7 @@ impl EngawaApp {
             {
                 dir.set_path(path);
                 self.workspace.focus_panel = Some(pid);
+                self.workspace.note_directory_visit(path);
                 self.set_status(format!("Directory: {}", path.display()));
                 return Ok(());
             }
@@ -2872,14 +3013,7 @@ impl EngawaApp {
             }
             PromptPurpose::Rename { path } => {
                 let parent = path.parent().unwrap_or(Path::new("."));
-                let target = if Path::new(&value).is_absolute()
-                    || value.contains('/')
-                    || value.contains('\\')
-                {
-                    resolve_path(&value, Some(parent))
-                } else {
-                    parent.join(&value)
-                };
+                let target = resolve_path(&value, Some(parent));
                 if target.exists() {
                     Err(format!("destination already exists: {}", target.display()))
                 } else {
@@ -2908,7 +3042,7 @@ impl EngawaApp {
                 }
             }
             PromptPurpose::Mkdir { column, dir } => {
-                let target = dir.join(&value);
+                let target = resolve_path(&value, Some(&dir));
                 std::fs::create_dir(&target)
                     .map_err(|e| format!("mkdir failed: {e}"))
                     .map(|_| {
@@ -2918,7 +3052,7 @@ impl EngawaApp {
                     })
             }
             PromptPurpose::NewFile { column, dir } => {
-                let target = dir.join(&value);
+                let target = resolve_path(&value, Some(&dir));
                 if target.exists() {
                     Err(format!("file already exists: {}", target.display()))
                 } else {
@@ -2983,8 +3117,8 @@ impl EngawaApp {
                     && let PanelContent::Directory(dir) = &mut panel.content
                 {
                     dir.set_path(&target);
-                    dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
                 }
+                self.workspace.note_directory_visit(&target);
                 self.workspace.focus_panel = Some(panel);
                 self.workspace.focus_command = None;
                 self.set_status(format!("Directory: {}", target.display()));
@@ -4050,7 +4184,68 @@ impl EngawaApp {
         true
     }
 
+    fn complete_prompt_path(&mut self) {
+        let Some(purpose) = self.modal.as_ref().and_then(|modal| match modal {
+            Modal::Prompt { purpose, .. } => Some(purpose.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some((base, multi)) = prompt_completion_context(&purpose, &self.workspace) else {
+            return;
+        };
+        let Some(Modal::Prompt { input, error, .. }) = self.modal.as_mut() else {
+            return;
+        };
+        let current = input.text().to_string();
+        let (prefix, path_part) = if multi {
+            if let Some(index) = current.rfind(';') {
+                (
+                    current[..=index].to_string(),
+                    current[index + 1..].trim_start().to_string(),
+                )
+            } else {
+                (String::new(), current.trim_start().to_string())
+            }
+        } else {
+            (String::new(), current)
+        };
+        let candidates = complete_path_candidates(&path_part, &base);
+        if candidates.is_empty() {
+            *error = Some("No path matches".into());
+            return;
+        }
+        let replacement = if candidates.len() == 1 {
+            candidates[0].clone()
+        } else {
+            let common = longest_common_prefix(&candidates);
+            if common.chars().count() > path_part.chars().count() {
+                common
+            } else {
+                let preview = candidates
+                    .iter()
+                    .take(3)
+                    .map(|candidate| candidate.trim_end_matches(['/', '\\']).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if candidates.len() > 3 { ", …" } else { "" };
+                *error = Some(format!("{} matches: {preview}{more}", candidates.len()));
+                return;
+            }
+        };
+        let new_text = format!("{prefix}{replacement}");
+        input.set_text(&new_text);
+        let len = input.text().chars().count();
+        input.set_cursor(len);
+        *error = None;
+    }
+
     fn modal_key_action(&mut self, ctx: &mut dyn AppContext, key: KeyEvent) -> ModalKeyAction {
+        let is_prompt = matches!(self.modal, Some(Modal::Prompt { .. }));
+        if is_prompt && key.key == Key::Tab && !key.ctrl && !key.alt {
+            self.complete_prompt_path();
+            return ModalKeyAction::None;
+        }
         let Some(modal) = self.modal.as_mut() else {
             return ModalKeyAction::None;
         };
@@ -4372,6 +4567,7 @@ impl EngawaApp {
         };
         let content_height = layout.panel(pid).map(|p| p.content.h).unwrap_or(10).max(1);
         let mut status_update: Option<String> = None;
+        let mut visited_directory: Option<PathBuf> = None;
         let mut open_dir = false;
         let mut open_path_from_panel: Option<PathBuf> = None;
         let mut help_execute: Option<(String, InvocationContext)> = None;
@@ -4400,12 +4596,14 @@ impl EngawaApp {
                         match key.key {
                             Key::Left if key.alt => {
                                 if dir.go_back() {
+                                    visited_directory = Some(dir.path.clone());
                                     status_update =
                                         Some(format!("Directory: {}", dir.path.display()));
                                 }
                             }
                             Key::Right if key.alt => {
                                 if dir.go_forward() {
+                                    visited_directory = Some(dir.path.clone());
                                     status_update =
                                         Some(format!("Directory: {}", dir.path.display()));
                                 }
@@ -4427,7 +4625,12 @@ impl EngawaApp {
                             Key::Char(' ') if !key.ctrl && !key.alt => preview_cursor = true,
                             Key::Char(' ') if key.ctrl => dir.toggle_cursor(),
                             Key::Char(ch) if !key.ctrl && !key.alt => {
-                                dir.type_ahead(ch, ctx.ticks());
+                                if dir.type_ahead(ch, ctx.ticks())
+                                    && !dir.type_ahead_query().is_empty()
+                                {
+                                    status_update =
+                                        Some(format!("Go to: {}", dir.type_ahead_query()));
+                                }
                             }
                             Key::Enter => open_dir = true,
                             Key::Backspace => parent_dir = true,
@@ -4578,7 +4781,25 @@ impl EngawaApp {
                     _ => {}
                 },
                 PanelContent::Terminal(_) => {}
+                PanelContent::Places(places) => match key.key {
+                    Key::Up => {
+                        places.buffer.scroll_by(-3);
+                    }
+                    Key::Down => {
+                        places.buffer.scroll_by(3);
+                    }
+                    Key::PageUp => {
+                        places.buffer.scroll_by(-(content_height as i32));
+                    }
+                    Key::PageDown => {
+                        places.buffer.scroll_by(content_height as i32);
+                    }
+                    _ => {}
+                },
             }
+        }
+        if let Some(path) = visited_directory {
+            self.workspace.note_directory_visit(&path);
         }
         if close_repl_completion {
             self.repl_completion = None;
@@ -4630,14 +4851,18 @@ impl EngawaApp {
             self.set_error(err);
         }
         if parent_dir {
-            let moved = if let Some(panel) = self.workspace.panel_mut(pid)
+            let moved_path = if let Some(panel) = self.workspace.panel_mut(pid)
                 && let PanelContent::Directory(dir) = &mut panel.content
+                && dir.go_parent()
             {
-                dir.go_parent()
+                Some(dir.path.clone())
             } else {
-                false
+                None
             };
-            if !moved {
+            if let Some(path) = moved_path {
+                self.workspace.note_directory_visit(&path);
+                self.set_status(format!("Directory: {}", path.display()));
+            } else {
                 self.set_status("Already at filesystem root");
             }
         }
@@ -5207,6 +5432,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => Some(&file_set.buffer),
             PanelContent::Help(help) => Some(&help.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
+            PanelContent::Places(places) => Some(&places.buffer),
             PanelContent::Terminal(_) => None,
         }
     }
@@ -5222,6 +5448,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => Some(&mut file_set.buffer),
             PanelContent::Help(help) => Some(&mut help.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
+            PanelContent::Places(places) => Some(&mut places.buffer),
             PanelContent::Terminal(_) => None,
         }
     }
@@ -5485,6 +5712,7 @@ impl EngawaApp {
                 PanelContent::FileSet(file_set) => file_set.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Help(help) => help.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
+                PanelContent::Places(places) => places.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
             if matches!(
@@ -5560,6 +5788,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => (ScrollTarget::FileSet, &file_set.buffer),
             PanelContent::Help(help) => (ScrollTarget::Help, &help.buffer),
             PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
+            PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
         };
         let grab = buffer.scrollbar_grab_offset(x, y)?;
@@ -5580,6 +5809,7 @@ impl EngawaApp {
             (PanelContent::FileSet(file_set), ScrollTarget::FileSet) => Some(&mut file_set.buffer),
             (PanelContent::Help(help), ScrollTarget::Help) => Some(&mut help.buffer),
             (PanelContent::Output(output), ScrollTarget::Output) => Some(&mut output.buffer),
+            (PanelContent::Places(places), ScrollTarget::Places) => Some(&mut places.buffer),
             _ => None,
         }
     }
@@ -5619,6 +5849,9 @@ impl EngawaApp {
                 }
                 PanelContent::Output(output) => {
                     output.buffer.scroll_by(delta);
+                }
+                PanelContent::Places(places) => {
+                    places.buffer.scroll_by(delta);
                 }
                 PanelContent::Terminal(terminal) => {
                     let reported = terminal.mouse_reporting()
@@ -5846,8 +6079,8 @@ impl EngawaApp {
                         && let PanelContent::Directory(dir) = &mut panel_mut.content
                     {
                         dir.set_path(&path);
-                        dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
                     }
+                    self.workspace.note_directory_visit(&path);
                     self.workspace.focus_panel = Some(panel);
                     self.workspace.active_column = Some(column);
                     self.workspace.focus_command = None;
@@ -5962,6 +6195,7 @@ impl EngawaApp {
         let mut task_action: Option<(u64, TaskHotspot)> = None;
         let mut ipc_region: Option<String> = None;
         let mut navigated_path: Option<PathBuf> = None;
+        let mut navigated_place: Option<PathBuf> = None;
         let mut edit_path_panel: Option<PanelId> = None;
         let mut search_open: Option<String> = None;
         let mut file_set_open: Option<PathBuf> = None;
@@ -5987,7 +6221,6 @@ impl EngawaApp {
                             dir.buffer.hotspot_at(m.x, m.y)
                     {
                         dir.set_path(&path);
-                        dir.ensure_cursor_visible(content_h);
                         navigated_path = Some(path);
                     } else if let Some(HotspotAction::DirectoryRow(row)) =
                         dir.buffer.hotspot_at(m.x, m.y)
@@ -5996,7 +6229,7 @@ impl EngawaApp {
                             if let Some(entry) = dir.entries.get(row).cloned() {
                                 if entry.is_dir {
                                     dir.set_path(&entry.path);
-                                    dir.ensure_cursor_visible(content_h);
+                                    navigated_path = Some(entry.path);
                                 } else {
                                     dir.cursor = row;
                                     dir.selected.clear();
@@ -6115,13 +6348,33 @@ impl EngawaApp {
                         ipc_region = Some(command);
                     }
                 }
+                PanelContent::Places(places) => {
+                    if left_button
+                        && let Some(HotspotAction::DirectoryPath(path)) =
+                            places.buffer.hotspot_at(m.x, m.y)
+                    {
+                        navigated_place = Some(path);
+                    }
+                }
                 PanelContent::Terminal(terminal) => {
                     let _ = terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
                 }
             }
         }
         if let Some(path) = navigated_path {
+            self.workspace.note_directory_visit(&path);
             self.set_status(format!("Directory: {}", path.display()));
+        }
+        if let Some(path) = navigated_place {
+            if self
+                .workspace
+                .replace_places_with_directory(pid, path.clone())
+            {
+                self.workspace.note_directory_visit(&path);
+                self.set_status(format!("Directory: {}", path.display()));
+            } else {
+                self.set_error(format!("cannot open place: {}", path.display()));
+            }
         }
         if let Some(pid) = edit_path_panel {
             self.open_path_prompt(pid);
@@ -6643,25 +6896,25 @@ impl EngawaApp {
                 }) => {
                     let hint = match purpose {
                         PromptPurpose::CopyTo { .. } => {
-                            "Enter destination path  ·  Enter confirm  ·  Esc cancel"
+                            "Enter destination (Tab completes, %VAR%/$VAR expands)  ·  Enter confirm  ·  Esc cancel"
                         }
                         PromptPurpose::Rename { .. } => {
-                            "Enter new name  ·  Enter confirm  ·  Esc cancel"
+                            "Enter new name (Tab completes)  ·  Enter confirm  ·  Esc cancel"
                         }
                         PromptPurpose::Mkdir { .. } => {
-                            "Enter directory name  ·  Enter confirm  ·  Esc cancel"
+                            "Enter directory name (Tab completes)  ·  Enter confirm  ·  Esc cancel"
                         }
                         PromptPurpose::NewFile { .. } => {
-                            "Enter file name  ·  Enter confirm  ·  Esc cancel"
+                            "Enter file name (Tab completes)  ·  Enter confirm  ·  Esc cancel"
                         }
                         PromptPurpose::SaveEditorAs { .. } => {
-                            "Enter file path  ·  Enter save  ·  Esc cancel"
+                            "Enter file path (Tab completes, %VAR%/$VAR expands)  ·  Enter save  ·  Esc cancel"
                         }
                         PromptPurpose::SetFilter { .. } => {
                             "Enter filter text  ·  Enter apply  ·  Esc cancel"
                         }
                         PromptPurpose::NavigatePath { .. } => {
-                            "Enter directory path  ·  Enter go  ·  Esc cancel"
+                            "Enter directory path (Tab completes, %VAR%/$VAR expands)  ·  Enter go  ·  Esc cancel"
                         }
                         PromptPurpose::SearchPattern { .. } => {
                             "Enter name pattern  ·  Enter search  ·  Esc cancel"
@@ -6679,10 +6932,10 @@ impl EngawaApp {
                             "Enter text to find  ·  Enter select match  ·  Esc cancel"
                         }
                         PromptPurpose::AddToFileSet { .. } => {
-                            "Enter path(s) or .fset file  ·  Enter add  ·  Esc cancel"
+                            "Enter path(s) or .fset file (Tab completes)  ·  Enter add  ·  Esc cancel"
                         }
                         PromptPurpose::ExportFileSet { .. } => {
-                            "Enter .fset path  ·  Enter export  ·  Esc cancel"
+                            "Enter .fset path (Tab completes)  ·  Enter export  ·  Esc cancel"
                         }
                         PromptPurpose::BatchRename { .. } => {
                             "Enter rename pattern  ·  Enter preview  ·  Esc cancel"
@@ -7149,9 +7402,81 @@ fn is_interactive_shell_command(line: &str) -> bool {
     !non_interactive.iter().any(|flag| lower.contains(flag))
 }
 
+fn expand_path_with(input: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '%' {
+            if let Some(end) = (index + 1..chars.len()).find(|&i| chars[i] == '%')
+                && end > index + 1
+            {
+                let name: String = chars[index + 1..end].iter().collect();
+                if let Some(value) = lookup(&name) {
+                    out.push_str(&value);
+                    index = end + 1;
+                    continue;
+                }
+            }
+            out.push(ch);
+            index += 1;
+        } else if ch == '$' {
+            if index + 1 < chars.len() && chars[index + 1] == '{' {
+                if let Some(close) = (index + 2..chars.len()).find(|&i| chars[i] == '}') {
+                    let name: String = chars[index + 2..close].iter().collect();
+                    if let Some(value) = lookup(&name) {
+                        out.push_str(&value);
+                        index = close + 1;
+                        continue;
+                    }
+                }
+            } else {
+                let mut end = index + 1;
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    end += 1;
+                }
+                if end > index + 1 {
+                    let name: String = chars[index + 1..end].iter().collect();
+                    if let Some(value) = lookup(&name) {
+                        out.push_str(&value);
+                        index = end;
+                        continue;
+                    }
+                }
+            }
+            out.push(ch);
+            index += 1;
+        } else {
+            out.push(ch);
+            index += 1;
+        }
+    }
+    let home = || lookup("HOME").or_else(|| lookup("USERPROFILE"));
+    if out == "~" {
+        if let Some(home) = home() {
+            return home;
+        }
+    } else if let Some(rest) = out.strip_prefix("~/").or_else(|| out.strip_prefix("~\\"))
+        && let Some(mut home) = home()
+    {
+        if !home.ends_with('/') && !home.ends_with('\\') {
+            home.push(std::path::MAIN_SEPARATOR);
+        }
+        home.push_str(rest);
+        return home;
+    }
+    out
+}
+
+fn expand_path(input: &str) -> String {
+    expand_path_with(input, &|name| std::env::var(name).ok())
+}
+
 fn resolve_path(input: &str, base: Option<&Path>) -> PathBuf {
     let cleaned = input.trim().trim_matches('"');
-    let path = PathBuf::from(cleaned);
+    let path = PathBuf::from(expand_path(cleaned));
     if path.is_absolute() {
         path
     } else if let Some(base) = base {
@@ -7160,6 +7485,165 @@ fn resolve_path(input: &str, base: Option<&Path>) -> PathBuf {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
+    }
+}
+
+fn path_is_absolute_like(path: &str) -> bool {
+    if Path::new(path).is_absolute() {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn complete_path_candidates(input: &str, base: &Path) -> Vec<String> {
+    let expanded = expand_path(input.trim());
+    let trailing_sep = expanded.ends_with('/') || expanded.ends_with('\\');
+    let sep_index = expanded.rfind(['/', '\\']);
+    let (display_parent, leaf) = if trailing_sep {
+        (expanded.clone(), String::new())
+    } else if let Some(index) = sep_index {
+        (
+            expanded[..=index].to_string(),
+            expanded[index + 1..].to_string(),
+        )
+    } else {
+        (String::new(), expanded.clone())
+    };
+    let lookup_dir = if path_is_absolute_like(&expanded) {
+        if trailing_sep {
+            PathBuf::from(&expanded)
+        } else if let Some(index) = sep_index {
+            PathBuf::from(&expanded[..=index])
+        } else {
+            PathBuf::from(&expanded)
+        }
+    } else if display_parent.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(&display_parent)
+    };
+    let Ok(entries) = std::fs::read_dir(&lookup_dir) else {
+        return Vec::new();
+    };
+    let needle = leaf.to_lowercase();
+    let sep = if display_parent.contains('/') && !display_parent.contains('\\') {
+        '/'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.to_lowercase().starts_with(&needle) {
+            continue;
+        }
+        let mut candidate = format!("{display_parent}{name}");
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if is_dir {
+            candidate.push(sep);
+        }
+        candidates.push(candidate);
+    }
+    candidates.sort_by(|a, b| natural_path_cmp(a, b));
+    candidates
+}
+
+fn natural_path_cmp(left: &str, right: &str) -> Ordering {
+    let mut left_chars = left.chars().peekable();
+    let mut right_chars = right.chars().peekable();
+    loop {
+        match (left_chars.peek().copied(), right_chars.peek().copied()) {
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let mut a_digits = String::new();
+                while let Some(&ch) = left_chars.peek() {
+                    if !ch.is_ascii_digit() {
+                        break;
+                    }
+                    a_digits.push(ch);
+                    left_chars.next();
+                }
+                let mut b_digits = String::new();
+                while let Some(&ch) = right_chars.peek() {
+                    if !ch.is_ascii_digit() {
+                        break;
+                    }
+                    b_digits.push(ch);
+                    right_chars.next();
+                }
+                let a_trim = a_digits.trim_start_matches('0');
+                let b_trim = b_digits.trim_start_matches('0');
+                let ordering = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim));
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(a), Some(b)) => {
+                let af = a.to_lowercase().next().unwrap_or(a);
+                let bf = b.to_lowercase().next().unwrap_or(b);
+                let ordering = af.cmp(&bf);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                left_chars.next();
+                right_chars.next();
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn longest_common_prefix(candidates: &[String]) -> String {
+    let Some(first) = candidates.first() else {
+        return String::new();
+    };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for candidate in &candidates[1..] {
+        let chars: Vec<char> = candidate.chars().collect();
+        let mut len = 0usize;
+        while len < prefix.len() && len < chars.len() && prefix[len] == chars[len] {
+            len += 1;
+        }
+        prefix.truncate(len);
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix.into_iter().collect()
+}
+
+fn prompt_completion_context(
+    purpose: &PromptPurpose,
+    workspace: &Workspace,
+) -> Option<(PathBuf, bool)> {
+    match purpose {
+        PromptPurpose::CopyTo { base_dir, .. } => Some((base_dir.clone(), false)),
+        PromptPurpose::Rename { path } => {
+            Some((path.parent().unwrap_or(Path::new(".")).to_path_buf(), false))
+        }
+        PromptPurpose::Mkdir { dir, .. } | PromptPurpose::NewFile { dir, .. } => {
+            Some((dir.clone(), false))
+        }
+        PromptPurpose::SaveEditorAs { base_dir, .. } => Some((base_dir.clone(), false)),
+        PromptPurpose::NavigatePath { panel } => {
+            let base = workspace
+                .panel(*panel)
+                .and_then(|panel| match &panel.content {
+                    PanelContent::Directory(dir) => Some(dir.path.clone()),
+                    _ => None,
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            Some((base, false))
+        }
+        PromptPurpose::AddToFileSet { base_dir, .. } => Some((base_dir.clone(), true)),
+        PromptPurpose::ExportFileSet { base_dir, .. } => Some((base_dir.clone(), false)),
+        _ => None,
     }
 }
 
@@ -7229,6 +7713,7 @@ impl EngawaApp {
             Event::Composition(text) => self.apply_composition(text),
             Event::FilesDropped(paths) => self.handle_files_dropped(paths),
         }
+        self.flush_pending_clipboards(ctx);
         self.refresh_command_annotations();
         self.persist_layout(ctx);
     }
@@ -7255,6 +7740,7 @@ impl EngawaApp {
             initialized: false,
             last_task_status: HashMap::new(),
             file_clipboard: None,
+            pending_clipboard: None,
             pending_file_drag: None,
             file_drag: None,
             scroll_drag: None,
@@ -7645,6 +8131,16 @@ impl App for EngawaApp {
                     }
                     PanelContent::Output(output) => {
                         output.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
+                    PanelContent::Places(places) => {
+                        places.buffer.render(
                             view,
                             panel_geom.content,
                             &p,
@@ -9469,6 +9965,139 @@ mod tests {
         let mut view = screen.view();
         app.draw(&mut view);
         assert_eq!(repl_view_row(&app), 0, "tail does not yank while scrolled");
+    }
+
+    #[test]
+    fn path_expansion_handles_env_vars_and_tilde() {
+        let lookup = |name: &str| match name {
+            "FOO" => Some("C:/tmp/foo".to_string()),
+            "HOME" => Some("/home/me".to_string()),
+            _ => None,
+        };
+        assert_eq!(expand_path_with("%FOO%/sub", &lookup), "C:/tmp/foo/sub");
+        assert_eq!(expand_path_with("$FOO\\sub", &lookup), "C:/tmp/foo\\sub");
+        assert_eq!(expand_path_with("${FOO}/sub", &lookup), "C:/tmp/foo/sub");
+        assert_eq!(
+            expand_path_with("~/docs", &lookup),
+            format!("/home/me{}docs", std::path::MAIN_SEPARATOR)
+        );
+        assert_eq!(expand_path_with("%UNKNOWN%/x", &lookup), "%UNKNOWN%/x");
+    }
+
+    #[test]
+    fn path_completion_suggests_matches_common_prefix_and_directories() {
+        let base = temp_base("path-complete");
+        std::fs::write(base.join("alpha.txt"), b"1").unwrap();
+        std::fs::write(base.join("alps.txt"), b"2").unwrap();
+        std::fs::create_dir_all(base.join("gamma")).unwrap();
+        let candidates = complete_path_candidates("al", &base);
+        assert_eq!(candidates, vec!["alpha.txt", "alps.txt"]);
+        assert_eq!(longest_common_prefix(&candidates), "alp");
+        assert_eq!(complete_path_candidates("alph", &base), vec!["alpha.txt"]);
+        let dir_candidates = complete_path_candidates("gam", &base);
+        assert_eq!(dir_candidates.len(), 1);
+        assert!(dir_candidates[0].starts_with("gamma"));
+        assert!(dir_candidates[0].ends_with(std::path::MAIN_SEPARATOR));
+        let absolute_prefix = base.join("alph").display().to_string();
+        let absolute_candidates = complete_path_candidates(&absolute_prefix, &base);
+        assert_eq!(absolute_candidates.len(), 1);
+        assert!(Path::new(&absolute_candidates[0]).ends_with("alpha.txt"));
+
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.open_path_prompt(pid);
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("al");
+            input.set_cursor(2);
+        }
+        let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+        let tab = KeyEvent {
+            key: Key::Tab,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        app.modal_key_action(&mut ctx, tab);
+        if let Some(Modal::Prompt { input, error, .. }) = app.modal.as_ref() {
+            assert_eq!(input.text(), "alp");
+            assert!(error.is_none());
+        }
+        app.modal_key_action(&mut ctx, tab);
+        if let Some(Modal::Prompt { error, input, .. }) = app.modal.as_ref() {
+            assert_eq!(input.text(), "alp");
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("2 matches")),
+                "{error:?}"
+            );
+        }
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("alph");
+            input.set_cursor(4);
+        }
+        app.modal_key_action(&mut ctx, tab);
+        if let Some(Modal::Prompt { input, error, .. }) = app.modal.as_ref() {
+            assert!(input.text().ends_with("alpha.txt"), "{:?}", input.text());
+            assert!(error.is_none());
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn places_favorite_dirfirst_and_copypath_actions_work() {
+        let base = temp_base("places-actions");
+        let child = base.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("note.txt"), b"x").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        let context = app.workspace.context_for_panel(pid).unwrap();
+
+        app.execute_action("fav", &context).unwrap();
+        assert!(app.workspace.is_favorite_dir(&base));
+        app.execute_action("dirfirst", &context).unwrap();
+        if let Some(PanelContent::Directory(dir)) =
+            app.workspace.panel(pid).map(|panel| &panel.content)
+        {
+            assert!(!dir.dirs_first);
+        }
+        app.execute_action("dirfirst", &context).unwrap();
+
+        app.execute_action("places", &context).unwrap();
+        let places_panel = app.workspace.focus_panel.unwrap();
+        let places_text = match &app.workspace.panel(places_panel).unwrap().content {
+            PanelContent::Places(places) => places.buffer.text().to_string(),
+            other => panic!("expected places panel, got {}", other.kind_name()),
+        };
+        assert!(places_text.contains(&base.display().to_string()));
+        assert!(
+            app.workspace
+                .replace_places_with_directory(places_panel, base.clone())
+        );
+        assert!(matches!(
+            app.workspace.panel(places_panel).map(|panel| &panel.content),
+            Some(PanelContent::Directory(dir)) if dir.path == base
+        ));
+
+        if let Some(PanelContent::Directory(dir)) =
+            app.workspace.panel_mut(pid).map(|panel| &mut panel.content)
+        {
+            dir.set_path(&child);
+            dir.click_row(0, false, false);
+        }
+        let child_context = app.workspace.context_for_panel(pid).unwrap();
+        app.execute_action("copypath", &child_context).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+        app.flush_pending_clipboards(&mut ctx);
+        let expected_path = child.join("note.txt").display().to_string();
+        assert_eq!(ctx.clipboard.as_deref(), Some(expected_path.as_str()));
+        // Missing paths fail cleanly instead of launching a shell/application.
+        assert!(crate::fs_ops::open_with_system(&base.join("missing")).is_err());
+        assert!(crate::fs_ops::reveal_in_file_manager(&base.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

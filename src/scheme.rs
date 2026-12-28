@@ -416,7 +416,13 @@ fn register_builtins(
     action!("cancel");
     action!("hidden");
     action!("sort");
+    action!("dirfirst");
     action!("view");
+    action!("places");
+    action!("fav");
+    action!("sysopen");
+    action!("reveal");
+    action!("copypath");
     // `filter` is a standard Scheme list procedure; the UI command is
     // dispatched directly by the host in `handle_invoke` so it does not
     // shadow Scheme's own `(filter pred list)`.

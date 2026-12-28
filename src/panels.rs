@@ -2,12 +2,13 @@
 //! background task view. Each panel exposes its state through one or more
 //! [`LogicalBuffer`]s.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-use canvat::{RepaintHandle, Style, Theme, text_width};
+use canvat::{RepaintHandle, Style, Theme, ThemePalette, text_width};
 
 use crate::buffer::{
     BufferHotspot, BufferSpan, Decoration, HotspotAction, LogicalBuffer, TaskHotspot,
@@ -45,6 +46,8 @@ fn format_unix_time(secs: u64) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
     Name,
+    Natural,
+    Extension,
     Size,
     Modified,
 }
@@ -53,10 +56,90 @@ impl SortKey {
     pub fn label(self) -> &'static str {
         match self {
             SortKey::Name => "name",
+            SortKey::Natural => "natural",
+            SortKey::Extension => "ext",
             SortKey::Size => "size",
             SortKey::Modified => "time",
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            SortKey::Name => SortKey::Natural,
+            SortKey::Natural => SortKey::Extension,
+            SortKey::Extension => SortKey::Size,
+            SortKey::Size => SortKey::Modified,
+            SortKey::Modified => SortKey::Name,
+        }
+    }
+}
+
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    while li < left_chars.len() && ri < right_chars.len() {
+        let lc = left_chars[li];
+        let rc = right_chars[ri];
+        if lc.is_ascii_digit() && rc.is_ascii_digit() {
+            let lstart = li;
+            let rstart = ri;
+            while li < left_chars.len() && left_chars[li].is_ascii_digit() {
+                li += 1;
+            }
+            while ri < right_chars.len() && right_chars[ri].is_ascii_digit() {
+                ri += 1;
+            }
+            let ltrim = left_chars[lstart..li]
+                .iter()
+                .position(|ch| *ch != '0')
+                .map(|offset| lstart + offset)
+                .unwrap_or(li);
+            let rtrim = right_chars[rstart..ri]
+                .iter()
+                .position(|ch| *ch != '0')
+                .map(|offset| rstart + offset)
+                .unwrap_or(ri);
+            let ldigits: String = left_chars[ltrim..li].iter().collect();
+            let rdigits: String = right_chars[rtrim..ri].iter().collect();
+            let ordering = ldigits
+                .len()
+                .cmp(&rdigits.len())
+                .then_with(|| ldigits.cmp(&rdigits));
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            let zero_ordering = (li - lstart).cmp(&(ri - rstart));
+            if zero_ordering != Ordering::Equal {
+                return zero_ordering;
+            }
+            continue;
+        }
+        let lfold = lc.to_lowercase().next().unwrap_or(lc);
+        let rfold = rc.to_lowercase().next().unwrap_or(rc);
+        let ordering = lfold.cmp(&rfold);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        li += 1;
+        ri += 1;
+    }
+    left_chars.len().cmp(&right_chars.len())
+}
+
+fn extension_cmp(left: &str, right: &str) -> Ordering {
+    let left_ext = Path::new(left)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let right_ext = Path::new(right)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    left_ext.cmp(&right_ext)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +246,27 @@ pub struct DirectoryEdit {
     pub buffer: LogicalBuffer,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DirectoryPosition {
+    cursor_path: Option<PathBuf>,
+    selected_paths: Vec<PathBuf>,
+    cursor_index: usize,
+    view_row: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DirectoryLocation {
+    path: PathBuf,
+    position: DirectoryPosition,
+}
+
+enum LoadEvent {
+    Chunk(Vec<DirEntry>),
+    Done(Result<Option<Vec<DirEntry>>, String>),
+}
+
+const DIRECTORY_STREAM_CHUNK: usize = 512;
+
 pub struct DirectoryPanel {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -171,6 +275,7 @@ pub struct DirectoryPanel {
     pub anchor: Option<usize>,
     pub show_hidden: bool,
     pub sort: SortKey,
+    pub dirs_first: bool,
     pub filter: String,
     pub error: Option<String>,
     pub view: DirectoryView,
@@ -179,12 +284,14 @@ pub struct DirectoryPanel {
     hovered_entry: Option<usize>,
     type_ahead: String,
     type_ahead_tick: u64,
-    history_back: Vec<PathBuf>,
-    history_forward: Vec<PathBuf>,
+    history_back: Vec<DirectoryLocation>,
+    history_forward: Vec<DirectoryLocation>,
+    location_memory: Vec<(PathBuf, DirectoryPosition)>,
+    pending_restore: Option<DirectoryPosition>,
     view_width: u16,
     grid_cols: usize,
     loading: bool,
-    pending_load: Option<Receiver<Result<Vec<DirEntry>, String>>>,
+    pending_load: Option<Receiver<LoadEvent>>,
     repaint: Option<RepaintHandle>,
     watch_stamp: Option<std::time::SystemTime>,
     pub edit: Option<DirectoryEdit>,
@@ -205,6 +312,7 @@ impl DirectoryPanel {
             anchor: None,
             show_hidden: true,
             sort: SortKey::Name,
+            dirs_first: true,
             filter: String::new(),
             error: None,
             view: DirectoryView::Compact,
@@ -215,6 +323,8 @@ impl DirectoryPanel {
             type_ahead_tick: 0,
             history_back: Vec::new(),
             history_forward: Vec::new(),
+            location_memory: Vec::new(),
+            pending_restore: None,
             view_width: 0,
             grid_cols: 1,
             loading,
@@ -273,13 +383,56 @@ impl DirectoryPanel {
         let (tx, rx) = mpsc::channel();
         self.pending_load = Some(rx);
         let path = self.path.clone();
+        // Large initial loads stream chunks so the panel becomes usable
+        // before the whole directory has been enumerated. Refreshes keep the
+        // existing listing visible until the complete replacement arrives.
+        let stream_chunks = self.entries.is_empty();
         let spawned = std::thread::Builder::new()
             .name("engawa-dir-load".into())
             .spawn(move || {
-                let result = fs_ops::read_directory(&path).map_err(|err| err.to_string());
-                let _ = tx.send(result);
-                if let Some(handle) = handle {
-                    handle.request_repaint();
+                if stream_chunks {
+                    let mut batch = Vec::with_capacity(DIRECTORY_STREAM_CHUNK);
+                    let mut streamed = false;
+                    let result = fs_ops::read_directory_with(&path, |entry| {
+                        batch.push(entry);
+                        if batch.len() >= DIRECTORY_STREAM_CHUNK {
+                            streamed = true;
+                            let chunk = std::mem::take(&mut batch);
+                            let _ = tx.send(LoadEvent::Chunk(chunk));
+                            if let Some(handle) = &handle {
+                                handle.request_repaint();
+                            }
+                        }
+                    })
+                    .map_err(|err| err.to_string());
+                    match result {
+                        Ok(()) if streamed => {
+                            if !batch.is_empty() {
+                                let _ = tx.send(LoadEvent::Chunk(batch));
+                                if let Some(handle) = &handle {
+                                    handle.request_repaint();
+                                }
+                            }
+                            let _ = tx.send(LoadEvent::Done(Ok(None)));
+                        }
+                        Ok(()) => {
+                            let _ = tx.send(LoadEvent::Done(Ok(Some(batch))));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(LoadEvent::Done(Err(err)));
+                        }
+                    }
+                    if let Some(handle) = &handle {
+                        handle.request_repaint();
+                    }
+                } else {
+                    let result = fs_ops::read_directory(&path)
+                        .map(Some)
+                        .map_err(|err| err.to_string());
+                    let _ = tx.send(LoadEvent::Done(result));
+                    if let Some(handle) = handle {
+                        handle.request_repaint();
+                    }
                 }
             });
         if spawned.is_err() {
@@ -294,23 +447,67 @@ impl DirectoryPanel {
         let Some(rx) = self.pending_load.take() else {
             return false;
         };
-        match rx.try_recv() {
-            Ok(result) => {
-                self.apply_load_result(result);
-                true
-            }
-            Err(TryRecvError::Empty) => {
-                self.pending_load = Some(rx);
-                false
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.apply_load_result(Err("directory load failed".into()));
-                true
+        let mut changed = false;
+        let mut chunks_added = false;
+        let mut before_chunks: Option<DirectoryPosition> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(LoadEvent::Chunk(batch)) => {
+                    if !batch.is_empty() {
+                        if before_chunks.is_none() {
+                            before_chunks = Some(self.capture_position());
+                        }
+                        self.entries.extend(batch);
+                        chunks_added = true;
+                        changed = true;
+                    }
+                }
+                Ok(LoadEvent::Done(result)) => {
+                    match result {
+                        Ok(Some(entries)) => self.apply_load_result(Ok(entries)),
+                        Ok(None) => {
+                            self.loading = false;
+                            self.watch_stamp = std::fs::metadata(&self.path)
+                                .and_then(|meta| meta.modified())
+                                .ok();
+                            let current = before_chunks
+                                .take()
+                                .unwrap_or_else(|| self.capture_position());
+                            let restore = self.pending_restore.take().unwrap_or(current);
+                            self.apply_view_with_position(Some(restore));
+                        }
+                        Err(err) => self.apply_load_result(Err(err)),
+                    }
+                    changed = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => {
+                    if chunks_added {
+                        let position = before_chunks.take().unwrap_or_default();
+                        self.apply_view_with_position(Some(position));
+                    }
+                    self.pending_load = Some(rx);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    if chunks_added {
+                        let position = before_chunks.take().unwrap_or_default();
+                        self.apply_view_with_position(Some(position));
+                    }
+                    if self.loading {
+                        self.apply_load_result(Err("directory load failed".into()));
+                        changed = true;
+                    }
+                    break;
+                }
             }
         }
+        changed
     }
 
     fn apply_load_result(&mut self, result: Result<Vec<DirEntry>, String>) {
+        let current = self.capture_position();
+        let restore = self.pending_restore.take().unwrap_or(current);
         self.loading = false;
         match result {
             Ok(entries) => {
@@ -325,7 +522,7 @@ impl DirectoryPanel {
         self.watch_stamp = std::fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
             .ok();
-        self.apply_view();
+        self.apply_view_with_position(Some(restore));
     }
 
     /// Poll whether the directory's metadata timestamp changed since the last
@@ -429,25 +626,126 @@ impl DirectoryPanel {
         build_exact_rename_plan(&edit.originals, &new_names)
     }
 
+    fn capture_position(&self) -> DirectoryPosition {
+        DirectoryPosition {
+            cursor_path: self.cursor_entry().map(|entry| entry.path.clone()),
+            selected_paths: self
+                .selected
+                .iter()
+                .filter_map(|index| self.entries.get(*index).map(|entry| entry.path.clone()))
+                .collect(),
+            cursor_index: self.cursor,
+            view_row: self.buffer.view_row(),
+        }
+    }
+
+    fn remember_position_for(&mut self, path: PathBuf, position: DirectoryPosition) {
+        self.location_memory.retain(|(known, _)| known != &path);
+        self.location_memory.push((path, position));
+        if self.location_memory.len() > 64 {
+            self.location_memory.remove(0);
+        }
+    }
+
+    fn lookup_position(&self, path: &Path) -> Option<DirectoryPosition> {
+        self.location_memory
+            .iter()
+            .rev()
+            .find(|(known, _)| known == path)
+            .map(|(_, position)| position.clone())
+    }
+
+    fn encode_history(entries: &[DirectoryLocation]) -> String {
+        entries
+            .iter()
+            .map(|location| {
+                let cursor = location
+                    .position
+                    .cursor_path
+                    .as_ref()
+                    .map(|path| crate::workspace::hex_encode(&path.display().to_string()))
+                    .unwrap_or_default();
+                let selected = location
+                    .position
+                    .selected_paths
+                    .iter()
+                    .map(|path| crate::workspace::hex_encode(&path.display().to_string()))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                format!(
+                    "{}~{}~{}~{}~{}",
+                    crate::workspace::hex_encode(&location.path.display().to_string()),
+                    cursor,
+                    location.position.cursor_index,
+                    location.position.view_row,
+                    selected
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn decode_history(value: Option<&str>) -> Vec<DirectoryLocation> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in value.split(',') {
+            if entry.contains('~') {
+                let fields: Vec<&str> = entry.split('~').collect();
+                if fields.len() < 5 {
+                    continue;
+                }
+                let Some(path) = crate::workspace::hex_decode(fields[0]).map(PathBuf::from) else {
+                    continue;
+                };
+                let cursor_path = if fields[1].is_empty() {
+                    None
+                } else {
+                    crate::workspace::hex_decode(fields[1]).map(PathBuf::from)
+                };
+                let selected_paths = fields[4]
+                    .split('+')
+                    .filter(|value| !value.is_empty())
+                    .filter_map(crate::workspace::hex_decode)
+                    .map(PathBuf::from)
+                    .collect();
+                out.push(DirectoryLocation {
+                    path,
+                    position: DirectoryPosition {
+                        cursor_path,
+                        selected_paths,
+                        cursor_index: fields[2].parse().unwrap_or(0),
+                        view_row: fields[3].parse().unwrap_or(0),
+                    },
+                });
+            } else if let Some(path) = crate::workspace::hex_decode(entry).map(PathBuf::from) {
+                // Compatibility with older layouts that persisted paths only.
+                out.push(DirectoryLocation {
+                    path,
+                    position: DirectoryPosition::default(),
+                });
+            }
+        }
+        out
+    }
+
     pub fn persistence_state(&self) -> String {
         let view = match self.view {
             DirectoryView::Compact => "compact",
             DirectoryView::Detailed => "detailed",
         };
-        let encode_list = |paths: &[PathBuf]| {
-            paths
-                .iter()
-                .map(|path| crate::workspace::hex_encode(&path.display().to_string()))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        format!(
+        let mut state = format!(
             "{view}:{}:{}:{}:{}",
             self.sort.label(),
             u8::from(self.show_hidden),
-            encode_list(&self.history_back),
-            encode_list(&self.history_forward)
-        )
+            Self::encode_history(&self.history_back),
+            Self::encode_history(&self.history_forward)
+        );
+        if !self.dirs_first {
+            state.push_str(":0");
+        }
+        state
     }
 
     pub fn apply_persistence_state(&mut self, state: &str) {
@@ -458,6 +756,8 @@ impl DirectoryPanel {
             _ => {}
         }
         match parts.next() {
+            Some("natural") => self.sort = SortKey::Natural,
+            Some("ext") | Some("extension") => self.sort = SortKey::Extension,
             Some("size") => self.sort = SortKey::Size,
             Some("time") | Some("modified") => self.sort = SortKey::Modified,
             Some("name") => self.sort = SortKey::Name,
@@ -468,19 +768,14 @@ impl DirectoryPanel {
             Some("1") | Some("true") => self.show_hidden = true,
             _ => {}
         }
-        let decode_list = |value: Option<&str>| {
-            value
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    value
-                        .split(',')
-                        .filter_map(|entry| crate::workspace::hex_decode(entry).map(PathBuf::from))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        self.history_back = decode_list(parts.next());
-        self.history_forward = decode_list(parts.next());
+        let back = Self::decode_history(parts.next());
+        let forward = Self::decode_history(parts.next());
+        for location in back.iter().chain(forward.iter()) {
+            self.remember_position_for(location.path.clone(), location.position.clone());
+        }
+        self.history_back = back;
+        self.history_forward = forward;
+        self.dirs_first = !matches!(parts.next(), Some("0") | Some("false"));
         self.apply_view();
     }
 
@@ -501,34 +796,52 @@ impl DirectoryPanel {
     }
 
     pub fn type_ahead(&mut self, ch: char, tick: u64) -> bool {
-        if !ch.is_control() {
-            let fresh =
-                self.type_ahead.is_empty() || tick.saturating_sub(self.type_ahead_tick) > 120;
-            if fresh {
-                self.type_ahead.clear();
-            }
-            self.type_ahead_tick = tick;
-            self.type_ahead.extend(ch.to_lowercase());
-            if self.entries.is_empty() {
-                return true;
-            }
-            let prefix = self.type_ahead.clone();
-            let len = self.entries.len();
-            let start_offset = usize::from(!fresh);
-            for offset in start_offset..len + start_offset {
-                let index = (self.cursor + offset) % len;
-                if self.entries[index].name.to_lowercase().starts_with(&prefix) {
-                    self.cursor = index;
-                    self.selected.clear();
-                    self.selected.insert(index);
-                    self.anchor = Some(index);
-                    self.rebuild_buffer();
-                    return true;
-                }
-            }
+        if ch.is_control() {
+            return false;
+        }
+        let fresh = self.type_ahead.is_empty() || tick.saturating_sub(self.type_ahead_tick) > 120;
+        if fresh {
+            self.type_ahead.clear();
+        }
+        self.type_ahead_tick = tick;
+        self.type_ahead.extend(ch.to_lowercase());
+        if self.entries.is_empty() {
             return true;
         }
-        false
+        let needle = self.type_ahead.clone();
+        let len = self.entries.len();
+        let start_offset = usize::from(!fresh);
+        let mut matched = None;
+        for offset in start_offset..len + start_offset {
+            let index = (self.cursor + offset) % len;
+            if self.entries[index].name.to_lowercase().starts_with(&needle) {
+                matched = Some(index);
+                break;
+            }
+        }
+        if matched.is_none() {
+            // Fall back to a substring match so typing part of a file name
+            // still jumps to it quickly.
+            for offset in start_offset..len + start_offset {
+                let index = (self.cursor + offset) % len;
+                if self.entries[index].name.to_lowercase().contains(&needle) {
+                    matched = Some(index);
+                    break;
+                }
+            }
+        }
+        if let Some(index) = matched {
+            self.cursor = index;
+            self.selected.clear();
+            self.selected.insert(index);
+            self.anchor = Some(index);
+            self.rebuild_buffer();
+        }
+        true
+    }
+
+    pub fn type_ahead_query(&self) -> &str {
+        &self.type_ahead
     }
 
     /// Update the wrapping width used to lay out compact columns; rebuilds
@@ -558,6 +871,11 @@ impl DirectoryPanel {
     }
 
     fn apply_view(&mut self) {
+        let position = self.capture_position();
+        self.apply_view_with_position(Some(position));
+    }
+
+    fn apply_view_with_position(&mut self, restore: Option<DirectoryPosition>) {
         self.hovered_entry = None;
         let filter = self.filter.to_lowercase();
         self.entries.retain(|entry| {
@@ -569,38 +887,94 @@ impl DirectoryPanel {
             }
             true
         });
+        let dirs_first = self.dirs_first;
+        let sort = self.sort;
         self.entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| match self.sort {
+            let dir_order = if dirs_first {
+                b.is_dir.cmp(&a.is_dir)
+            } else {
+                Ordering::Equal
+            };
+            dir_order
+                .then_with(|| match sort {
                     SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    SortKey::Size => a.size.cmp(&b.size).then(a.name.cmp(&b.name)),
-                    SortKey::Modified => b.modified.cmp(&a.modified).then(a.name.cmp(&b.name)),
+                    SortKey::Natural => natural_cmp(&a.name, &b.name),
+                    SortKey::Extension => {
+                        extension_cmp(&a.name, &b.name).then_with(|| natural_cmp(&a.name, &b.name))
+                    }
+                    SortKey::Size => a
+                        .size
+                        .cmp(&b.size)
+                        .then_with(|| natural_cmp(&a.name, &b.name)),
+                    SortKey::Modified => b
+                        .modified
+                        .cmp(&a.modified)
+                        .then_with(|| natural_cmp(&a.name, &b.name)),
                 })
                 .then_with(|| a.name.cmp(&b.name))
         });
-        if self.entries.is_empty() {
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(self.entries.len() - 1);
-        }
         let len = self.entries.len();
-        self.selected.retain(|i| *i < len);
-        self.rebuild_buffer();
+        if let Some(position) = restore {
+            self.selected.clear();
+            for path in &position.selected_paths {
+                if let Some(index) = self.entries.iter().position(|entry| &entry.path == path) {
+                    self.selected.insert(index);
+                }
+            }
+            self.cursor = if len == 0 {
+                0
+            } else {
+                position
+                    .cursor_path
+                    .as_ref()
+                    .and_then(|path| self.entries.iter().position(|entry| &entry.path == path))
+                    .unwrap_or(position.cursor_index.min(len - 1))
+            };
+            self.anchor = if self.selected.is_empty() {
+                None
+            } else {
+                Some(self.cursor)
+            };
+            self.rebuild_buffer();
+            self.buffer.set_view_row(position.view_row);
+        } else {
+            if len == 0 {
+                self.cursor = 0;
+            } else {
+                self.cursor = self.cursor.min(len - 1);
+            }
+            self.selected.retain(|index| *index < len);
+            self.rebuild_buffer();
+        }
     }
 
-    fn navigate_to(&mut self, path: PathBuf, record_history: bool) {
+    fn navigate_to(
+        &mut self,
+        path: PathBuf,
+        record_history: bool,
+        restore: Option<DirectoryPosition>,
+    ) {
         if path == self.path {
+            if let Some(position) = restore {
+                self.apply_view_with_position(Some(position));
+            }
             return;
         }
         self.edit = None;
+        let current_position = self.capture_position();
         if record_history {
-            self.history_back.push(self.path.clone());
+            self.history_back.push(DirectoryLocation {
+                path: self.path.clone(),
+                position: current_position.clone(),
+            });
             if self.history_back.len() > 64 {
                 self.history_back.remove(0);
             }
             self.history_forward.clear();
         }
+        self.remember_position_for(self.path.clone(), current_position);
+        let restore = restore.or_else(|| self.lookup_position(&path));
+        self.pending_restore = restore;
         self.path = path;
         self.selected.clear();
         self.cursor = 0;
@@ -610,6 +984,7 @@ impl DirectoryPanel {
         self.hovered_path = None;
         self.hovered_entry = None;
         self.type_ahead.clear();
+        self.buffer.set_view_row(0);
         if self.repaint.is_some() {
             self.entries.clear();
             self.pending_load = None;
@@ -617,18 +992,26 @@ impl DirectoryPanel {
         } else {
             self.reload_sync();
         }
-        self.buffer.set_view_row(0);
     }
 
     pub fn set_path(&mut self, path: impl AsRef<Path>) {
-        self.navigate_to(path.as_ref().to_path_buf(), true);
+        self.navigate_to(path.as_ref().to_path_buf(), true, None);
     }
 
     pub fn go_parent(&mut self) -> bool {
         if let Some(parent) = self.path.parent() {
             let parent = parent.to_path_buf();
             if parent != self.path {
-                self.navigate_to(parent, true);
+                let child = self.path.clone();
+                let restore = self
+                    .lookup_position(&parent)
+                    .unwrap_or_else(|| DirectoryPosition {
+                        cursor_path: Some(child.clone()),
+                        selected_paths: vec![child],
+                        cursor_index: 0,
+                        view_row: 0,
+                    });
+                self.navigate_to(parent, true, Some(restore));
                 return true;
             }
         }
@@ -647,8 +1030,15 @@ impl DirectoryPanel {
         let Some(previous) = self.history_back.pop() else {
             return false;
         };
-        self.history_forward.push(self.path.clone());
-        self.navigate_to(previous, false);
+        let current = DirectoryLocation {
+            path: self.path.clone(),
+            position: self.capture_position(),
+        };
+        self.history_forward.push(current);
+        if self.history_forward.len() > 64 {
+            self.history_forward.remove(0);
+        }
+        self.navigate_to(previous.path, false, Some(previous.position));
         true
     }
 
@@ -656,11 +1046,15 @@ impl DirectoryPanel {
         let Some(next) = self.history_forward.pop() else {
             return false;
         };
-        self.history_back.push(self.path.clone());
+        let current = DirectoryLocation {
+            path: self.path.clone(),
+            position: self.capture_position(),
+        };
+        self.history_back.push(current);
         if self.history_back.len() > 64 {
             self.history_back.remove(0);
         }
-        self.navigate_to(next, false);
+        self.navigate_to(next.path, false, Some(next.position));
         true
     }
 
@@ -672,6 +1066,18 @@ impl DirectoryPanel {
     pub fn set_sort(&mut self, sort: SortKey) {
         self.sort = sort;
         self.reload_for_view_change();
+    }
+
+    pub fn cycle_sort(&mut self) -> SortKey {
+        let next = self.sort.next();
+        self.set_sort(next);
+        next
+    }
+
+    pub fn toggle_dirs_first(&mut self) -> bool {
+        self.dirs_first = !self.dirs_first;
+        self.reload_for_view_change();
+        self.dirs_first
     }
 
     pub fn set_filter(&mut self, filter: String) {
@@ -1032,6 +1438,146 @@ impl DirectoryPanel {
         self.selected.clear();
         self.anchor = None;
         self.rebuild_buffer();
+    }
+}
+
+/// Shortcuts for common locations: favorites, filesystem roots/drives and
+/// recently visited directories. Entries are clickable directory-path
+/// hotspots that the app can turn into a normal directory panel.
+pub struct PlacesPanel {
+    pub buffer: LogicalBuffer,
+    pub entries: Vec<PathBuf>,
+}
+
+pub fn system_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.exists() {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        let mut roots = vec![PathBuf::from("/")];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home.is_dir()
+            && home != Path::new("/")
+        {
+            roots.push(home);
+        }
+        roots
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_place_section(
+    text: &mut String,
+    spans: &mut Vec<BufferSpan>,
+    hotspots: &mut Vec<BufferHotspot>,
+    entries: &mut Vec<PathBuf>,
+    p: &ThemePalette,
+    title: &str,
+    items: &[PathBuf],
+    empty_message: &str,
+) {
+    let start = text.chars().count();
+    text.push_str(title);
+    let end = text.chars().count();
+    spans.push(BufferSpan::new(
+        start,
+        end,
+        Style::new().fg(p.accent).bold(),
+    ));
+    text.push('\n');
+    if items.is_empty() {
+        text.push_str("  ");
+        text.push_str(empty_message);
+        text.push('\n');
+        return;
+    }
+    for item in items {
+        text.push_str("  ");
+        let line_start = text.chars().count();
+        let display = item.display().to_string();
+        text.push_str(&display);
+        let line_end = text.chars().count();
+        text.push('\n');
+        spans.push(BufferSpan::new(
+            line_start,
+            line_end,
+            Style::new().fg(p.text).underline(),
+        ));
+        hotspots.push(BufferHotspot::new(
+            line_start,
+            line_end,
+            HotspotAction::DirectoryPath(item.clone()),
+        ));
+        entries.push(item.clone());
+    }
+}
+
+impl PlacesPanel {
+    pub fn new(favorites: &[PathBuf], recent: &[PathBuf]) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
+        buffer.set_show_scrollbar(true);
+        let mut panel = Self {
+            buffer,
+            entries: Vec::new(),
+        };
+        panel.rebuild(favorites, recent);
+        panel
+    }
+
+    pub fn rebuild(&mut self, favorites: &[PathBuf], recent: &[PathBuf]) {
+        let theme = palette();
+        let p = theme.palette;
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut hotspots = Vec::new();
+        let mut entries = Vec::new();
+        append_place_section(
+            &mut text,
+            &mut spans,
+            &mut hotspots,
+            &mut entries,
+            &p,
+            "Favorites",
+            favorites,
+            "(no favorites — run `fav` in a directory panel)",
+        );
+        let drives = system_roots();
+        append_place_section(
+            &mut text,
+            &mut spans,
+            &mut hotspots,
+            &mut entries,
+            &p,
+            "Drives",
+            &drives,
+            "(no drives found)",
+        );
+        append_place_section(
+            &mut text,
+            &mut spans,
+            &mut hotspots,
+            &mut entries,
+            &p,
+            "Recent",
+            recent,
+            "(no recent directories yet)",
+        );
+        let view_row = self.buffer.view_row();
+        self.buffer.set_text(&text);
+        self.buffer.set_spans(spans);
+        self.buffer.set_hotspots(hotspots);
+        self.buffer.set_view_row(view_row);
+        self.entries = entries;
     }
 }
 
@@ -2513,6 +3059,27 @@ mod tests {
     }
 
     #[test]
+    fn directory_type_ahead_matches_prefix_and_substring() {
+        let dir = temp_dir("typeahead-substring");
+        for name in ["alpha.txt", "superman.txt", "zebra.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        assert!(panel.type_ahead('s', 0));
+        assert_eq!(panel.cursor_entry().unwrap().name, "superman.txt");
+        assert!(panel.type_ahead('m', 10));
+        assert!(panel.type_ahead('a', 20));
+        assert!(panel.type_ahead('n', 30));
+        assert_eq!(panel.cursor_entry().unwrap().name, "superman.txt");
+        assert_eq!(panel.type_ahead_query(), "sman");
+        // A new burst can match a substring that does not start the name.
+        assert!(panel.type_ahead('m', 500));
+        assert!(panel.type_ahead('a', 510));
+        assert_eq!(panel.cursor_entry().unwrap().name, "superman.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn directory_async_load_polls_result() {
         let dir = temp_dir("async");
         std::fs::write(dir.join("later.txt"), b"x").unwrap();
@@ -2558,6 +3125,239 @@ mod tests {
         restored.apply_persistence_state(&state);
         assert!(restored.go_back());
         assert_eq!(restored.path, first);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_history_restores_selection_and_scroll_per_panel() {
+        let dir = temp_dir("history-position");
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        for index in 0..40 {
+            std::fs::write(dir.join(format!("file-{index:02}.txt")), b"x").unwrap();
+        }
+        for name in ["child-a.txt", "child-b.txt", "child-c.txt"] {
+            std::fs::write(child.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_view(DirectoryView::Detailed);
+        let target = panel
+            .entries
+            .iter()
+            .position(|entry| entry.name == "file-20.txt")
+            .unwrap();
+        panel.click_row(target, false, false);
+        panel.buffer.set_view_row(9);
+        let parent_cursor = panel.cursor_path().unwrap();
+        let parent_selected = panel.selected_paths();
+        assert_eq!(panel.buffer.view_row(), 9);
+
+        panel.set_path(&child);
+        let child_target = panel
+            .entries
+            .iter()
+            .position(|entry| entry.name == "child-b.txt")
+            .unwrap();
+        panel.click_row(child_target, false, false);
+        panel.buffer.set_view_row(1);
+        let child_cursor = panel.cursor_path().unwrap();
+        let child_selected = panel.selected_paths();
+
+        assert!(panel.go_back());
+        assert_eq!(panel.path, dir);
+        assert_eq!(panel.cursor_path(), Some(parent_cursor.clone()));
+        assert_eq!(panel.selected_paths(), parent_selected);
+        assert_eq!(panel.buffer.view_row(), 9);
+
+        assert!(panel.go_forward());
+        assert_eq!(panel.path, child);
+        assert_eq!(panel.cursor_path(), Some(child_cursor));
+        assert_eq!(panel.selected_paths(), child_selected);
+        assert_eq!(panel.buffer.view_row(), 1);
+
+        assert!(panel.go_parent());
+        assert_eq!(panel.path, dir);
+        assert_eq!(panel.cursor_path(), Some(parent_cursor));
+        assert_eq!(panel.selected_paths(), parent_selected);
+        assert_eq!(panel.buffer.view_row(), 9);
+
+        // Each panel owns an independent history.
+        let other = DirectoryPanel::open(&dir);
+        assert!(!other.can_go_back());
+        assert!(!other.can_go_forward());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_history_positions_persist_roundtrip() {
+        let dir = temp_dir("history-persist-pos");
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        for index in 0..10 {
+            std::fs::write(dir.join(format!("file-{index}.txt")), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_view(DirectoryView::Detailed);
+        let target = panel
+            .entries
+            .iter()
+            .position(|entry| entry.name == "file-5.txt")
+            .unwrap();
+        panel.click_row(target, false, false);
+        panel.buffer.set_view_row(3);
+        let selected = panel.selected_paths();
+        panel.set_path(&child);
+        let state = panel.persistence_state();
+
+        let mut restored = DirectoryPanel::open(&child);
+        restored.apply_persistence_state(&state);
+        assert!(restored.go_back());
+        assert_eq!(restored.path, dir);
+        assert_eq!(restored.selected_paths(), selected);
+        assert_eq!(restored.buffer.view_row(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_refresh_and_sort_preserve_selection_by_path() {
+        let dir = temp_dir("refresh-selection");
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_view(DirectoryView::Detailed);
+        let beta = panel
+            .entries
+            .iter()
+            .position(|entry| entry.name == "beta.txt")
+            .unwrap();
+        panel.click_row(beta, false, false);
+        let beta_path = dir.join("beta.txt");
+        assert_eq!(panel.selected_paths(), vec![beta_path.clone()]);
+
+        std::fs::write(dir.join("delta.txt"), b"x").unwrap();
+        panel.refresh();
+        assert!(panel.entries.iter().any(|entry| entry.name == "delta.txt"));
+        assert_eq!(panel.cursor_path(), Some(beta_path.clone()));
+        assert_eq!(panel.selected_paths(), vec![beta_path.clone()]);
+
+        panel.set_sort(SortKey::Size);
+        assert_eq!(panel.cursor_path(), Some(beta_path.clone()));
+        assert_eq!(panel.selected_paths(), vec![beta_path]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_natural_extension_and_dirs_first_sorting() {
+        let dir = temp_dir("sort-options");
+        std::fs::create_dir_all(dir.join("b_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("a_dir")).unwrap();
+        for name in ["file10.txt", "file2.txt", "file1.txt", "z.md", "a.rs"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_sort(SortKey::Natural);
+        let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(&names[..2], ["a_dir", "b_dir"]);
+        let pos = |needle: &str| names.iter().position(|name| name == needle).unwrap();
+        assert!(pos("file1.txt") < pos("file2.txt"));
+        assert!(pos("file2.txt") < pos("file10.txt"));
+
+        panel.set_sort(SortKey::Extension);
+        let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(&names[..2], ["a_dir", "b_dir"]);
+        assert_eq!(
+            &names[2..],
+            ["z.md", "a.rs", "file1.txt", "file2.txt", "file10.txt"]
+        );
+
+        panel.set_sort(SortKey::Name);
+        assert!(panel.dirs_first);
+        panel.toggle_dirs_first();
+        assert!(!panel.dirs_first);
+        let names: Vec<String> = panel.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names[0], "a.rs");
+        assert!(names.iter().position(|n| n == "a_dir").unwrap() > 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_streaming_chunks_update_entries_before_completion() {
+        let dir = temp_dir("streaming");
+        std::fs::write(dir.join("one.txt"), b"1").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.entries.clear();
+        panel.loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.pending_load = Some(rx);
+        let make_entry = |name: &str| crate::fs_ops::DirEntry {
+            name: name.into(),
+            path: dir.join(name),
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            modified: 0,
+        };
+        tx.send(LoadEvent::Chunk(vec![make_entry("one.txt")]))
+            .unwrap();
+        assert!(panel.poll_load());
+        assert!(panel.is_loading());
+        assert_eq!(panel.entries.len(), 1);
+        assert_eq!(panel.entries[0].name, "one.txt");
+        tx.send(LoadEvent::Chunk(vec![make_entry("two.txt")]))
+            .unwrap();
+        tx.send(LoadEvent::Done(Ok(None))).unwrap();
+        assert!(panel.poll_load());
+        assert!(!panel.is_loading());
+        assert_eq!(panel.entries.len(), 2);
+        assert_eq!(panel.entries[0].name, "one.txt");
+        assert_eq!(panel.entries[1].name, "two.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn places_panel_lists_favorites_drives_and_recent_hotspots() {
+        let dir = temp_dir("places");
+        let favorite = dir.join("favorite");
+        let recent = dir.join("recent");
+        std::fs::create_dir_all(&favorite).unwrap();
+        std::fs::create_dir_all(&recent).unwrap();
+        let mut panel = PlacesPanel::new(
+            std::slice::from_ref(&favorite),
+            std::slice::from_ref(&recent),
+        );
+        let text = panel.buffer.text().to_string();
+        assert!(text.contains("Favorites"), "{text}");
+        assert!(text.contains("Drives"), "{text}");
+        assert!(text.contains("Recent"), "{text}");
+        assert!(text.contains(&favorite.display().to_string()), "{text}");
+        assert!(text.contains(&recent.display().to_string()), "{text}");
+        let mut screen = canvat::Buffer::new(120, 20);
+        let mut view = screen.view();
+        let theme = palette();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, 120, 20),
+            &theme.palette,
+            theme.palette.panel,
+            false,
+            0,
+        );
+        assert!(
+            panel.buffer.hotspots().iter().any(|hotspot| {
+                hotspot.action == HotspotAction::DirectoryPath(favorite.clone())
+            })
+        );
+        assert!(
+            panel
+                .buffer
+                .hotspots()
+                .iter()
+                .any(|hotspot| { hotspot.action == HotspotAction::DirectoryPath(recent.clone()) })
+        );
+        let empty = PlacesPanel::new(&[], &[]);
+        assert!(empty.buffer.text().contains("no favorites"));
+        assert!(empty.buffer.text().contains("no recent"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

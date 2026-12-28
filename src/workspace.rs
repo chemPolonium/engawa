@@ -16,8 +16,8 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{
-    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, ReplPanel, SearchPanel,
-    TasksPanel,
+    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, PlacesPanel, ReplPanel,
+    SearchPanel, TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -32,6 +32,7 @@ pub enum PanelContent {
     Help(HelpPanel),
     Output(OutputPanel),
     Terminal(TerminalPanel),
+    Places(PlacesPanel),
 }
 
 impl PanelContent {
@@ -46,6 +47,7 @@ impl PanelContent {
             PanelContent::Help(_) => "help",
             PanelContent::Output(_) => "output",
             PanelContent::Terminal(_) => "terminal",
+            PanelContent::Places(_) => "places",
         }
     }
 
@@ -80,6 +82,7 @@ impl Panel {
             PanelContent::Help(help) => format!("Commands / {}", help.scope.label()),
             PanelContent::Output(output) => format!("Out {}", output.title),
             PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
+            PanelContent::Places(_) => "Places".into(),
         }
     }
 
@@ -104,6 +107,7 @@ impl Panel {
             "help" => "filter clear close",
             "output" => "close",
             "terminal" => "clear close",
+            "places" => "close",
             _ => "close",
         }
     }
@@ -146,6 +150,8 @@ pub struct Workspace {
     pub focus_panel: Option<PanelId>,
     pub focus_command: Option<CommandTarget>,
     pub active_column: Option<ColumnId>,
+    pub favorites: Vec<PathBuf>,
+    pub recent_dirs: Vec<PathBuf>,
     repaint: Option<RepaintHandle>,
 }
 
@@ -222,6 +228,11 @@ impl Workspace {
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
         global_command.set_text("col tasks help");
+        let initial_recent = if start_dir.is_dir() {
+            vec![start_dir.clone()]
+        } else {
+            Vec::new()
+        };
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),
@@ -230,6 +241,8 @@ impl Workspace {
             focus_panel: None,
             focus_command: None,
             active_column: None,
+            favorites: Vec::new(),
+            recent_dirs: initial_recent,
             repaint: None,
         };
         // Acme-style initial layout: left column opens the current directory,
@@ -408,13 +421,78 @@ impl Workspace {
     }
 
     pub fn add_directory_panel(&mut self, column: Option<ColumnId>, path: PathBuf) -> PanelId {
-        self.add_panel(
+        let visited = path.clone();
+        let id = self.add_panel(
             column,
             PanelContent::Directory(DirectoryPanel::open_with_repaint(
                 path,
                 self.repaint.clone(),
             )),
-        )
+        );
+        self.note_directory_visit(&visited);
+        id
+    }
+
+    pub fn add_places_panel(&mut self, column: Option<ColumnId>) -> PanelId {
+        let panel = PlacesPanel::new(&self.favorites, &self.recent_dirs);
+        self.add_panel(column, PanelContent::Places(panel))
+    }
+
+    pub fn note_directory_visit(&mut self, path: &Path) {
+        if !path.is_dir() {
+            return;
+        }
+        let path = path.to_path_buf();
+        self.recent_dirs.retain(|known| known != &path);
+        self.recent_dirs.insert(0, path);
+        self.recent_dirs.truncate(20);
+        self.refresh_places_panels();
+    }
+
+    pub fn toggle_favorite_dir(&mut self, path: &Path) -> bool {
+        let added = if let Some(index) = self.favorites.iter().position(|known| known == path) {
+            self.favorites.remove(index);
+            false
+        } else {
+            self.favorites.push(path.to_path_buf());
+            self.favorites.sort();
+            true
+        };
+        self.refresh_places_panels();
+        added
+    }
+
+    pub fn is_favorite_dir(&self, path: &Path) -> bool {
+        self.favorites.iter().any(|known| known == path)
+    }
+
+    pub fn refresh_places_panels(&mut self) {
+        let favorites = self.favorites.clone();
+        let recent = self.recent_dirs.clone();
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Places(places) = &mut panel.content {
+                places.rebuild(&favorites, &recent);
+            }
+        }
+    }
+
+    /// Clicking a place in a Places panel turns that panel into a normal
+    /// directory panel rooted at the selected path.
+    pub fn replace_places_with_directory(&mut self, id: PanelId, path: PathBuf) -> bool {
+        if !path.is_dir() {
+            return false;
+        }
+        let repaint = self.repaint.clone();
+        let Some(panel) = self.panel_mut(id) else {
+            return false;
+        };
+        if !matches!(panel.content, PanelContent::Places(_)) {
+            return false;
+        }
+        panel.content = PanelContent::Directory(DirectoryPanel::open_with_repaint(path, repaint));
+        self.focus_panel = Some(id);
+        self.focus_command = None;
+        true
     }
 
     pub fn add_editor_panel(
@@ -843,6 +921,18 @@ impl Workspace {
             "global\t{}",
             hex_encode(self.global_command.text())
         ));
+        let encode_paths = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| hex_encode(&path.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        lines.push(format!(
+            "places\t{}\t{}",
+            encode_paths(&self.favorites),
+            encode_paths(&self.recent_dirs)
+        ));
         for column in &self.columns {
             lines.push(format!(
                 "column\t{}\t{}",
@@ -915,12 +1005,32 @@ impl Workspace {
         let mut next_column_id = 1u64;
         let mut next_panel_id = 1u64;
         let mut current_column: Option<Column> = None;
+        let mut restored_favorites = self.favorites.clone();
+        let mut restored_recent = self.recent_dirs.clone();
+        let decode_paths = |value: Option<&&str>| -> Option<Vec<PathBuf>> {
+            value.map(|value| {
+                value
+                    .split(',')
+                    .filter(|entry| !entry.is_empty())
+                    .filter_map(hex_decode)
+                    .map(PathBuf::from)
+                    .collect()
+            })
+        };
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.first().copied() {
                 Some("global") => {
                     if let Some(Some(text)) = fields.get(1).map(|s| hex_decode(s)) {
                         global_text = Some(text);
+                    }
+                }
+                Some("places") => {
+                    if let Some(favorites) = decode_paths(fields.get(1)) {
+                        restored_favorites = favorites;
+                    }
+                    if let Some(recent) = decode_paths(fields.get(2)) {
+                        restored_recent = recent;
                     }
                 }
                 Some("column") => {
@@ -1042,6 +1152,10 @@ impl Workspace {
                             PanelContent::FileSet(FileSetPanel::from_paths(paths))
                         }
                         "output" => PanelContent::Output(OutputPanel::new(second, first)),
+                        "places" => PanelContent::Places(PlacesPanel::new(
+                            &restored_favorites,
+                            &restored_recent,
+                        )),
                         "terminal" => {
                             let command = if second.trim().is_empty() {
                                 None
@@ -1099,6 +1213,8 @@ impl Workspace {
         self.columns = columns;
         self.next_column_id = next_column_id;
         self.next_panel_id = next_panel_id;
+        self.favorites = restored_favorites;
+        self.recent_dirs = restored_recent;
         self.active_column = self.columns.first().map(|c| c.id);
         self.focus_panel = self
             .columns
@@ -1346,6 +1462,63 @@ mod tests {
             }
             _ => panic!("expected untitled editor panel"),
         }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn workspace_places_favorites_recent_and_panel_persistence() {
+        let dir = temp_dir("places-ws");
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let other = temp_dir("places-ws-other");
+        let mut workspace = Workspace::new(&dir);
+        assert!(workspace.recent_dirs.contains(&dir));
+        workspace.note_directory_visit(&child);
+        assert_eq!(workspace.recent_dirs.first(), Some(&child));
+        assert!(workspace.recent_dirs.contains(&dir));
+        workspace.note_directory_visit(&child);
+        assert_eq!(
+            workspace
+                .recent_dirs
+                .iter()
+                .filter(|path| *path == &child)
+                .count(),
+            1
+        );
+        assert!(workspace.toggle_favorite_dir(&child));
+        assert!(workspace.is_favorite_dir(&child));
+        let right = workspace.columns[1].id;
+        let places_panel = workspace.add_places_panel(Some(right));
+        let text = match &workspace.panel(places_panel).unwrap().content {
+            PanelContent::Places(places) => places.buffer.text().to_string(),
+            _ => panic!("expected places panel"),
+        };
+        assert!(text.contains(&child.display().to_string()), "{text}");
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&other);
+        assert!(restored.restore_persistence(&serialized));
+        assert!(restored.is_favorite_dir(&child));
+        assert!(restored.recent_dirs.contains(&child));
+        let restored_places = restored
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::Places(_)))
+            .expect("places panel restored");
+        match &restored_places.content {
+            PanelContent::Places(places) => {
+                assert!(places.buffer.text().contains(&child.display().to_string()));
+            }
+            _ => unreachable!(),
+        }
+        assert!(workspace.replace_places_with_directory(places_panel, child.clone()));
+        assert!(matches!(
+            workspace.panel(places_panel).map(|panel| &panel.content),
+            Some(PanelContent::Directory(dir)) if dir.path == child
+        ));
+        assert!(!workspace.toggle_favorite_dir(&child));
+        assert!(!workspace.is_favorite_dir(&child));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }

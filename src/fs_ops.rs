@@ -386,6 +386,105 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Open a path with the operating system's associated application.
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("not found: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
+        file.push(0);
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "system open failed for {} (code {code})",
+                path.display()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        std::process::Command::new(opener)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("system open failed for {}: {err}", path.display()))
+    }
+}
+
+/// Reveal a path in the system file manager (Explorer / Finder).
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("not found: {}", path.display()));
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let arg = format!("/select,{}", absolute.display());
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("explorer failed for {}: {err}", absolute.display()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&absolute)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Finder failed for {}: {err}", absolute.display()))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let folder = if absolute.is_dir() {
+            absolute.clone()
+        } else {
+            absolute
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        std::process::Command::new("xdg-open")
+            .arg(&folder)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("file manager failed for {}: {err}", folder.display()))
+    }
+}
+
 fn file_name_string(path: &Path) -> String {
     path.file_name()
         .and_then(OsStr::to_str)
@@ -453,33 +552,43 @@ pub fn link_path(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// List a directory non-recursively and return its entries.
-pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
+fn dir_entry_from(entry: fs::DirEntry) -> DirEntry {
+    let meta = entry.metadata().ok();
+    let file_type = entry.file_type().ok();
+    DirEntry {
+        name: file_name_string(&entry.path()),
+        path: entry.path(),
+        is_dir: file_type.map(|t| t.is_dir()).unwrap_or(false),
+        is_symlink: file_type.map(|t| t.is_symlink()).unwrap_or(false),
+        size: meta
+            .as_ref()
+            .map(|m| if m.is_dir() { 0 } else { m.len() })
+            .unwrap_or(0),
+        modified: meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    }
+}
+
+/// Stream a directory listing entry by entry. This lets large directories
+/// render progressively while the background reader is still walking them.
+pub fn read_directory_with(path: &Path, mut on_entry: impl FnMut(DirEntry)) -> Result<(), FsError> {
     if !path.is_dir() {
         return Err(FsError::NotFound(path.to_path_buf()));
     }
-    let mut out = Vec::new();
     for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let meta = entry.metadata().ok();
-        let file_type = entry.file_type().ok();
-        out.push(DirEntry {
-            name: file_name_string(&entry.path()),
-            path: entry.path(),
-            is_dir: file_type.map(|t| t.is_dir()).unwrap_or(false),
-            is_symlink: file_type.map(|t| t.is_symlink()).unwrap_or(false),
-            size: meta
-                .as_ref()
-                .map(|m| if m.is_dir() { 0 } else { m.len() })
-                .unwrap_or(0),
-            modified: meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        });
+        on_entry(dir_entry_from(entry?));
     }
+    Ok(())
+}
+
+/// List a directory non-recursively and return its entries.
+pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
+    let mut out = Vec::new();
+    read_directory_with(path, |entry| out.push(entry))?;
     Ok(out)
 }
 
