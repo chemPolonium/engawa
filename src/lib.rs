@@ -5,6 +5,7 @@ pub mod app;
 pub mod buffer;
 pub mod commands;
 pub mod fs_ops;
+pub mod headless;
 pub mod ipc;
 pub mod layout;
 pub mod panels;
@@ -13,4 +14,4 @@ pub mod tasks;
 pub mod terminal;
 pub mod workspace;
 
-pub use app::{CommandMode, EngawaApp};
+pub use app::{AppContext, CommandMode, EngawaApp};

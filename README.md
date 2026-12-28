@@ -101,6 +101,12 @@ cargo run --release
   （终端内保留给 shell）；`Ctrl+Space` 在目录中切换多选。
 - **状态自动保存**：布局变化后 500ms 防抖自动写回状态文件（窗口正常退出时仍由 Canvat
   写入最终几何状态），并持久化目录历史、视图/排序/点文件状态，崩溃后可恢复最近布局。
+- **无头控制与演示视频**：`src/headless.rs` 提供 `HeadlessSession` / `HeadlessContext`，
+  可在无窗口模式下注入与真实窗口相同的键盘、鼠标、拖拽、滚轮、粘贴和 Tick 事件，导出
+  RGBA 帧和结构化 JSON 状态（焦点面板、目录条目数、状态栏等，便于 AI/自动化脚本）。
+  渲染帧会自动叠加鼠标指针/拖拽线/按键 HUD。`cargo run --release --bin demo_video`
+  会驱动真实应用并调用 `ffmpeg` 生成演示视频，示例见
+  [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4)。
 - **底部状态栏**：显示状态消息、活动后台任务数及快捷键提示。
 
 ### 快捷键
@@ -248,6 +254,29 @@ hash cmp paste run term colleft colright
 也可在 REPL 或命令中调用 `(term-run "命令" "窗口标题")` 启动任意命令行工具，
 或用 `(term-run-in "命令" "窗口标题" "工作目录")` 指定工作目录。
 
+## 无头控制与演示视频
+
+```rust
+use engawa::headless::HeadlessSession;
+
+let mut session = HeadlessSession::new(140, 38, start_dir);
+session.key_simple(canvat::Key::F(5), false, false, false);
+session.click(canvat::MouseButton::Left, 12, 5);
+let frame = session.render_frame()?; // RGBA 帧 + 输入 HUD/指针叠加
+let state = session.snapshot_json(); // 结构化应用状态，供 AI/断言使用
+```
+
+命令行生成演示视频（需要 PATH 中有 `ffmpeg`）：
+
+```powershell
+cargo run --release --bin demo_video -- --out demo/engawa-demo.mp4 --fps 24
+# 仅渲染一帧 PPM 做无头渲染冒烟检查
+cargo run --release --bin demo_video -- --smoke --out demo/smoke.ppm
+```
+
+生成的演示视频见 [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4)：包括目录悬停/选择、Space
+快速预览、F2 内联重命名、拖拽文件到空列打开编辑器，以及鼠标指针/拖拽线和按键 HUD。
+
 ## 架构说明
 
 | 模块 | 职责 |
@@ -262,7 +291,9 @@ hash cmp paste run term colleft colright
 | `src/ipc.rs` | 传输无关的 IPC/插件请求、响应与事件类型 |
 | `src/terminal.rs` | Windows ConPTY PTY 后端、VT/ANSI 终端模拟器、键盘/粘贴/鼠标输入编码与终端面板 |
 | `src/scheme.rs` | Steel Scheme 工作线程、宿主请求桥、内置过程注册、中断与已定义过程枚举 |
-| `src/app.rs` | Canvat `App`：事件路由、命令栏编辑/使用状态、提示与确认模态框、拖动预览、文件剪贴板与拖放、IME、布局持久化、IPC 处理、绘制与模态框 |
+| `src/app.rs` | Canvat `App`：事件路由、命令栏编辑/使用状态、提示与确认模态框、拖动预览、文件剪贴板与拖放、IME、布局持久化、IPC 处理、绘制与模态框；`AppContext` 抽象同时支持真实窗口和无头模式 |
+| `src/headless.rs` | 无头控制接口：`HeadlessContext` / `HeadlessSession`、事件注入、RGBA 帧渲染、输入 HUD 叠加（指针/拖拽线/按键提示）与 JSON 状态快照 |
+| `src/bin/demo_video.rs` | 无头演示脚本：驱动真实 EngawaApp 通过 `ffmpeg` 输出 MP4 演示视频 |
 | `build.rs` | 构建时调用 `rc.exe` 将 `Engawa.ico` 编译并链接为 exe 图标资源 |
 
 ### 关键技术选择

@@ -69,6 +69,73 @@ impl FileDropTarget {
     }
 }
 
+/// Abstraction over Canvat's window [`Context`] and the headless context so
+/// the complete event pipeline can be driven without a window.
+pub trait AppContext {
+    fn ticks(&self) -> u64;
+    fn width(&self) -> u16;
+    fn height(&self) -> u16;
+    fn controls_width(&self) -> u16;
+    fn set_state_value(&mut self, key: &str, value: String) -> Option<String>;
+    fn state_value(&self, key: &str) -> Option<String>;
+    fn set_clipboard(&mut self, text: String);
+    fn reset_cursor(&mut self);
+    fn set_cursor(&mut self, shape: PointerShape);
+    fn quit(&mut self);
+    fn cancel_close(&mut self);
+    fn repaint_handle(&self) -> RepaintHandle;
+}
+
+impl AppContext for Context {
+    fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn controls_width(&self) -> u16 {
+        self.window_controls_width()
+    }
+
+    fn set_state_value(&mut self, key: &str, value: String) -> Option<String> {
+        Context::set_state_value(self, key, value)
+    }
+
+    fn state_value(&self, key: &str) -> Option<String> {
+        Context::state_value(self, key).map(str::to_owned)
+    }
+
+    fn set_clipboard(&mut self, text: String) {
+        Context::set_clipboard(self, text);
+    }
+
+    fn reset_cursor(&mut self) {
+        Context::reset_cursor(self);
+    }
+
+    fn set_cursor(&mut self, shape: PointerShape) {
+        Context::set_cursor(self, shape);
+    }
+
+    fn quit(&mut self) {
+        Context::quit(self);
+    }
+
+    fn cancel_close(&mut self) {
+        Context::cancel_close(self);
+    }
+
+    fn repaint_handle(&self) -> RepaintHandle {
+        Context::repaint_handle(self)
+    }
+}
+
 const MOUSE_LEFT: u8 = 1;
 const MOUSE_RIGHT: u8 = 2;
 const MOUSE_MIDDLE: u8 = 4;
@@ -289,6 +356,8 @@ pub struct EngawaApp {
     state_path: Option<PathBuf>,
     pending_autosave: bool,
     last_autosave: Option<std::time::Instant>,
+    last_snapshot_width: u16,
+    last_snapshot_height: u16,
 }
 
 impl Default for EngawaApp {
@@ -335,6 +404,8 @@ impl EngawaApp {
             state_path: None,
             pending_autosave: false,
             last_autosave: None,
+            last_snapshot_width: 0,
+            last_snapshot_height: 0,
         }
     }
 
@@ -407,9 +478,9 @@ impl EngawaApp {
         self.status = format!("Error: {}", message.into());
     }
 
-    fn layout(&self, ctx: &Context) -> WorkspaceLayout {
+    fn layout(&self, ctx: &dyn AppContext) -> WorkspaceLayout {
         self.workspace
-            .layout(ctx.width, ctx.height, ctx.window_controls_width())
+            .layout(ctx.width(), ctx.height(), ctx.controls_width())
     }
 
     fn refresh_command_annotations(&mut self) {
@@ -514,7 +585,7 @@ impl EngawaApp {
         }
     }
 
-    fn process_background(&mut self, ctx: &mut Context) {
+    fn process_background(&mut self, ctx: &mut dyn AppContext) {
         self.flush_autosave(false);
         self.workspace.poll_directory_loads();
         let mut defined_changed = false;
@@ -1864,7 +1935,7 @@ impl EngawaApp {
         Ok(())
     }
 
-    fn submit_prompt(&mut self, _ctx: &mut Context) {
+    fn submit_prompt(&mut self, _ctx: &mut dyn AppContext) {
         let Some(Modal::Prompt {
             title,
             input,
@@ -2224,7 +2295,7 @@ impl EngawaApp {
         }
     }
 
-    fn submit_confirm(&mut self, ctx: &mut Context, skip_existing: bool) {
+    fn submit_confirm(&mut self, ctx: &mut dyn AppContext, skip_existing: bool) {
         let Some(Modal::Confirm { purpose, .. }) = self.modal.take() else {
             return;
         };
@@ -2272,7 +2343,7 @@ impl EngawaApp {
         }
     }
 
-    fn copy_directory_selection(&mut self, ctx: &mut Context, cut: bool) -> bool {
+    fn copy_directory_selection(&mut self, ctx: &mut dyn AppContext, cut: bool) -> bool {
         if self.modal.is_some() {
             return false;
         }
@@ -2330,7 +2401,7 @@ impl EngawaApp {
         Ok(())
     }
 
-    fn copy_focused_selection(&mut self, ctx: &mut Context, cut: bool) -> bool {
+    fn copy_focused_selection(&mut self, ctx: &mut dyn AppContext, cut: bool) -> bool {
         if self.modal.is_some() {
             return false;
         }
@@ -2766,7 +2837,7 @@ impl EngawaApp {
         true
     }
 
-    fn modal_key_action(&mut self, ctx: &mut Context, key: KeyEvent) -> ModalKeyAction {
+    fn modal_key_action(&mut self, ctx: &mut dyn AppContext, key: KeyEvent) -> ModalKeyAction {
         let Some(modal) = self.modal.as_mut() else {
             return ModalKeyAction::None;
         };
@@ -2775,7 +2846,7 @@ impl EngawaApp {
                 Key::Esc => ModalKeyAction::Cancel,
                 Key::Enter => ModalKeyAction::SubmitPrompt,
                 _ => {
-                    if input.handle_key(key, ctx.ticks) {
+                    if input.handle_key(key, ctx.ticks()) {
                         *error = None;
                     }
                     ModalKeyAction::None
@@ -2796,8 +2867,8 @@ impl EngawaApp {
         }
     }
 
-    fn handle_key(&mut self, ctx: &mut Context, key: KeyEvent) {
-        self.ticks = ctx.ticks;
+    fn handle_key(&mut self, ctx: &mut dyn AppContext, key: KeyEvent) {
+        self.ticks = ctx.ticks();
         if self.modal.is_some() {
             self.repl_completion = None;
             match self.modal_key_action(ctx, key) {
@@ -2820,7 +2891,7 @@ impl EngawaApp {
                 return;
             }
             if let Some(rename) = self.inline_rename.as_mut() {
-                rename.input.handle_key(key, ctx.ticks);
+                rename.input.handle_key(key, ctx.ticks());
             }
             return;
         }
@@ -3056,7 +3127,7 @@ impl EngawaApp {
             let handled = self
                 .workspace
                 .command_buffer_mut(target)
-                .map(|b| b.handle_key(key, ctx.ticks))
+                .map(|b| b.handle_key(key, ctx.ticks()))
                 .unwrap_or(false);
             if handled {
                 self.refresh_command_annotations();
@@ -3114,7 +3185,7 @@ impl EngawaApp {
                     Key::Char(' ') if !key.ctrl && !key.alt => preview_cursor = true,
                     Key::Char(' ') if key.ctrl => dir.toggle_cursor(),
                     Key::Char(ch) if !key.ctrl && !key.alt => {
-                        dir.type_ahead(ch, ctx.ticks);
+                        dir.type_ahead(ch, ctx.ticks());
                     }
                     Key::Enter => open_dir = true,
                     Key::Backspace => parent_dir = true,
@@ -3132,7 +3203,7 @@ impl EngawaApp {
                 },
                 PanelContent::Editor(ed) => {
                     let before = ed.buffer.text().to_string();
-                    if ed.buffer.handle_key(key, ctx.ticks) && ed.buffer.text() != before {
+                    if ed.buffer.handle_key(key, ctx.ticks()) && ed.buffer.text() != before {
                         status_update = Some(format!("{} (modified)", ed.file_name()));
                     }
                 }
@@ -3164,7 +3235,7 @@ impl EngawaApp {
                         close_repl_completion = true;
                     }
                     _ => {
-                        repl.input.handle_key(key, ctx.ticks);
+                        repl.input.handle_key(key, ctx.ticks());
                         repl_completion_update = Some(false);
                     }
                 },
@@ -3284,8 +3355,8 @@ impl EngawaApp {
         }
     }
 
-    fn handle_mouse(&mut self, ctx: &mut Context, m: MouseEvent) {
-        self.ticks = ctx.ticks;
+    fn handle_mouse(&mut self, ctx: &mut dyn AppContext, m: MouseEvent) {
+        self.ticks = ctx.ticks();
         match m.kind {
             MouseKind::Down(MouseButton::Left) => self.mouse_buttons |= MOUSE_LEFT,
             MouseKind::Down(MouseButton::Right) => self.mouse_buttons |= MOUSE_RIGHT,
@@ -3302,8 +3373,8 @@ impl EngawaApp {
         };
         if modal_kind != 0 {
             self.repl_completion = None;
-            let width = ctx.width;
-            let height = ctx.height;
+            let width = ctx.width();
+            let height = ctx.height();
             if modal_kind == 1 {
                 if matches!(m.kind, MouseKind::Down(MouseButton::Left)) {
                     let (trect, _) = modal_geometry(width, height);
@@ -3337,7 +3408,7 @@ impl EngawaApp {
         if self.command_completion.is_some() && matches!(m.kind, MouseKind::Down(MouseButton::Left))
         {
             let layout = self.layout(ctx);
-            if self.click_command_completion(&layout, ctx.width, ctx.height, m) {
+            if self.click_command_completion(&layout, ctx.width(), ctx.height(), m) {
                 return;
             }
         }
@@ -3835,7 +3906,7 @@ impl EngawaApp {
         }
     }
 
-    fn persist_layout(&mut self, ctx: &mut Context) {
+    fn persist_layout(&mut self, ctx: &mut dyn AppContext) {
         let data = self.workspace.serialize_persistence();
         if self.last_saved_layout.as_deref() != Some(data.as_str()) {
             let encoded = crate::workspace::hex_encode(&data);
@@ -3937,7 +4008,12 @@ impl EngawaApp {
         }
     }
 
-    fn update_hover_cursor(&mut self, ctx: &mut Context, layout: &WorkspaceLayout, m: MouseEvent) {
+    fn update_hover_cursor(
+        &mut self,
+        ctx: &mut dyn AppContext,
+        layout: &WorkspaceLayout,
+        m: MouseEvent,
+    ) {
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
         let entry_hit = self.directory_entry_at(layout, m.x, m.y);
@@ -4369,7 +4445,7 @@ impl EngawaApp {
         }
     }
 
-    fn handle_panel_mouse(&mut self, ctx: &mut Context, geom: PanelGeometry, m: MouseEvent) {
+    fn handle_panel_mouse(&mut self, ctx: &mut dyn AppContext, geom: PanelGeometry, m: MouseEvent) {
         let pid = geom.id;
         if !matches!(
             m.kind,
@@ -4461,7 +4537,7 @@ impl EngawaApp {
                             && m.y >= geom.content.y
                             && m.y < input_top
                         {
-                            repl.output.touch(ctx.ticks);
+                            repl.output.touch(ctx.ticks());
                         }
                     }
                 }
@@ -4514,13 +4590,13 @@ impl EngawaApp {
             && let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Editor(ed) = &mut panel.content
         {
-            ed.buffer.handle_mouse_edit(m, ctx.ticks);
+            ed.buffer.handle_mouse_edit(m, ctx.ticks());
         }
         if handle_repl_input
             && let Some(panel) = self.workspace.panel_mut(pid)
             && let PanelContent::Repl(repl) = &mut panel.content
         {
-            repl.input.handle_mouse_edit(m, ctx.ticks);
+            repl.input.handle_mouse_edit(m, ctx.ticks());
         }
         if let Some(paths) = pending_paths
             && !paths.is_empty()
@@ -4648,7 +4724,7 @@ impl EngawaApp {
         }
     }
 
-    fn handle_drag_mouse(&mut self, ctx: &mut Context, m: MouseEvent) {
+    fn handle_drag_mouse(&mut self, ctx: &mut dyn AppContext, m: MouseEvent) {
         let gesture = self.drag_gesture();
         let release_all = self.left_right_released();
         let Some(mut drag) = self.drag.take() else {
@@ -4926,7 +5002,7 @@ impl EngawaApp {
         }
     }
 
-    fn handle_paste(&mut self, ctx: &mut Context, text: String) {
+    fn handle_paste(&mut self, ctx: &mut dyn AppContext, text: String) {
         if let Some(Modal::Prompt { input, error, .. }) = self.modal.as_mut() {
             if input.paste_text(&text) {
                 *error = None;
@@ -4957,7 +5033,7 @@ impl EngawaApp {
             {
                 terminal.paste(&text);
             }
-            self.ticks = ctx.ticks;
+            self.ticks = ctx.ticks();
             return;
         }
         if matches!(
@@ -4986,7 +5062,7 @@ impl EngawaApp {
         if handled_repl {
             self.refresh_repl_completion(pid, false);
         }
-        self.ticks = ctx.ticks;
+        self.ticks = ctx.ticks();
     }
 
     fn draw_modal(&mut self, view: &mut View<'_>, width: u16, height: u16) {
@@ -5513,16 +5589,19 @@ fn resolve_path(input: &str, base: Option<&Path>) -> PathBuf {
     }
 }
 
-impl App for EngawaApp {
-    fn update(&mut self, ctx: &mut Context, event: Event) {
-        self.ticks = ctx.ticks;
+impl EngawaApp {
+    /// Drive the full application event pipeline with any [`AppContext`].
+    pub fn handle_event(&mut self, ctx: &mut dyn AppContext, event: Event) {
+        self.ticks = ctx.ticks();
+        self.last_snapshot_width = ctx.width();
+        self.last_snapshot_height = ctx.height();
         if !self.initialized {
             let handle = ctx.repaint_handle();
             self.repaint = Some(handle.clone());
             self.scheme.set_repaint_handle(handle.clone());
             self.tasks.set_repaint_handle(handle.clone());
             self.initialized = true;
-            if let Some(encoded) = ctx.state_value("layout").map(str::to_owned)
+            if let Some(encoded) = ctx.state_value("layout")
                 && let Some(data) = crate::workspace::hex_decode(&encoded)
                 && self
                     .workspace
@@ -5577,6 +5656,137 @@ impl App for EngawaApp {
         }
         self.refresh_command_annotations();
         self.persist_layout(ctx);
+    }
+
+    pub fn new_headless(start_dir: impl AsRef<Path>) -> Self {
+        let workspace = Workspace::new(start_dir);
+        let tasks = TaskManager::new();
+        let scheme = SchemeRuntime::start();
+        let mut repl_env = builtin_names();
+        repl_env.sort();
+        repl_env.dedup();
+        let defined: BTreeSet<String> = repl_env.iter().cloned().collect();
+        Self {
+            workspace,
+            tasks,
+            scheme,
+            defined,
+            status: "Ready. Headless session.".into(),
+            mode: CommandMode::Use,
+            modal: None,
+            drag: None,
+            mouse_buttons: 0,
+            ticks: 0,
+            initialized: false,
+            last_task_status: HashMap::new(),
+            file_clipboard: None,
+            pending_file_drag: None,
+            file_drag: None,
+            inline_rename: None,
+            ipc_events: Vec::new(),
+            last_saved_layout: None,
+            quit_requested: false,
+            repl_env,
+            repl_completion: None,
+            command_completion: None,
+            repaint: None,
+            state_path: None,
+            pending_autosave: false,
+            last_autosave: None,
+            last_snapshot_width: 120,
+            last_snapshot_height: 36,
+        }
+    }
+
+    pub fn status_text(&self) -> &str {
+        &self.status
+    }
+
+    pub fn workspace_ref(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
+        &mut self.workspace
+    }
+
+    pub fn snapshot_json(&self) -> String {
+        let mut out = String::new();
+        out.push('{');
+        out.push_str(&format!(
+            "\"width\":{},\"height\":{},\"ticks\":{},\"mode\":\"{}\",\"status\":\"{}\"",
+            self.last_snapshot_width,
+            self.last_snapshot_height,
+            self.ticks,
+            match self.mode {
+                CommandMode::Edit => "edit",
+                CommandMode::Use => "use",
+            },
+            json_escape(&self.status),
+        ));
+        out.push_str(&format!(
+            ",\"modal\":{},\"focus_panel\":{}",
+            self.modal.is_some(),
+            self.workspace
+                .focus_panel
+                .map(|id| id.0.to_string())
+                .unwrap_or_else(|| "null".into())
+        ));
+        out.push_str(",\"panels\":[");
+        let mut first = true;
+        for column in &self.workspace.columns {
+            for panel in &column.panels {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let path = panel
+                    .path_for_context()
+                    .map(|value| format!("\"{}\"", json_escape(&value)))
+                    .unwrap_or_else(|| "null".into());
+                let entries = match &panel.content {
+                    PanelContent::Directory(dir) => dir.entries.len(),
+                    _ => 0,
+                };
+                out.push_str(&format!(
+                    "{{\"id\":{},\"kind\":\"{}\",\"title\":\"{}\",\"path\":{},\"entries\":{}}}",
+                    panel.id.0,
+                    panel.kind_name(),
+                    json_escape(&panel.title()),
+                    path,
+                    entries
+                ));
+            }
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn set_snapshot_size(&mut self, width: u16, height: u16) {
+        self.last_snapshot_width = width;
+        self.last_snapshot_height = height;
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+impl App for EngawaApp {
+    fn update(&mut self, ctx: &mut Context, event: Event) {
+        self.handle_event(ctx, event);
     }
 
     fn draw(&mut self, view: &mut View<'_>) {
