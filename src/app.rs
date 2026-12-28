@@ -5411,7 +5411,7 @@ impl EngawaApp {
                 MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
                     let mut row = 0usize;
                     if let Some(buffer) = self.scroll_buffer_mut(&drag) {
-                        buffer.scrollbar_drag_to(m.y, drag.grab);
+                        buffer.scrollbar_drag_to_frac(m.fy(), drag.grab);
                         row = buffer.view_row();
                     }
                     self.drag_feedback = Some(DragFeedback {
@@ -5546,7 +5546,8 @@ impl EngawaApp {
             | MouseKind::Down(MouseButton::Middle) => {
                 let primary = matches!(m.kind, MouseKind::Down(MouseButton::Left));
                 if primary
-                    && let Some((pid, target, grab)) = self.scrollbar_target_at(&layout, m.x, m.y)
+                    && let Some((pid, target, grab)) =
+                        self.scrollbar_target_at(&layout, m.x, m.fy())
                 {
                     self.focus_panel(pid, &layout);
                     let mut state = ScrollDragState {
@@ -5558,7 +5559,7 @@ impl EngawaApp {
                     let mut row = 0usize;
                     if let Some(buffer) = self.scroll_buffer_mut(&state) {
                         state.start_row = buffer.view_row();
-                        buffer.scrollbar_drag_to(m.y, grab);
+                        buffer.scrollbar_drag_to_frac(m.fy(), grab);
                         row = buffer.view_row();
                     }
                     self.scroll_drag = Some(state);
@@ -6264,7 +6265,7 @@ impl EngawaApp {
                 return;
             }
         }
-        if self.scrollbar_target_at(layout, m.x, m.y).is_some() {
+        if self.scrollbar_target_at(layout, m.x, m.fy()).is_some() {
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
@@ -6354,8 +6355,9 @@ impl EngawaApp {
         &self,
         layout: &WorkspaceLayout,
         x: u16,
-        y: u16,
+        pointer_y: f32,
     ) -> Option<(PanelId, ScrollTarget, f32)> {
+        let y = pointer_y.floor().clamp(0.0, f32::from(u16::MAX)) as u16;
         let geom = layout.panel_at(x, y)?;
         let panel = self.workspace.panel(geom.id)?;
         let (target, buffer): (ScrollTarget, &LogicalBuffer) = match &panel.content {
@@ -6376,7 +6378,7 @@ impl EngawaApp {
             PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
         };
-        let grab = buffer.scrollbar_grab_offset(x, y)?;
+        let grab = buffer.scrollbar_grab_offset_frac(x, pointer_y)?;
         Some((geom.id, target, grab))
     }
 
@@ -11330,6 +11332,12 @@ mod tests {
         }
     }
 
+    fn test_mouse_frac(x: u16, y: u16, y_frac: u8, kind: MouseKind) -> MouseEvent {
+        let mut event = test_mouse(x, y, kind);
+        event.y_frac = y_frac;
+        event
+    }
+
     #[test]
     fn file_drag_feedback_uses_semantic_tone_operation_and_target() {
         let base = temp_base("drag-feedback");
@@ -11627,6 +11635,66 @@ mod tests {
             &mut ctx,
             test_mouse(sx, bottom_y, MouseKind::Up(MouseButton::Left)),
         );
+    }
+
+    #[test]
+    fn scrollbar_drag_uses_fractional_pointer_position() {
+        let mut app = EngawaApp::new();
+        let right = app.workspace.columns[1].id;
+        let output_text = (0..600)
+            .map(|index| format!("line {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pid = app
+            .workspace
+            .add_output_panel(Some(right), "Long text".into(), output_text);
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+        let mut screen = Buffer::new(100, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(100, 30, 0);
+        let geom = layout.panel(pid).unwrap();
+        let view_row = |app: &EngawaApp| match &app.workspace.panel(pid).unwrap().content {
+            PanelContent::Output(output) => output.buffer.view_row(),
+            _ => panic!("expected output panel"),
+        };
+        if let Some(panel) = app.workspace.panel_mut(pid)
+            && let PanelContent::Output(output) = &mut panel.content
+        {
+            output.buffer.set_view_row(0);
+        }
+        let sx = geom.content.right().saturating_sub(1);
+        let top_y = geom.content.y;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, top_y, MouseKind::Down(MouseButton::Left)),
+        );
+        let drag_y = top_y + 5;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse_frac(sx, drag_y, 0, MouseKind::Drag(MouseButton::Left)),
+        );
+        let low = view_row(&app);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse_frac(sx, drag_y, 128, MouseKind::Drag(MouseButton::Left)),
+        );
+        let mid = view_row(&app);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse_frac(sx, drag_y, 255, MouseKind::Drag(MouseButton::Left)),
+        );
+        let high = view_row(&app);
+        assert!(low < mid && mid < high, "{low} {mid} {high}");
+        assert!(
+            mid - low < 120,
+            "half-cell pointer motion must not jump the whole document: {low} -> {mid}"
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse_frac(sx, drag_y, 255, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(app.scroll_drag.is_none());
     }
 
     #[test]

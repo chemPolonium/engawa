@@ -327,7 +327,7 @@ struct TermSelection {
 #[derive(Clone, Copy, Debug)]
 struct ScrollbarDragState {
     mode: DragMode,
-    start_y: usize,
+    start_y: f32,
     start_offset: usize,
 }
 
@@ -596,7 +596,7 @@ impl TerminalEmulator {
         self.view_offset = 0;
     }
 
-    fn scroll_to_scrollbar_position(&mut self, local_y: usize, viewport_height: usize) {
+    fn scroll_to_scrollbar_position(&mut self, local_y: f32, viewport_height: usize) {
         if self.using_alt || self.scrollback.is_empty() {
             return;
         }
@@ -605,13 +605,14 @@ impl TerminalEmulator {
         let start = if viewport <= 1 {
             max_start
         } else {
-            let fraction = local_y.min(viewport - 1) as f32 / (viewport - 1) as f32;
+            let max_y = (viewport - 1) as f32;
+            let fraction = local_y.clamp(0.0, max_y) / max_y;
             (fraction * max_start as f32).round() as usize
         };
         self.view_offset = max_start.saturating_sub(start);
     }
 
-    fn begin_scrollbar_drag(&mut self, mode: DragMode, local_y: usize, viewport_height: usize) {
+    fn begin_scrollbar_drag(&mut self, mode: DragMode, local_y: f32, viewport_height: usize) {
         self.clear_selection();
         self.scrollbar_drag = Some(ScrollbarDragState {
             mode,
@@ -621,7 +622,7 @@ impl TerminalEmulator {
         self.update_scrollbar_drag(local_y, viewport_height);
     }
 
-    fn update_scrollbar_drag(&mut self, local_y: usize, viewport_height: usize) {
+    fn update_scrollbar_drag(&mut self, local_y: f32, viewport_height: usize) {
         let Some(drag) = self.scrollbar_drag else {
             return;
         };
@@ -631,10 +632,11 @@ impl TerminalEmulator {
                 if self.using_alt {
                     return;
                 }
-                let pixel_delta = local_y as i64 - drag.start_y as i64;
-                let offset = (drag.start_offset as i64 - pixel_delta * 3)
-                    .clamp(0, self.scrollback.len() as i64);
-                self.view_offset = offset as usize;
+                let delta = (local_y - drag.start_y) as f64 * 3.0;
+                let offset = (drag.start_offset as f64 - delta)
+                    .round()
+                    .clamp(0.0, self.scrollback.len() as f64) as usize;
+                self.view_offset = offset;
             }
             DragMode::Both => {}
         }
@@ -4188,6 +4190,7 @@ impl TerminalPanel {
         let selection_mode = mode.selection_mode();
         let local_col = m.x.saturating_sub(content.x) as usize;
         let local_row = m.y.saturating_sub(content.y) as usize;
+        let local_y = (m.fy() - f32::from(content.y)).max(0.0);
         let is_scrollbar_col = content.w > 1 && m.x == content.right().saturating_sub(1);
         let config = {
             let Ok(mut state) = self.state.lock() else {
@@ -4198,7 +4201,7 @@ impl TerminalPanel {
                     MouseKind::Drag(MouseButton::Left)
                     | MouseKind::Drag(MouseButton::Right)
                     | MouseKind::Move => {
-                        state.update_scrollbar_drag(local_row, content.h as usize);
+                        state.update_scrollbar_drag(local_y, content.h as usize);
                         return true;
                     }
                     MouseKind::Down(_) => {
@@ -4227,7 +4230,7 @@ impl TerminalPanel {
                 } else {
                     DragMode::Right
                 };
-                state.begin_scrollbar_drag(mode, local_row, content.h as usize);
+                state.begin_scrollbar_drag(mode, local_y, content.h as usize);
                 return true;
             }
             let reporting = state.mouse_reporting() && !m.shift;
@@ -5357,16 +5360,42 @@ mod tests {
         assert_eq!(emu.view_offset, 2);
         emu.scroll_to_bottom();
         assert_eq!(emu.view_offset, 0);
-        emu.scroll_to_scrollbar_position(0, 2);
+        emu.scroll_to_scrollbar_position(0.0, 2);
         assert_eq!(emu.view_offset, 2);
-        emu.scroll_to_scrollbar_position(1, 2);
+        emu.scroll_to_scrollbar_position(1.0, 2);
         assert_eq!(emu.view_offset, 0);
         emu.view_offset = 0;
-        emu.begin_scrollbar_drag(DragMode::Right, 1, 2);
-        emu.update_scrollbar_drag(0, 2);
+        emu.begin_scrollbar_drag(DragMode::Right, 1.0, 2);
+        emu.update_scrollbar_drag(0.0, 2);
         assert_eq!(emu.view_offset, 2);
         emu.scrollbar_drag = None;
         assert_eq!(emu.view_offset, 2);
+    }
+
+    #[test]
+    fn terminal_scrollbar_accepts_fractional_cell_coordinates() {
+        let mut emu = TerminalEmulator::new(10, 4);
+        for index in 0..500 {
+            emu.feed(format!("line {index}\r\n").as_bytes());
+        }
+        let max_start = emu.scrollback.len();
+        emu.scroll_to_scrollbar_position(2.0, 20);
+        let low = emu.view_offset;
+        emu.scroll_to_scrollbar_position(2.5, 20);
+        let mid = emu.view_offset;
+        emu.scroll_to_scrollbar_position(2.99, 20);
+        let high = emu.view_offset;
+        assert!(low > mid && mid > high, "{low} {mid} {high}");
+        assert!(low <= max_start);
+
+        // Right-button relative scrolling also updates smoothly within a row.
+        emu.view_offset = 100;
+        emu.begin_scrollbar_drag(DragMode::Right, 5.0, 20);
+        emu.update_scrollbar_drag(4.75, 20);
+        assert!(emu.view_offset > 100 && emu.view_offset < 103);
+        let previous = emu.view_offset;
+        emu.update_scrollbar_drag(4.5, 20);
+        assert!(emu.view_offset > previous && emu.view_offset <= 103);
     }
 
     #[test]
@@ -5374,8 +5403,8 @@ mod tests {
         let mut emu = TerminalEmulator::new(5, 2);
         emu.feed(b"1\r\n2\r\n3\r\n4");
         emu.view_offset = 1;
-        emu.begin_scrollbar_drag(DragMode::Right, 1, 2);
-        emu.update_scrollbar_drag(0, 2);
+        emu.begin_scrollbar_drag(DragMode::Right, 1.0, 2);
+        emu.update_scrollbar_drag(0.0, 2);
         assert_ne!(emu.view_offset, 1);
         assert_eq!(emu.pointer_drag_kind(), Some("scrollbar"));
         assert!(emu.cancel_pointer_drag());

@@ -596,24 +596,32 @@ impl LogicalBuffer {
             .is_some_and(|lane| lane.contains(x, y))
     }
 
-    /// Map a pointer row to the scrollbar track's continuous coordinate range
-    /// `0..=track`. Spreading the first and last cell over the full track
-    /// endpoints guarantees that dragging to either edge reaches the start or
-    /// end of the buffer even though the pointer stays within the panel.
-    fn scrollbar_pointer(lane: Rect, y: u16) -> f32 {
+    /// Map a continuous pointer row (`y + y_frac / 256`) to the scrollbar
+    /// track's coordinate range `0..=track`. Using sub-cell coordinates keeps
+    /// thumb drags smooth in pixel space instead of jumping a whole cell's
+    /// worth of document lines at once. Spreading the first and last cell over
+    /// the full track endpoints still guarantees that dragging to either edge
+    /// reaches the start or end of the buffer.
+    fn scrollbar_pointer(lane: Rect, pointer_y: f32) -> f32 {
         if lane.h <= 1 {
             return 0.0;
         }
-        let relative = i32::from(y) - i32::from(lane.y);
-        (relative as f32 / f32::from(lane.h - 1)) * f32::from(lane.h)
+        let span = f32::from(lane.h - 1);
+        if span <= 0.0 {
+            return 0.0;
+        }
+        let relative = (pointer_y - f32::from(lane.y)).max(0.0);
+        (relative / span * f32::from(lane.h)).clamp(0.0, f32::from(lane.h))
     }
 
     /// Compute the pointer's grab offset inside the scrollbar thumb when a
-    /// drag starts at `(x, y)`. Clicking the track recenters the thumb at the
-    /// pointer. Returns `None` when the scrollbar lane is not active.
-    pub fn scrollbar_grab_offset(&self, x: u16, y: u16) -> Option<f32> {
+    /// drag starts at `(x, pointer_y)`, where `pointer_y` is a continuous row
+    /// coordinate (`y + y_frac / 256`). Clicking the track recenters the thumb
+    /// at the pointer. Returns `None` when the scrollbar lane is not active.
+    pub fn scrollbar_grab_offset_frac(&self, x: u16, pointer_y: f32) -> Option<f32> {
         let lane = self.scrollbar_lane()?;
-        if !lane.contains(x, y) {
+        let row = pointer_y.floor() as i64;
+        if row < i64::from(lane.y) || row >= i64::from(lane.bottom()) || x != lane.x {
             return None;
         }
         let total = self.last_total_lines as f32;
@@ -630,7 +638,7 @@ impl LogicalBuffer {
         } else {
             0.0
         };
-        let pointer = Self::scrollbar_pointer(lane, y);
+        let pointer = Self::scrollbar_pointer(lane, pointer_y);
         if pointer >= start && pointer <= start + thumb {
             Some((pointer - start).clamp(0.0, thumb))
         } else {
@@ -638,10 +646,16 @@ impl LogicalBuffer {
         }
     }
 
-    /// Update the viewport from a drag position in the scrollbar lane. The
-    /// `grab_offset` is the distance (in cells) from the thumb top to the
-    /// pointer captured by [`LogicalBuffer::scrollbar_grab_offset`].
-    pub fn scrollbar_drag_to(&mut self, y: u16, grab_offset: f32) {
+    /// Integer-row convenience wrapper around
+    /// [`LogicalBuffer::scrollbar_grab_offset_frac`].
+    pub fn scrollbar_grab_offset(&self, x: u16, y: u16) -> Option<f32> {
+        self.scrollbar_grab_offset_frac(x, f32::from(y))
+    }
+
+    /// Update the viewport from a continuous drag position in the scrollbar
+    /// lane. The `grab_offset` is the distance (in cells) from the thumb top
+    /// to the pointer captured by [`LogicalBuffer::scrollbar_grab_offset_frac`].
+    pub fn scrollbar_drag_to_frac(&mut self, pointer_y: f32, grab_offset: f32) {
         let Some(lane) = self.scrollbar_lane() else {
             return;
         };
@@ -654,7 +668,7 @@ impl LogicalBuffer {
         let track = f32::from(lane.h);
         let thumb = ((track * viewport) / total).clamp(f32::EPSILON, track);
         let travel = (track - thumb).max(0.0);
-        let pointer = Self::scrollbar_pointer(lane, y);
+        let pointer = Self::scrollbar_pointer(lane, pointer_y);
         let start = (pointer - grab_offset).clamp(0.0, travel);
         let offset = if travel > 0.0 {
             ((start / travel) * max_offset).round() as usize
@@ -664,6 +678,12 @@ impl LogicalBuffer {
         self.view_row = offset.min(max_offset.max(0.0) as usize);
         self.scroll_to_cursor = false;
         self.follow_pending = false;
+    }
+
+    /// Integer-row convenience wrapper around
+    /// [`LogicalBuffer::scrollbar_drag_to_frac`].
+    pub fn scrollbar_drag_to(&mut self, y: u16, grab_offset: f32) {
+        self.scrollbar_drag_to_frac(f32::from(y), grab_offset);
     }
 
     /// Character ranges of each logical line: `(start, end)` excluding `\n`.
@@ -1619,6 +1639,45 @@ mod tests {
         buf.scrollbar_drag_to(7, bottom_grab);
         let max = buf.view_row();
         assert!(max >= 70, "dragging to the bottom reaches the end: {max}");
+    }
+
+    #[test]
+    fn scrollbar_drag_uses_fractional_row_coordinates() {
+        let mut buf = LogicalBuffer::readonly();
+        let text = (0..400)
+            .map(|index| format!("line {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        buf.set_text(&text);
+        let mut screen = Buffer::new(40, 10);
+        let mut view = screen.view();
+        let theme = Theme::orange();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 8),
+            &theme.palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        let x = 39;
+        let grab = buf.scrollbar_grab_offset_frac(x, 4.0).unwrap();
+        // All three positions share integer row 4; only the fractional part
+        // changes. They must still produce distinct, smoothly spaced rows.
+        buf.scrollbar_drag_to_frac(4.0, grab);
+        let low = buf.view_row();
+        buf.scrollbar_drag_to_frac(4.5, grab);
+        let mid = buf.view_row();
+        buf.scrollbar_drag_to_frac(4.99, grab);
+        let high = buf.view_row();
+        assert!(low < mid && mid < high, "{low} {mid} {high}");
+        assert!(
+            mid - low < 40,
+            "half a cell should not jump the whole document: {low} -> {mid}"
+        );
+        let bottom_grab = buf.scrollbar_grab_offset_frac(x, 7.99).unwrap();
+        buf.scrollbar_drag_to_frac(7.99, bottom_grab);
+        assert!(buf.view_row() >= 390, "fractional bottom reaches end");
     }
 
     #[test]
