@@ -1,6 +1,7 @@
 //! Canvat application shell: event routing, drawing and command dispatch.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,7 @@ use crate::commands::{InvocationContext, analyze_command_bar};
 use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
-use crate::panels::{SortKey, apply_batch_rename, build_batch_rename_pairs};
+use crate::panels::{EditorPanel, SortKey, apply_batch_rename, build_batch_rename_pairs};
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
@@ -27,6 +28,7 @@ enum DragGesture {
     Left,
     Right,
     Both,
+    Middle,
 }
 
 impl DragGesture {
@@ -35,6 +37,34 @@ impl DragGesture {
             DragGesture::Left => "move",
             DragGesture::Right => "copy",
             DragGesture::Both => "link",
+            DragGesture::Middle => "open",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileDropHover {
+    Panel(PanelId),
+    Column(ColumnId),
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileDropTarget {
+    Transfer { panel: PanelId, path: PathBuf },
+    OpenPanel { panel: PanelId },
+    OpenColumn { column: ColumnId },
+    OpenActiveColumn,
+}
+
+impl FileDropTarget {
+    fn hover(&self) -> FileDropHover {
+        match self {
+            FileDropTarget::Transfer { panel, .. } | FileDropTarget::OpenPanel { panel } => {
+                FileDropHover::Panel(*panel)
+            }
+            FileDropTarget::OpenColumn { column } => FileDropHover::Column(*column),
+            FileDropTarget::OpenActiveColumn => FileDropHover::Global,
         }
     }
 }
@@ -61,13 +91,29 @@ struct PendingFileDrag {
 struct FileDragState {
     source_panel: PanelId,
     sources: Vec<PathBuf>,
-    hover_target: Option<PanelId>,
+    hover_drop: Option<FileDropHover>,
     gesture: DragGesture,
+}
+
+struct InlineRename {
+    panel: PanelId,
+    path: PathBuf,
+    input: LogicalBuffer,
 }
 
 #[derive(Clone, Debug)]
 struct ReplCompletion {
     panel: PanelId,
+    replace_start: usize,
+    replace_end: usize,
+    prefix: String,
+    items: Vec<String>,
+    selected: usize,
+    explicit: bool,
+}
+
+struct CommandCompletion {
+    target: CommandTarget,
     replace_start: usize,
     replace_end: usize,
     prefix: String,
@@ -144,6 +190,9 @@ enum PromptPurpose {
         base_dir: PathBuf,
     },
     SetFilter {
+        panel: PanelId,
+    },
+    NavigatePath {
         panel: PanelId,
     },
     SearchPattern {
@@ -229,12 +278,17 @@ pub struct EngawaApp {
     file_clipboard: Option<FileClipboard>,
     pending_file_drag: Option<PendingFileDrag>,
     file_drag: Option<FileDragState>,
+    inline_rename: Option<InlineRename>,
     ipc_events: Vec<IpcEvent>,
     last_saved_layout: Option<String>,
     quit_requested: bool,
     repl_env: Vec<String>,
     repl_completion: Option<ReplCompletion>,
+    command_completion: Option<CommandCompletion>,
     repaint: Option<RepaintHandle>,
+    state_path: Option<PathBuf>,
+    pending_autosave: bool,
+    last_autosave: Option<std::time::Instant>,
 }
 
 impl Default for EngawaApp {
@@ -270,12 +324,50 @@ impl EngawaApp {
             file_clipboard: None,
             pending_file_drag: None,
             file_drag: None,
+            inline_rename: None,
             ipc_events: Vec::new(),
             last_saved_layout: None,
             quit_requested: false,
             repl_env,
             repl_completion: None,
+            command_completion: None,
             repaint: None,
+            state_path: None,
+            pending_autosave: false,
+            last_autosave: None,
+        }
+    }
+
+    pub fn set_state_path(&mut self, path: PathBuf) {
+        self.state_path = Some(path);
+    }
+
+    fn flush_autosave(&mut self, force: bool) {
+        if !self.pending_autosave {
+            return;
+        }
+        let Some(path) = self.state_path.clone() else {
+            self.pending_autosave = false;
+            return;
+        };
+        let now = std::time::Instant::now();
+        if !force
+            && self.last_autosave.is_some_and(|last| {
+                now.duration_since(last) < std::time::Duration::from_millis(500)
+            })
+        {
+            return;
+        }
+        let Some(data) = self.last_saved_layout.as_deref() else {
+            self.pending_autosave = false;
+            return;
+        };
+        let encoded = crate::workspace::hex_encode(data);
+        let mut persisted = canvat::PersistedState::load(&path);
+        persisted.set_value("layout", encoded);
+        if persisted.save(&path).is_ok() {
+            self.pending_autosave = false;
+            self.last_autosave = Some(now);
         }
     }
 
@@ -289,6 +381,8 @@ impl EngawaApp {
             DragGesture::Both
         } else if buttons & MOUSE_RIGHT != 0 {
             DragGesture::Right
+        } else if buttons & MOUSE_MIDDLE != 0 {
+            DragGesture::Middle
         } else {
             DragGesture::Left
         }
@@ -362,6 +456,7 @@ impl EngawaApp {
 
     fn focus_command_bar(&mut self, target: CommandTarget) {
         self.repl_completion = None;
+        self.command_completion = None;
         self.workspace.focus_command = Some(target);
         match target {
             CommandTarget::Global => {}
@@ -420,6 +515,7 @@ impl EngawaApp {
     }
 
     fn process_background(&mut self, ctx: &mut Context) {
+        self.flush_autosave(false);
         self.workspace.poll_directory_loads();
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
@@ -1449,6 +1545,198 @@ impl EngawaApp {
         });
     }
 
+    fn open_path_prompt(&mut self, pid: PanelId) {
+        let Some(path) = self
+            .workspace
+            .panel(pid)
+            .and_then(|panel| match &panel.content {
+                PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.open_prompt(
+            "Directory path:",
+            &path,
+            PromptPurpose::NavigatePath { panel: pid },
+        );
+    }
+
+    fn open_filter_prompt(&mut self, pid: PanelId) {
+        let initial = self
+            .workspace
+            .panel(pid)
+            .and_then(|p| match &p.content {
+                PanelContent::Directory(d) => Some(d.filter.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.open_prompt(
+            "Filter name contains:",
+            &initial,
+            PromptPurpose::SetFilter { panel: pid },
+        );
+    }
+
+    fn begin_inline_rename(&mut self, pid: PanelId) {
+        let Some(path) = self
+            .workspace
+            .panel(pid)
+            .and_then(|panel| match &panel.content {
+                PanelContent::Directory(dir) => dir.cursor_entry().map(|entry| entry.path.clone()),
+                _ => None,
+            })
+        else {
+            self.set_status("No item selected");
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut input = LogicalBuffer::editable(true);
+        input.set_show_scrollbar(false);
+        input.set_text(&name);
+        let len = input.text().chars().count();
+        input.set_cursor(len);
+        self.inline_rename = Some(InlineRename {
+            panel: pid,
+            path,
+            input,
+        });
+    }
+
+    fn commit_inline_rename(&mut self) {
+        let Some(existing) = self.inline_rename.as_ref() else {
+            return;
+        };
+        let value = existing.input.text().trim().to_string();
+        let path = existing.path.clone();
+        if value.is_empty() {
+            self.set_error("Name cannot be empty");
+            return;
+        }
+        if value.contains('/') || value.contains('\\') {
+            self.set_error("Name cannot contain path separators");
+            return;
+        }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let target = parent.join(&value);
+        if target == path {
+            self.inline_rename = None;
+            self.set_status("Rename unchanged");
+            return;
+        }
+        if target.exists() {
+            self.set_error(format!("destination already exists: {}", target.display()));
+            return;
+        }
+        self.inline_rename = None;
+        match std::fs::rename(&path, &target) {
+            Ok(()) => {
+                self.workspace.refresh_directories();
+                self.set_status(format!("Renamed to {}", target.display()));
+            }
+            Err(err) => self.set_error(format!("rename failed: {err}")),
+        }
+    }
+
+    fn preview_cursor_entry(&mut self, pid: PanelId) {
+        const PREVIEW_LIMIT: u64 = 256 * 1024;
+        let Some((path, is_dir, column)) = self.workspace.panel(pid).and_then(|panel| match &panel
+            .content
+        {
+            PanelContent::Directory(dir) => {
+                let entry = dir.cursor_entry()?;
+                Some((
+                    entry.path.clone(),
+                    entry.is_dir,
+                    self.workspace.panel_column(pid),
+                ))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        if is_dir {
+            self.set_status(format!("Directory: {}", path.display()));
+            return;
+        }
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) => {
+                self.set_error(format!("preview {}: {err}", path.display()));
+                return;
+            }
+        };
+        let mut bytes = Vec::new();
+        let mut reader = file.take(PREVIEW_LIMIT + 1);
+        if let Err(err) = reader.read_to_end(&mut bytes) {
+            self.set_error(format!("preview {}: {err}", path.display()));
+            return;
+        }
+        let truncated = bytes.len() as u64 > PREVIEW_LIMIT;
+        if truncated {
+            bytes.truncate(PREVIEW_LIMIT as usize);
+            for _ in 0..4 {
+                if std::str::from_utf8(&bytes).is_ok() {
+                    break;
+                }
+                bytes.pop();
+            }
+        }
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                self.set_status(format!(
+                    "Preview unavailable (binary file): {}",
+                    path.display()
+                ));
+                return;
+            }
+        };
+        if truncated {
+            text.push_str("\n… (truncated)");
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        self.workspace
+            .add_output_panel(column, format!("Preview {name}"), text);
+        self.set_status(format!("Previewing {}", path.display()));
+    }
+
+    fn cycle_focus_panel(&mut self, reverse: bool) {
+        let ids: Vec<PanelId> = self
+            .workspace
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter().map(|panel| panel.id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .workspace
+            .focus_panel
+            .and_then(|id| ids.iter().position(|panel| *panel == id));
+        let next = match (current, reverse) {
+            (Some(index), false) => (index + 1) % ids.len(),
+            (Some(index), true) => (index + ids.len() - 1) % ids.len(),
+            (None, false) => 0,
+            (None, true) => ids.len() - 1,
+        };
+        let id = ids[next];
+        self.workspace.focus_panel = Some(id);
+        self.workspace.focus_command = None;
+        self.repl_completion = None;
+        if let Some(column) = self.workspace.panel_column(id) {
+            self.workspace.active_column = Some(column);
+        }
+    }
+
     fn open_directory_cursor(&mut self, pid: PanelId) -> Result<(), String> {
         let Some((column, entry_path, is_dir)) = ({
             let Some((ci, _)) = self.workspace.panel_location(pid) else {
@@ -1687,6 +1975,29 @@ impl EngawaApp {
                 self.set_status("Filter applied");
                 Ok(())
             }
+            PromptPurpose::NavigatePath { panel } => (|| -> Result<(), String> {
+                let current = match self.workspace.panel(panel) {
+                    Some(panel) => match &panel.content {
+                        PanelContent::Directory(dir) => dir.path.clone(),
+                        _ => return Err("panel is not a directory".into()),
+                    },
+                    None => return Err("directory panel no longer exists".into()),
+                };
+                let target = resolve_path(&value, Some(&current));
+                if !target.is_dir() {
+                    return Err(format!("not a directory: {}", target.display()));
+                }
+                if let Some(panel) = self.workspace.panel_mut(panel)
+                    && let PanelContent::Directory(dir) = &mut panel.content
+                {
+                    dir.set_path(&target);
+                    dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
+                }
+                self.workspace.focus_panel = Some(panel);
+                self.workspace.focus_command = None;
+                self.set_status(format!("Directory: {}", target.display()));
+                Ok(())
+            })(),
             PromptPurpose::SearchPattern { panel } => {
                 self.start_search(panel, value);
                 Ok(())
@@ -2179,6 +2490,203 @@ impl EngawaApp {
         }
     }
 
+    fn refresh_command_completion(&mut self, explicit: bool) {
+        if self.mode != CommandMode::Edit {
+            self.command_completion = None;
+            return;
+        }
+        let Some(target) = self.workspace.focus_command else {
+            self.command_completion = None;
+            return;
+        };
+        let Some(buffer) = self.workspace.command_buffer(target) else {
+            self.command_completion = None;
+            return;
+        };
+        let text = buffer.text().to_string();
+        let cursor = buffer.cursor();
+        let chars: Vec<char> = text.chars().collect();
+        let cursor = cursor.min(chars.len());
+        let mut start = cursor;
+        while start > 0 && is_scheme_symbol_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = cursor;
+        while end < chars.len() && is_scheme_symbol_char(chars[end]) {
+            end += 1;
+        }
+        let prefix: String = chars[start..cursor].iter().collect();
+        if prefix.is_empty() && !explicit {
+            self.command_completion = None;
+            return;
+        }
+        if self.repl_env.is_empty() {
+            self.command_completion = None;
+            return;
+        }
+        let mut scored: Vec<(i32, String)> = self
+            .repl_env
+            .iter()
+            .filter_map(|name| {
+                if prefix.is_empty() {
+                    Some((0, name.clone()))
+                } else {
+                    fuzzy_match_indices(name, &prefix).map(|(score, _)| (score, name.clone()))
+                }
+            })
+            .collect();
+        scored.sort_by(|(score_a, name_a), (score_b, name_b)| {
+            score_a.cmp(score_b).then_with(|| name_a.cmp(name_b))
+        });
+        let mut seen = HashSet::new();
+        let items: Vec<String> = scored
+            .into_iter()
+            .filter(|(_, name)| seen.insert(name.to_lowercase()))
+            .take(64)
+            .map(|(_, name)| name)
+            .collect();
+        if items.is_empty() {
+            self.command_completion = None;
+            return;
+        }
+        let preserved = self
+            .command_completion
+            .as_ref()
+            .filter(|c| c.target == target && c.prefix == prefix && c.explicit == explicit)
+            .map(|c| c.selected.min(items.len().saturating_sub(1)))
+            .unwrap_or(0);
+        self.command_completion = Some(CommandCompletion {
+            target,
+            replace_start: start,
+            replace_end: end,
+            prefix,
+            items,
+            selected: preserved,
+            explicit,
+        });
+    }
+
+    fn move_command_completion(&mut self, delta: i32) {
+        if let Some(comp) = self.command_completion.as_mut() {
+            let len = comp.items.len();
+            if len == 0 {
+                return;
+            }
+            let current = comp.selected.min(len - 1) as i32;
+            comp.selected = (current + delta).rem_euclid(len as i32) as usize;
+        }
+    }
+
+    fn accept_command_completion(&mut self) {
+        let Some(comp) = self.command_completion.take() else {
+            return;
+        };
+        let Some(item) = comp.items.get(comp.selected).cloned() else {
+            return;
+        };
+        if let Some(buffer) = self.workspace.command_buffer_mut(comp.target) {
+            buffer.replace_range(comp.replace_start, comp.replace_end, &item);
+            buffer.touch(self.ticks);
+        }
+        self.refresh_command_annotations();
+    }
+
+    fn handle_command_completion_key(&mut self, key: KeyEvent) -> bool {
+        let Some(comp) = self.command_completion.as_ref() else {
+            return false;
+        };
+        if self.workspace.focus_command != Some(comp.target) || self.mode != CommandMode::Edit {
+            self.command_completion = None;
+            return false;
+        }
+        match key.key {
+            Key::Up if !key.ctrl && !key.alt => {
+                self.move_command_completion(-1);
+                true
+            }
+            Key::Down if !key.ctrl && !key.alt => {
+                self.move_command_completion(1);
+                true
+            }
+            Key::PageUp if !key.ctrl && !key.alt => {
+                self.move_command_completion(-8);
+                true
+            }
+            Key::PageDown if !key.ctrl && !key.alt => {
+                self.move_command_completion(8);
+                true
+            }
+            Key::Tab if !key.ctrl && !key.alt => {
+                self.accept_command_completion();
+                true
+            }
+            Key::Enter if !key.ctrl && !key.alt => {
+                self.accept_command_completion();
+                true
+            }
+            Key::Esc => {
+                self.command_completion = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn command_bar_rect(layout: &WorkspaceLayout, target: CommandTarget) -> Option<Rect> {
+        match target {
+            CommandTarget::Global => Some(layout.global_bar),
+            CommandTarget::Column(id) => layout
+                .columns
+                .iter()
+                .find(|column| column.id == id)
+                .map(|column| column.command_bar),
+            CommandTarget::Panel(id) => layout.panel(id).map(|panel| panel.command_bar),
+        }
+    }
+
+    fn click_command_completion(
+        &mut self,
+        layout: &WorkspaceLayout,
+        width: u16,
+        height: u16,
+        m: MouseEvent,
+    ) -> bool {
+        let Some(comp) = self.command_completion.as_ref() else {
+            return false;
+        };
+        let Some(bar) = Self::command_bar_rect(layout, comp.target) else {
+            self.command_completion = None;
+            return false;
+        };
+        let Some((rect, rows, start)) =
+            command_completion_layout(bar, width, height, comp.items.len(), comp.selected)
+        else {
+            self.command_completion = None;
+            return false;
+        };
+        if !rect.contains(m.x, m.y) {
+            self.command_completion = None;
+            return false;
+        }
+        let Some(row) = m.y.checked_sub(rect.y.saturating_add(1)).map(usize::from) else {
+            return true;
+        };
+        if row < rows {
+            let index = start + row;
+            let can_accept = self
+                .command_completion
+                .as_ref()
+                .is_some_and(|c| index < c.items.len());
+            if can_accept {
+                if let Some(comp) = self.command_completion.as_mut() {
+                    comp.selected = index;
+                }
+                self.accept_command_completion();
+            }
+        }
+        true
+    }
+
     fn handle_repl_completion_key(&mut self, key: KeyEvent) -> bool {
         let Some(comp) = self.repl_completion.as_ref() else {
             return false;
@@ -2298,6 +2806,21 @@ impl EngawaApp {
                 ModalKeyAction::SubmitConfirm => self.submit_confirm(ctx, false),
                 ModalKeyAction::SubmitConfirmSkip => self.submit_confirm(ctx, true),
                 ModalKeyAction::None => {}
+            }
+            return;
+        }
+        if self.inline_rename.is_some() {
+            if key.key == Key::Esc {
+                self.inline_rename = None;
+                self.set_status("Rename cancelled");
+                return;
+            }
+            if key.key == Key::Enter && !key.ctrl && !key.alt {
+                self.commit_inline_rename();
+                return;
+            }
+            if let Some(rename) = self.inline_rename.as_mut() {
+                rename.input.handle_key(key, ctx.ticks);
             }
             return;
         }
@@ -2425,6 +2948,18 @@ impl EngawaApp {
             });
             return;
         }
+        if key.ctrl
+            && !key.alt
+            && key.is_ctrl('l')
+            && let Some(pid) = self.workspace.focus_panel
+            && matches!(
+                self.workspace.panel(pid).map(|p| &p.content),
+                Some(PanelContent::Directory(_))
+            )
+        {
+            self.open_path_prompt(pid);
+            return;
+        }
         if key.ctrl && !key.alt && key.is_ctrl('s') {
             if let Some(pid) = self.workspace.focus_panel {
                 let is_editor = matches!(
@@ -2501,9 +3036,17 @@ impl EngawaApp {
         if let Some(target) = self.workspace.focus_command
             && self.mode == CommandMode::Edit
         {
+            if key.ctrl && !key.alt && key.is_ctrl(' ') {
+                self.refresh_command_completion(true);
+                return;
+            }
+            if self.handle_command_completion_key(key) {
+                return;
+            }
             if key.key == Key::Enter && !key.ctrl && !key.alt {
                 // Enter finishes editing and switches to use mode, matching
                 // the edit -> use click-command workflow.
+                self.command_completion = None;
                 self.mode = CommandMode::Use;
                 self.workspace.focus_command = None;
                 self.refresh_command_annotations();
@@ -2517,10 +3060,15 @@ impl EngawaApp {
                 .unwrap_or(false);
             if handled {
                 self.refresh_command_annotations();
+                self.refresh_command_completion(false);
             }
             return;
         }
         if self.handle_repl_completion_key(key) {
+            return;
+        }
+        if key.key == Key::Tab && !key.ctrl && !key.alt {
+            self.cycle_focus_panel(key.shift);
             return;
         }
 
@@ -2532,12 +3080,25 @@ impl EngawaApp {
         let mut open_dir = false;
         let mut submit_repl = false;
         let mut parent_dir = false;
+        let mut rename_cursor = false;
+        let mut filter_prompt = false;
+        let mut preview_cursor = false;
         let mut repl_completion_update: Option<bool> = None;
         let mut close_repl_completion = false;
 
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
                 PanelContent::Directory(dir) => match key.key {
+                    Key::Left if key.alt => {
+                        if dir.go_back() {
+                            status_update = Some(format!("Directory: {}", dir.path.display()));
+                        }
+                    }
+                    Key::Right if key.alt => {
+                        if dir.go_forward() {
+                            status_update = Some(format!("Directory: {}", dir.path.display()));
+                        }
+                    }
                     Key::Up => dir.move_cursor_rows(-1, key.shift),
                     Key::Down => dir.move_cursor_rows(1, key.shift),
                     Key::Left => dir.move_cursor(-1, key.shift),
@@ -2549,7 +3110,9 @@ impl EngawaApp {
                         let max = dir.entries.len().saturating_sub(1) as i32;
                         dir.move_cursor(max, key.shift);
                     }
-                    Key::Char(' ') if !key.ctrl => dir.toggle_cursor(),
+                    Key::Char('/') if !key.ctrl && !key.alt => filter_prompt = true,
+                    Key::Char(' ') if !key.ctrl && !key.alt => preview_cursor = true,
+                    Key::Char(' ') if key.ctrl => dir.toggle_cursor(),
                     Key::Char(ch) if !key.ctrl && !key.alt => {
                         dir.type_ahead(ch, ctx.ticks);
                     }
@@ -2560,8 +3123,10 @@ impl EngawaApp {
                         status_update =
                             Some("Use the `rm` command to delete selected files".into());
                     }
-                    Key::F(2) => {
-                        status_update = Some("Use the `ren` command to rename a file".into());
+                    Key::F(2) => rename_cursor = true,
+                    Key::F(5) => {
+                        dir.refresh();
+                        status_update = Some("Directory refreshed".into());
                     }
                     _ => {}
                 },
@@ -2667,6 +3232,15 @@ impl EngawaApp {
         if open_dir && let Err(err) = self.open_directory_cursor(pid) {
             self.set_error(err);
         }
+        if rename_cursor {
+            self.begin_inline_rename(pid);
+        }
+        if filter_prompt {
+            self.open_filter_prompt(pid);
+        }
+        if preview_cursor {
+            self.preview_cursor_entry(pid);
+        }
         if parent_dir {
             let moved = if let Some(panel) = self.workspace.panel_mut(pid)
                 && let PanelContent::Directory(dir) = &mut panel.content
@@ -2760,6 +3334,23 @@ impl EngawaApp {
             }
             return;
         }
+        if self.command_completion.is_some() && matches!(m.kind, MouseKind::Down(MouseButton::Left))
+        {
+            let layout = self.layout(ctx);
+            if self.click_command_completion(&layout, ctx.width, ctx.height, m) {
+                return;
+            }
+        }
+        if self.inline_rename.is_some()
+            && matches!(
+                m.kind,
+                MouseKind::Down(MouseButton::Left)
+                    | MouseKind::Down(MouseButton::Right)
+                    | MouseKind::Down(MouseButton::Middle)
+            )
+        {
+            self.inline_rename = None;
+        }
         if self.drag.is_some() {
             self.handle_drag_mouse(ctx, m);
             return;
@@ -2770,6 +3361,7 @@ impl EngawaApp {
             m.kind,
             MouseKind::Down(MouseButton::Left)
                 | MouseKind::Down(MouseButton::Right)
+                | MouseKind::Down(MouseButton::Middle)
                 | MouseKind::ScrollUp
                 | MouseKind::ScrollDown
         ) && let Some(pid) = self.workspace.focus_panel
@@ -2781,13 +3373,16 @@ impl EngawaApp {
             terminal.handle_mouse(m, geom.content, left, right);
             if matches!(m.kind, MouseKind::Move) {
                 self.update_directory_path_hover(&layout, None);
+                self.update_directory_entry_hover(&layout, None);
             }
             return;
         }
         let gesture = self.drag_gesture();
         if self.file_drag.is_some() || self.pending_file_drag.is_some() {
             match m.kind {
-                MouseKind::Drag(MouseButton::Left) | MouseKind::Drag(MouseButton::Right) => {
+                MouseKind::Drag(MouseButton::Left)
+                | MouseKind::Drag(MouseButton::Right)
+                | MouseKind::Drag(MouseButton::Middle) => {
                     if let Some(pending) = self.pending_file_drag.as_mut() {
                         pending.gesture = gesture;
                     }
@@ -2800,7 +3395,7 @@ impl EngawaApp {
                             self.file_drag = Some(FileDragState {
                                 source_panel: pending.panel,
                                 sources: pending.sources,
-                                hover_target: None,
+                                hover_drop: None,
                                 gesture: pending.gesture,
                             });
                         } else {
@@ -2826,7 +3421,7 @@ impl EngawaApp {
                 MouseKind::Up(MouseButton::Left)
                 | MouseKind::Up(MouseButton::Right)
                 | MouseKind::Up(MouseButton::Middle) => {
-                    if !self.left_right_released() {
+                    if self.mouse_buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE) != 0 {
                         return;
                     }
                     let layout = self.layout(ctx);
@@ -2835,7 +3430,9 @@ impl EngawaApp {
                     ctx.reset_cursor();
                     return;
                 }
-                MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+                MouseKind::Down(MouseButton::Left)
+                | MouseKind::Down(MouseButton::Right)
+                | MouseKind::Down(MouseButton::Middle) => {
                     if let Some(pending) = self.pending_file_drag.as_mut() {
                         pending.gesture = gesture;
                         return;
@@ -2850,7 +3447,9 @@ impl EngawaApp {
         }
         let layout = self.layout(ctx);
         match m.kind {
-            MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
+            MouseKind::Down(MouseButton::Left)
+            | MouseKind::Down(MouseButton::Right)
+            | MouseKind::Down(MouseButton::Middle) => {
                 let primary = matches!(m.kind, MouseKind::Down(MouseButton::Left));
                 if primary && layout.mode_button.contains(m.x, m.y) {
                     self.mode.toggle();
@@ -2870,6 +3469,7 @@ impl EngawaApp {
                         DragGesture::Left => self.begin_panel_drag(geom, &layout, m),
                         DragGesture::Right => self.begin_panel_swap(geom, &layout, m),
                         DragGesture::Both => self.begin_panel_balance(geom, &layout),
+                        DragGesture::Middle => {}
                     }
                     return;
                 }
@@ -2902,6 +3502,7 @@ impl EngawaApp {
                             self.drag = Some(DragState::ColumnBalance);
                             self.set_status("Hold both buttons and release to balance columns");
                         }
+                        DragGesture::Middle => {}
                     }
                     return;
                 }
@@ -2966,7 +3567,6 @@ impl EngawaApp {
                 ctx.reset_cursor();
             }
             MouseKind::ScrollLeft | MouseKind::ScrollRight => {}
-            MouseKind::Down(MouseButton::Middle) => {}
             MouseKind::Drag(_) => {}
         }
     }
@@ -3241,6 +3841,8 @@ impl EngawaApp {
             let encoded = crate::workspace::hex_encode(&data);
             ctx.set_state_value("layout", encoded);
             self.last_saved_layout = Some(data);
+            self.pending_autosave = true;
+            self.flush_autosave(false);
         }
     }
 
@@ -3477,56 +4079,83 @@ impl EngawaApp {
         &self,
         layout: &WorkspaceLayout,
         m: MouseEvent,
-    ) -> Option<(PanelId, PathBuf)> {
-        let id = layout.panel_at(m.x, m.y)?.id;
-        let panel = self.workspace.panel(id)?;
-        let PanelContent::Directory(dir) = &panel.content else {
-            return None;
-        };
-        // A breadcrumb segment is a directory target even inside the panel the
-        // drag started from (for example moving a file to a parent folder).
-        if let Some(HotspotAction::DirectoryPath(path)) = dir.buffer.hotspot_at(m.x, m.y) {
-            return Some((id, path));
+        gesture: DragGesture,
+        source_panel: Option<PanelId>,
+    ) -> Option<FileDropTarget> {
+        if layout.global_bar.contains(m.x, m.y) {
+            return Some(FileDropTarget::OpenActiveColumn);
         }
-        if self
-            .file_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_panel == id)
+        if let Some(geom) = layout.panel_at(m.x, m.y) {
+            // Dropping on a panel tag/title (or middle-dragging anywhere on a
+            // panel) opens the item here instead of transferring it.
+            if geom.header.contains(m.x, m.y) || gesture == DragGesture::Middle {
+                return Some(FileDropTarget::OpenPanel { panel: geom.id });
+            }
+            let panel = self.workspace.panel(geom.id)?;
+            if let PanelContent::Directory(dir) = &panel.content {
+                // A breadcrumb segment is a directory target even inside the
+                // panel the drag started from.
+                if let Some(HotspotAction::DirectoryPath(path)) = dir.buffer.hotspot_at(m.x, m.y) {
+                    return Some(FileDropTarget::Transfer {
+                        panel: geom.id,
+                        path,
+                    });
+                }
+                if source_panel == Some(geom.id) {
+                    return None;
+                }
+                return Some(FileDropTarget::Transfer {
+                    panel: geom.id,
+                    path: dir.path.clone(),
+                });
+            }
+            return Some(FileDropTarget::OpenPanel { panel: geom.id });
+        }
+        if let Some(column) = layout.column_at_x(m.x)
+            && m.y >= column.rect.y
+            && m.y < column.rect.bottom()
         {
-            return None;
+            return Some(FileDropTarget::OpenColumn { column: column.id });
         }
-        Some((id, dir.path.clone()))
+        None
     }
 
     fn update_file_drag(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
         self.update_directory_entry_hover(layout, None);
-        let target = self.file_drop_target(layout, m);
-        let count = self
+        let (gesture, source_panel, count) = self
             .file_drag
             .as_ref()
-            .map(|drag| drag.sources.len())
-            .unwrap_or(0);
-        let gesture = self
-            .file_drag
-            .as_ref()
-            .map(|drag| drag.gesture)
-            .unwrap_or(DragGesture::Left);
+            .map(|drag| (drag.gesture, Some(drag.source_panel), drag.sources.len()))
+            .unwrap_or((DragGesture::Left, None, 0));
+        let target = self.file_drop_target(layout, m, gesture, source_panel);
         if let Some(drag) = self.file_drag.as_mut() {
-            drag.hover_target = target.as_ref().map(|(id, _)| *id);
+            drag.hover_drop = target.as_ref().map(FileDropTarget::hover);
         }
-        if let Some((_, path)) = target {
-            self.set_status(format!(
-                "Drop to {} {count} item(s) into {}",
-                gesture.verb(),
-                path.display()
-            ));
-        } else {
-            self.set_status(format!(
-                "Dragging {count} item(s) ({}) — drop on a directory panel",
-                gesture.verb()
-            ));
+        match target {
+            Some(FileDropTarget::Transfer { path, .. }) => {
+                self.set_status(format!(
+                    "Drop to {} {count} item(s) into {}",
+                    gesture.verb(),
+                    path.display()
+                ));
+            }
+            Some(FileDropTarget::OpenPanel { .. }) => {
+                self.set_status(format!("Drop to open {count} item(s) here"));
+            }
+            Some(FileDropTarget::OpenColumn { .. }) => {
+                self.set_status(format!("Drop to open {count} item(s) in this column"));
+            }
+            Some(FileDropTarget::OpenActiveColumn) => {
+                self.set_status(format!("Drop to open {count} item(s) in the active column"));
+            }
+            None => {
+                self.set_status(format!(
+                    "Dragging {count} item(s) ({}) — drop on a directory to transfer, or a panel/column to open",
+                    gesture.verb()
+                ));
+            }
         }
     }
 
@@ -3535,15 +4164,182 @@ impl EngawaApp {
             return;
         };
         self.clear_directory_hover();
-        if let Some((_, target)) = self.file_drop_target(layout, m) {
-            match drag.gesture {
-                DragGesture::Left => self.request_transfer(drag.sources, target, true),
-                DragGesture::Right => self.request_transfer(drag.sources, target, false),
-                DragGesture::Both => self.link_files_to_directory(drag.sources, target),
+        match self.file_drop_target(layout, m, drag.gesture, Some(drag.source_panel)) {
+            Some(FileDropTarget::Transfer { path, .. }) => match drag.gesture {
+                DragGesture::Left => self.request_transfer(drag.sources, path, true),
+                DragGesture::Right => self.request_transfer(drag.sources, path, false),
+                DragGesture::Both => self.link_files_to_directory(drag.sources, path),
+                DragGesture::Middle => {
+                    if let Some(column) = self.workspace.active_column {
+                        self.open_paths_in_column(column, drag.sources);
+                    }
+                }
+            },
+            Some(FileDropTarget::OpenPanel { panel }) => {
+                self.open_paths_at_panel(panel, drag.sources);
             }
-        } else {
-            self.set_status("File drag cancelled");
+            Some(FileDropTarget::OpenColumn { column }) => {
+                self.open_paths_in_column(column, drag.sources);
+            }
+            Some(FileDropTarget::OpenActiveColumn) => {
+                if let Some(column) = self
+                    .workspace
+                    .active_column
+                    .or_else(|| self.workspace.default_target_column(None))
+                {
+                    self.open_paths_in_column(column, drag.sources);
+                }
+            }
+            None => {
+                self.set_status(
+                    "File drag cancelled — drop on a directory to transfer, or a panel/column to open",
+                );
+            }
         }
+    }
+
+    fn quote_path_for_shell(path: &Path) -> String {
+        let mut quoted = String::from("\"");
+        for ch in path.display().to_string().chars() {
+            if ch == '"' {
+                quoted.push_str("\\\"");
+            } else {
+                quoted.push(ch);
+            }
+        }
+        quoted.push_str("\" ");
+        quoted
+    }
+
+    fn open_paths_in_column(&mut self, column: ColumnId, sources: Vec<PathBuf>) {
+        let mut opened = 0usize;
+        let mut first_error = None;
+        for path in sources {
+            if path.is_dir() {
+                self.workspace.add_directory_panel(Some(column), path);
+                opened += 1;
+            } else if path.is_file() {
+                match self.workspace.add_editor_panel(Some(column), path) {
+                    Ok(_) => opened += 1,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            } else if first_error.is_none() {
+                first_error = Some(format!("not found: {}", path.display()));
+            }
+        }
+        if opened > 0 {
+            self.workspace.active_column = Some(column);
+            self.workspace.focus_command = None;
+            self.set_status(format!("Opened {opened} item(s)"));
+        }
+        if let Some(err) = first_error {
+            self.set_error(err);
+        }
+    }
+
+    fn open_paths_at_panel(&mut self, panel: PanelId, sources: Vec<PathBuf>) {
+        let Some(column) = self.workspace.panel_column(panel) else {
+            return;
+        };
+        if sources.len() == 1 {
+            let path = sources[0].clone();
+            enum PanelKind {
+                Directory,
+                Editor { dirty: bool },
+                Terminal,
+                Repl,
+                Other,
+            }
+            let kind = self
+                .workspace
+                .panel(panel)
+                .map(|panel| match &panel.content {
+                    PanelContent::Directory(_) => PanelKind::Directory,
+                    PanelContent::Editor(ed) => PanelKind::Editor {
+                        dirty: ed.is_dirty(),
+                    },
+                    PanelContent::Terminal(_) => PanelKind::Terminal,
+                    PanelContent::Repl(_) => PanelKind::Repl,
+                    _ => PanelKind::Other,
+                })
+                .unwrap_or(PanelKind::Other);
+            match kind {
+                PanelKind::Directory if path.is_dir() => {
+                    if let Some(panel_mut) = self.workspace.panel_mut(panel)
+                        && let PanelContent::Directory(dir) = &mut panel_mut.content
+                    {
+                        dir.set_path(&path);
+                        dir.ensure_cursor_visible(dir.buffer.last_content_height().max(1));
+                    }
+                    self.workspace.focus_panel = Some(panel);
+                    self.workspace.active_column = Some(column);
+                    self.workspace.focus_command = None;
+                    self.set_status(format!("Directory: {}", path.display()));
+                    return;
+                }
+                PanelKind::Editor { dirty } if path.is_file() => {
+                    if dirty {
+                        self.set_error(
+                            "Editor has unsaved changes; save or close it before opening another file",
+                        );
+                        return;
+                    }
+                    match EditorPanel::open(&path) {
+                        Ok(editor) => {
+                            if let Some(panel_mut) = self.workspace.panel_mut(panel) {
+                                panel_mut.content = PanelContent::Editor(editor);
+                            }
+                            self.workspace.focus_panel = Some(panel);
+                            self.workspace.active_column = Some(column);
+                            self.workspace.focus_command = None;
+                            self.set_status(format!("Opened {}", path.display()));
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                    return;
+                }
+                PanelKind::Terminal => {
+                    let text: String = sources
+                        .iter()
+                        .map(|path| Self::quote_path_for_shell(path))
+                        .collect();
+                    if let Some(panel_mut) = self.workspace.panel_mut(panel)
+                        && let PanelContent::Terminal(terminal) = &mut panel_mut.content
+                    {
+                        terminal.write_bytes(text.as_bytes());
+                    }
+                    self.workspace.focus_panel = Some(panel);
+                    self.workspace.active_column = Some(column);
+                    self.workspace.focus_command = None;
+                    self.set_status("Inserted path(s) into terminal");
+                    return;
+                }
+                PanelKind::Repl => {
+                    let text: String = sources
+                        .iter()
+                        .map(|path| Self::quote_path_for_shell(path))
+                        .collect();
+                    if let Some(panel_mut) = self.workspace.panel_mut(panel)
+                        && let PanelContent::Repl(repl) = &mut panel_mut.content
+                    {
+                        let len = repl.input.text().chars().count();
+                        repl.input.set_cursor(len);
+                        repl.input.insert_text(&text);
+                    }
+                    self.workspace.focus_panel = Some(panel);
+                    self.workspace.active_column = Some(column);
+                    self.workspace.focus_command = None;
+                    self.set_status("Inserted path(s) into REPL input");
+                    return;
+                }
+                PanelKind::Directory | PanelKind::Editor { .. } | PanelKind::Other => {}
+            }
+        }
+        self.open_paths_in_column(column, sources);
     }
 
     fn link_files_to_directory(&mut self, sources: Vec<PathBuf>, target: PathBuf) {
@@ -3577,7 +4373,9 @@ impl EngawaApp {
         let pid = geom.id;
         if !matches!(
             m.kind,
-            MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right)
+            MouseKind::Down(MouseButton::Left)
+                | MouseKind::Down(MouseButton::Right)
+                | MouseKind::Down(MouseButton::Middle)
         ) {
             return;
         }
@@ -3591,6 +4389,7 @@ impl EngawaApp {
         let mut task_action: Option<(u64, TaskHotspot)> = None;
         let mut ipc_region: Option<String> = None;
         let mut navigated_path: Option<PathBuf> = None;
+        let mut edit_path_panel: Option<PanelId> = None;
         let mut search_open: Option<String> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
@@ -3636,6 +4435,9 @@ impl EngawaApp {
                             dir.ensure_cursor_visible(content_h);
                             pending_paths = Some(dir.selected_paths());
                         }
+                    } else if left_button && m.y == geom.content.y {
+                        // Click blank space on the path/tag row to edit it.
+                        edit_path_panel = Some(pid);
                     }
                 }
                 PanelContent::Editor(ed) => {
@@ -3704,6 +4506,9 @@ impl EngawaApp {
         }
         if let Some(path) = navigated_path {
             self.set_status(format!("Directory: {}", path.display()));
+        }
+        if let Some(pid) = edit_path_panel {
+            self.open_path_prompt(pid);
         }
         if handle_edit
             && let Some(panel) = self.workspace.panel_mut(pid)
@@ -4223,6 +5028,9 @@ impl EngawaApp {
                         PromptPurpose::SetFilter { .. } => {
                             "Enter filter text  ·  Enter apply  ·  Esc cancel"
                         }
+                        PromptPurpose::NavigatePath { .. } => {
+                            "Enter directory path  ·  Enter go  ·  Esc cancel"
+                        }
                         PromptPurpose::SearchPattern { .. } => {
                             "Enter search pattern  ·  Enter search  ·  Esc cancel"
                         }
@@ -4526,27 +5334,57 @@ fn repl_completion_layout(
     Some((rect, rows, start))
 }
 
-fn draw_repl_completion_popup(
+fn command_completion_layout(
+    bar: Rect,
+    width: u16,
+    height: u16,
+    item_count: usize,
+    selected: usize,
+) -> Option<(Rect, usize, usize)> {
+    if item_count == 0 || bar.is_empty() || width < 8 || height < 4 {
+        return None;
+    }
+    let rows = item_count.min(8);
+    let popup_h = rows as u16 + 2;
+    let max_w = width.saturating_sub(2).max(8);
+    let desired = bar.w.saturating_sub(2).clamp(12, 52);
+    let popup_w = desired.min(max_w).max(8);
+    let max_x = width.saturating_sub(popup_w);
+    let x = bar.x.saturating_add(1).min(max_x);
+    let below = bar.bottom();
+    let y = if below.saturating_add(popup_h) <= height {
+        below
+    } else if bar.y >= popup_h {
+        bar.y - popup_h
+    } else {
+        height.saturating_sub(popup_h)
+    };
+    let max_start = item_count.saturating_sub(rows);
+    let start = selected.saturating_sub(rows / 2).min(max_start);
+    Some((Rect::new(x, y, popup_w, popup_h), rows, start))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_completion_items(
     view: &mut View<'_>,
-    content: Rect,
-    comp: &ReplCompletion,
+    rect: Rect,
+    rows: usize,
+    start: usize,
+    items: &[String],
+    selected_item: usize,
+    prefix: &str,
     p: &canvat::ThemePalette,
 ) {
-    let Some((rect, rows, start)) =
-        repl_completion_layout(content, comp.items.len(), comp.selected)
-    else {
-        return;
-    };
     let mut pop = view.region(rect);
     let area = Rect::new(0, 0, rect.w, rect.h);
     pop.fill_style(area, Style::new().fg(p.text).bg(p.popup));
     pop.outline(area, Line::thin(p.border));
     for row in 0..rows {
         let index = start + row;
-        let Some(item) = comp.items.get(index) else {
+        let Some(item) = items.get(index) else {
             break;
         };
-        let selected = index == comp.selected;
+        let selected = index == selected_item;
         let row_area = Rect::new(1, (row + 1) as u16, rect.w.saturating_sub(2), 1);
         let mut row_view = pop.region(row_area);
         if selected {
@@ -4561,7 +5399,7 @@ fn draw_repl_completion_popup(
                 Style::new().fg(p.background).bg(p.primary).bold(),
             );
         } else {
-            let matched = fuzzy_match_indices(item, &comp.prefix)
+            let matched = fuzzy_match_indices(item, prefix)
                 .map(|(_, indices)| indices)
                 .unwrap_or_default();
             let mut used = 0u16;
@@ -4578,6 +5416,54 @@ fn draw_repl_completion_popup(
             }
         }
     }
+}
+
+fn draw_command_completion_popup(
+    view: &mut View<'_>,
+    bar: Rect,
+    width: u16,
+    height: u16,
+    comp: &CommandCompletion,
+    p: &canvat::ThemePalette,
+) {
+    let Some((rect, rows, start)) =
+        command_completion_layout(bar, width, height, comp.items.len(), comp.selected)
+    else {
+        return;
+    };
+    draw_completion_items(
+        view,
+        rect,
+        rows,
+        start,
+        &comp.items,
+        comp.selected,
+        &comp.prefix,
+        p,
+    );
+}
+
+fn draw_repl_completion_popup(
+    view: &mut View<'_>,
+    content: Rect,
+    comp: &ReplCompletion,
+    p: &canvat::ThemePalette,
+) {
+    let Some((rect, rows, start)) =
+        repl_completion_layout(content, comp.items.len(), comp.selected)
+    else {
+        return;
+    };
+    draw_completion_items(
+        view,
+        rect,
+        rows,
+        start,
+        &comp.items,
+        comp.selected,
+        &comp.prefix,
+        p,
+    );
 }
 
 fn is_interactive_shell_command(line: &str) -> bool {
@@ -4669,6 +5555,7 @@ impl App for EngawaApp {
                 ctx.reset_cursor();
             }
             Event::CloseRequested => {
+                self.flush_autosave(true);
                 let dirty = self
                     .workspace
                     .columns
@@ -4925,12 +5812,11 @@ impl App for EngawaApp {
                         );
                     }
                 }
-                if self
-                    .file_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.hover_target == Some(panel_geom.id))
+                if let Some(FileDropHover::Panel(id)) =
+                    self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
+                    && id == panel_geom.id
                 {
-                    view.outline(panel_geom.content, Line::medium(p.accent));
+                    view.outline(panel_geom.rect, Line::medium(p.accent));
                 }
                 // Boundary rule at panel top (does not occupy a cell).
                 if panel_geom.rect.y > col_geom.body.y {
@@ -4941,6 +5827,51 @@ impl App for EngawaApp {
                         Line::thin(p.border_soft),
                     );
                 }
+            }
+            if let Some(FileDropHover::Column(id)) =
+                self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
+                && id == col_geom.id
+            {
+                view.outline(col_geom.rect, Line::medium(p.accent));
+            }
+        }
+        if let Some(FileDropHover::Global) =
+            self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
+        {
+            view.outline(layout.global_bar, Line::medium(p.accent));
+        }
+        if let Some(comp) = self.command_completion.as_ref()
+            && let Some(bar) = Self::command_bar_rect(&layout, comp.target)
+        {
+            draw_command_completion_popup(view, bar, width, height, comp, &p);
+        }
+        let ticks = self.ticks;
+        if let Some(rename) = self.inline_rename.as_mut()
+            && let Some(geom) = layout.panel(rename.panel)
+            && geom.content.h > 0
+        {
+            let area = Rect::new(geom.content.x, geom.content.y, geom.content.w, 1);
+            view.fill_style(area, Style::new().fg(p.text).bg(p.input));
+            view.outline(area, Line::medium(p.accent));
+            let label = "Rename: ";
+            view.print(
+                area.x.saturating_add(1),
+                area.y,
+                label,
+                Style::new().fg(p.accent).bg(p.input).bold(),
+            );
+            let label_w = text_width(label);
+            let input_x = area.x.saturating_add(1).saturating_add(label_w);
+            let input_w = area.w.saturating_sub(label_w).saturating_sub(2);
+            if input_w > 0 {
+                rename.input.render(
+                    view,
+                    Rect::new(input_x, area.y, input_w, 1),
+                    &p,
+                    p.input,
+                    true,
+                    ticks,
+                );
             }
         }
 
@@ -5194,10 +6125,11 @@ mod tests {
     }
 
     #[test]
-    fn file_drag_gestures_map_to_move_copy_and_link() {
+    fn file_drag_gestures_map_to_move_copy_link_and_open() {
         assert_eq!(DragGesture::Left.verb(), "move");
         assert_eq!(DragGesture::Right.verb(), "copy");
         assert_eq!(DragGesture::Both.verb(), "link");
+        assert_eq!(DragGesture::Middle.verb(), "open");
     }
 
     #[test]
@@ -5232,10 +6164,16 @@ mod tests {
         app.file_drag = Some(FileDragState {
             source_panel: panel_id,
             sources: vec![expected.clone()],
-            hover_target: None,
+            hover_drop: None,
             gesture: DragGesture::Left,
         });
-        assert_eq!(app.file_drop_target(&layout, m), Some((panel_id, expected)));
+        assert_eq!(
+            app.file_drop_target(&layout, m, DragGesture::Left, Some(panel_id)),
+            Some(FileDropTarget::Transfer {
+                panel: panel_id,
+                path: expected
+            })
+        );
     }
 
     #[test]
@@ -5286,6 +6224,143 @@ mod tests {
         {
             assert_eq!(dir.path, inner);
         }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn drag_drop_classifies_transfer_open_column_and_global_targets() {
+        let base = temp_base("drop-targets");
+        let inner = base.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(base.join("note.txt"), b"hello").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let layout = app.workspace.layout(120, 30, 0);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        let geom = layout.panel(dir_panel).unwrap();
+        let mouse = |x, y, kind| MouseEvent {
+            x,
+            y,
+            x_frac: 0,
+            y_frac: 0,
+            kind,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        // Directory body transfers; header opens in place.
+        let body = mouse(geom.content.x + 1, geom.content.y + 2, MouseKind::Move);
+        assert!(matches!(
+            app.file_drop_target(&layout, body, DragGesture::Left, Some(PanelId(999))),
+            Some(FileDropTarget::Transfer { .. })
+        ));
+        let header = mouse(geom.rect.x + 1, geom.header.y, MouseKind::Move);
+        assert_eq!(
+            app.file_drop_target(&layout, header, DragGesture::Left, Some(dir_panel)),
+            Some(FileDropTarget::OpenPanel { panel: dir_panel })
+        );
+        // Middle-dragging anywhere on a panel opens there.
+        assert_eq!(
+            app.file_drop_target(&layout, body, DragGesture::Middle, Some(dir_panel)),
+            Some(FileDropTarget::OpenPanel { panel: dir_panel })
+        );
+        // Empty column opens in that column; global bar opens in active column.
+        let right = layout.columns[1].rect;
+        let empty_col = mouse(right.x + 2, right.y + 2, MouseKind::Move);
+        let right_id = app.workspace.columns[1].id;
+        assert_eq!(
+            app.file_drop_target(&layout, empty_col, DragGesture::Left, Some(dir_panel)),
+            Some(FileDropTarget::OpenColumn { column: right_id })
+        );
+        let global = mouse(1, 0, MouseKind::Move);
+        assert_eq!(
+            app.file_drop_target(&layout, global, DragGesture::Left, Some(dir_panel)),
+            Some(FileDropTarget::OpenActiveColumn)
+        );
+        // Drop on the panel header opens the file as an editor in that column.
+        let source = base.join("note.txt");
+        app.file_drag = Some(FileDragState {
+            source_panel: dir_panel,
+            sources: vec![source.clone()],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+        let panels_before = app.workspace.columns[0].panels.len();
+        app.finish_file_drag(&layout, header);
+        assert_eq!(app.workspace.columns[0].panels.len(), panels_before + 1);
+        assert!(app.workspace.columns[0].panels.iter().any(|panel| {
+            matches!(&panel.content, PanelContent::Editor(editor) if editor.path.as_deref() == Some(source.as_path()))
+        }));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn command_bar_edit_mode_has_fuzzy_completion() {
+        let mut app = EngawaApp::new();
+        app.mode = CommandMode::Edit;
+        app.workspace.focus_command = Some(CommandTarget::Global);
+        app.workspace.global_command.set_text("col r");
+        let len = app.workspace.global_command.text().chars().count();
+        app.workspace.global_command.set_cursor(len);
+        app.refresh_command_completion(false);
+        let comp = app
+            .command_completion
+            .as_ref()
+            .expect("command completion popup");
+        assert!(
+            comp.items.iter().any(|item| item == "run"),
+            "{:?}",
+            comp.items
+        );
+        let run_index = comp.items.iter().position(|item| item == "run").unwrap();
+        app.command_completion.as_mut().unwrap().selected = run_index;
+        app.accept_command_completion();
+        assert_eq!(app.workspace.global_command.text(), "col run");
+    }
+
+    #[test]
+    fn keyboard_inline_rename_preview_panel_cycle_and_autosave() {
+        let base = temp_base("ux");
+        let note = base.join("old.txt");
+        std::fs::write(&note, b"preview body").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        // Inline rename.
+        app.begin_inline_rename(pid);
+        if let Some(rename) = app.inline_rename.as_mut() {
+            rename.input.set_text("new.txt");
+        }
+        app.commit_inline_rename();
+        assert!(base.join("new.txt").is_file());
+        // Quick preview opens an output panel.
+        app.preview_cursor_entry(pid);
+        assert!(app.workspace.columns.iter().flat_map(|c| c.panels.iter()).any(|panel| {
+            matches!(&panel.content, PanelContent::Output(out) if out.title.contains("Preview") && out.buffer.text().contains("preview body"))
+        }));
+        // Tab cycling between panels.
+        let ids: Vec<PanelId> = app
+            .workspace
+            .columns
+            .iter()
+            .flat_map(|c| c.panels.iter().map(|p| p.id))
+            .collect();
+        app.workspace.focus_panel = Some(ids[0]);
+        app.cycle_focus_panel(false);
+        assert_eq!(app.workspace.focus_panel, Some(ids[1 % ids.len()]));
+        app.cycle_focus_panel(true);
+        assert_eq!(app.workspace.focus_panel, Some(ids[0]));
+        // Debounced autosave writes the layout key immediately on force.
+        let state = base.join("state.txt");
+        app.set_state_path(state.clone());
+        app.last_saved_layout = Some("engawa-layout-v1".into());
+        app.pending_autosave = true;
+        app.flush_autosave(true);
+        let loaded = canvat::PersistedState::load(&state);
+        assert!(loaded.value("layout").is_some());
         let _ = std::fs::remove_dir_all(base);
     }
 

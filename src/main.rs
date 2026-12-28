@@ -9,6 +9,8 @@ fn main() -> canvat::Result<()> {
         .map(std::path::PathBuf::from)
         .map(|dir| dir.join("engawa").join("state.txt"))
         .unwrap_or_else(|| std::path::PathBuf::from("engawa.state"));
+    let mut app = EngawaApp::new();
+    app.set_state_path(state_path.clone());
     let cfg = WindowConfig::new("Engawa", 120, 36)
         .borderless(true)
         .min_size(60, 16)
@@ -16,5 +18,5 @@ fn main() -> canvat::Result<()> {
         .state_path(state_path)
         .icon_resource(1)
         .background(theme.palette.background);
-    run_window_with(EngawaApp::new(), cfg)
+    run_window_with(app, cfg)
 }

@@ -1216,7 +1216,7 @@ mod tests {
             PanelContent::Directory(_)
         ));
         if let PanelContent::Directory(dir) = &restored.columns[1].panels[0].content {
-            assert_eq!(dir.persistence_state(), "detailed:size:0");
+            assert_eq!(dir.persistence_state(), "detailed:size:0::");
         }
         match &restored.columns[1].panels[1].content {
             PanelContent::Output(out) => {

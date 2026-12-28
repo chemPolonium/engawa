@@ -171,6 +171,8 @@ pub struct DirectoryPanel {
     hovered_entry: Option<usize>,
     type_ahead: String,
     type_ahead_tick: u64,
+    history_back: Vec<PathBuf>,
+    history_forward: Vec<PathBuf>,
     view_width: u16,
     grid_cols: usize,
     loading: bool,
@@ -201,6 +203,8 @@ impl DirectoryPanel {
             hovered_entry: None,
             type_ahead: String::new(),
             type_ahead_tick: 0,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
             view_width: 0,
             grid_cols: 1,
             loading,
@@ -333,10 +337,19 @@ impl DirectoryPanel {
             DirectoryView::Compact => "compact",
             DirectoryView::Detailed => "detailed",
         };
+        let encode_list = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| crate::workspace::hex_encode(&path.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         format!(
-            "{view}:{}:{}",
+            "{view}:{}:{}:{}:{}",
             self.sort.label(),
-            u8::from(self.show_hidden)
+            u8::from(self.show_hidden),
+            encode_list(&self.history_back),
+            encode_list(&self.history_forward)
         )
     }
 
@@ -358,6 +371,19 @@ impl DirectoryPanel {
             Some("1") | Some("true") => self.show_hidden = true,
             _ => {}
         }
+        let decode_list = |value: Option<&str>| {
+            value
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    value
+                        .split(',')
+                        .filter_map(|entry| crate::workspace::hex_decode(entry).map(PathBuf::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        self.history_back = decode_list(parts.next());
+        self.history_forward = decode_list(parts.next());
         self.apply_view();
     }
 
@@ -466,8 +492,18 @@ impl DirectoryPanel {
         self.rebuild_buffer();
     }
 
-    pub fn set_path(&mut self, path: impl AsRef<Path>) {
-        self.path = path.as_ref().to_path_buf();
+    fn navigate_to(&mut self, path: PathBuf, record_history: bool) {
+        if path == self.path {
+            return;
+        }
+        if record_history {
+            self.history_back.push(self.path.clone());
+            if self.history_back.len() > 64 {
+                self.history_back.remove(0);
+            }
+            self.history_forward.clear();
+        }
+        self.path = path;
         self.selected.clear();
         self.cursor = 0;
         self.anchor = None;
@@ -486,15 +522,48 @@ impl DirectoryPanel {
         self.buffer.set_view_row(0);
     }
 
+    pub fn set_path(&mut self, path: impl AsRef<Path>) {
+        self.navigate_to(path.as_ref().to_path_buf(), true);
+    }
+
     pub fn go_parent(&mut self) -> bool {
         if let Some(parent) = self.path.parent() {
             let parent = parent.to_path_buf();
             if parent != self.path {
-                self.set_path(parent);
+                self.navigate_to(parent, true);
                 return true;
             }
         }
         false
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.history_forward.is_empty()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        let Some(previous) = self.history_back.pop() else {
+            return false;
+        };
+        self.history_forward.push(self.path.clone());
+        self.navigate_to(previous, false);
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        let Some(next) = self.history_forward.pop() else {
+            return false;
+        };
+        self.history_back.push(self.path.clone());
+        if self.history_back.len() > 64 {
+            self.history_back.remove(0);
+        }
+        self.navigate_to(next, false);
+        true
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -1779,6 +1848,30 @@ mod tests {
         assert!(!panel.is_loading());
         assert_eq!(panel.entries.len(), 1);
         assert_eq!(panel.entries[0].name, "later.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_history_supports_back_forward_and_persistence() {
+        let dir = temp_dir("history");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        panel.set_path(&first);
+        panel.set_path(&second);
+        assert!(panel.can_go_back());
+        assert!(panel.go_back());
+        assert_eq!(panel.path, first);
+        assert!(panel.can_go_forward());
+        assert!(panel.go_forward());
+        assert_eq!(panel.path, second);
+        let state = panel.persistence_state();
+        let mut restored = DirectoryPanel::open(&second);
+        restored.apply_persistence_state(&state);
+        assert!(restored.go_back());
+        assert_eq!(restored.path, first);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
