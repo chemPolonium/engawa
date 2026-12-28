@@ -95,7 +95,7 @@ impl Panel {
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
-            "search" => "find fset clear close",
+            "search" => "find grep fset clear close",
             "fileset" => "add cp mv rm ren export hash clear close",
             "output" => "close",
             "terminal" => "clear close",
@@ -216,7 +216,7 @@ impl Workspace {
     fn build(start_dir: PathBuf, deferred: bool) -> Self {
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
-        global_command.set_text("col run hash cmp");
+        global_command.set_text("col run hash cmp undo log");
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),
@@ -795,6 +795,18 @@ impl Workspace {
                 dir.refresh();
             }
         }
+    }
+
+    /// Poll directory panels for external filesystem changes and refresh the
+    /// ones whose directory timestamp changed.
+    pub fn poll_directory_watches(&mut self) -> bool {
+        let mut changed = false;
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Directory(dir) = &mut panel.content {
+                changed |= dir.refresh_if_changed();
+            }
+        }
+        changed
     }
 
     pub fn update_task_panels(&mut self, tasks: &[crate::tasks::TaskRecord]) {

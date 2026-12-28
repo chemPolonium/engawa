@@ -4,7 +4,7 @@
 //! a task panel never cancels a task; tasks keep running and call the notifier
 //! to wake the UI when progress changes.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use canvat::RepaintHandle;
 use crate::fs_ops::{
     CompareResult, FsError, TaskControl, check_destination_conflict, compare_files_with_progress,
     copy_path_with_progress, count_entries, delete_path_with_progress, hash_file_with_progress,
-    search_name_with_progress, total_size,
+    move_to_recycle_bin, search_content_with_progress, search_name_with_progress, total_size,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,9 +24,11 @@ pub enum TaskKind {
     Copy,
     Move,
     Delete,
+    Recycle,
     Hash,
     Compare,
     Search,
+    ContentSearch,
     Process,
 }
 
@@ -433,6 +435,28 @@ impl TaskManager {
         Ok(id)
     }
 
+    pub fn spawn_recycle_bin(self: &Arc<Self>, path: PathBuf) -> Result<u64, String> {
+        if !path.exists() {
+            return Err(format!("not found: {}", path.display()));
+        }
+        let total = count_entries(&path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = format!("recycle {name}");
+        let (id, control) = self.create_task(TaskKind::Recycle, label, total, TaskUnit::Items);
+        let path_worker = path.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+            ctrl.wait_if_paused()?;
+            move_to_recycle_bin(&path_worker).map_err(FsError::Io)?;
+            progress(total, None);
+            Ok(format!("moved to Recycle Bin: {}", path_worker.display()))
+        });
+        self.notify();
+        Ok(id)
+    }
+
     pub fn spawn_hash(self: &Arc<Self>, path: PathBuf) -> Result<u64, String> {
         if !path.is_file() {
             return Err(format!("not a file: {}", path.display()));
@@ -515,6 +539,127 @@ impl TaskManager {
                 },
             )?;
             Ok(format!("{} match(es)", found.len()))
+        });
+        self.notify();
+        Ok(id)
+    }
+
+    pub fn spawn_content_search(
+        self: &Arc<Self>,
+        root: PathBuf,
+        pattern: String,
+        results: Arc<Mutex<Vec<String>>>,
+    ) -> Result<u64, String> {
+        if !root.is_dir() {
+            return Err(format!("not a directory: {}", root.display()));
+        }
+        if pattern.trim().is_empty() {
+            return Err("empty content search pattern".into());
+        }
+        let label = format!("grep \"{pattern}\" in {}", root.display());
+        let (id, control) = self.create_task(TaskKind::ContentSearch, label, 0, TaskUnit::Items);
+        if let Ok(mut guard) = results.lock() {
+            guard.clear();
+        }
+        let worker_root = root.clone();
+        let worker_pattern = pattern.clone();
+        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+            let mut command = Command::new("rg");
+            command
+                .args([
+                    "--files-with-matches",
+                    "--ignore-case",
+                    "--no-messages",
+                    "--hidden",
+                    "--glob",
+                    "!.git",
+                    "--",
+                ])
+                .arg(&worker_pattern)
+                .arg(&worker_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let found = search_content_with_progress(
+                        &worker_root,
+                        &worker_pattern,
+                        ctrl,
+                        &mut |scanned, total, paths| {
+                            if let Ok(mut guard) = results.lock() {
+                                *guard = paths.iter().map(|p| p.display().to_string()).collect();
+                            }
+                            progress(scanned, Some(total));
+                        },
+                    )?;
+                    return Ok(format!("{} match(es)", found.len()));
+                }
+                Err(err) => return Err(FsError::Io(format!("rg: {err}"))),
+            };
+            let Some(stdout) = child.stdout.take() else {
+                return Err(FsError::Io("rg has no stdout".into()));
+            };
+            let Some(mut stderr) = child.stderr.take() else {
+                return Err(FsError::Io("rg has no stderr".into()));
+            };
+            let reader_results = Arc::clone(&results);
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let path = line.trim();
+                    if path.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut guard) = reader_results.lock() {
+                        guard.push(path.to_string());
+                        guard.sort();
+                    }
+                }
+            });
+            let err_thread = std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stderr.read_to_end(&mut buffer);
+                buffer
+            });
+            loop {
+                if ctrl.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    let _ = err_thread.join();
+                    return Err(FsError::Cancelled);
+                }
+                if ctrl.is_paused() {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                let count = results.lock().map(|guard| guard.len() as u64).unwrap_or(0);
+                progress(count, None);
+                if let Some(status) = child.try_wait()? {
+                    let _ = reader.join();
+                    let err_text = String::from_utf8_lossy(&err_thread.join().unwrap_or_default())
+                        .trim()
+                        .to_string();
+                    let count = results.lock().map(|guard| guard.len() as u64).unwrap_or(0);
+                    progress(count, Some(count.max(1)));
+                    if status.success() || status.code() == Some(1) {
+                        return Ok(format!("{count} match(es)"));
+                    }
+                    return Err(FsError::Io(if err_text.is_empty() {
+                        format!("rg exited with {status}")
+                    } else {
+                        format!("rg: {err_text}")
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
         });
         self.notify();
         Ok(id)
@@ -705,6 +850,42 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn content_search_task_finds_matching_files() {
+        let dir = temp_dir("content-search");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("one.txt"), b"alpha NEEDLE omega").unwrap();
+        fs::write(dir.join("two.txt"), b"nothing here").unwrap();
+        fs::write(dir.join("sub").join("three.md"), b"needle again").unwrap();
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let manager = TaskManager::new();
+        let id = manager
+            .spawn_content_search(dir.clone(), "needle".into(), Arc::clone(&results))
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(15)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
+        let mut found = results.lock().unwrap().clone();
+        found.sort();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].ends_with("one.txt"), "{found:?}");
+        assert!(found[1].ends_with("three.md"), "{found:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recycle_task_moves_file_to_recycle_bin() {
+        let dir = temp_dir("recycle");
+        let file = dir.join("recycle-me.txt");
+        fs::write(&file, b"bye").unwrap();
+        let manager = TaskManager::new();
+        let id = manager.spawn_recycle_bin(file.clone()).unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
+        assert!(!file.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -403,9 +403,12 @@ fn register_builtins(
     action!("repl");
     action!("tasks");
     action!("find");
+    action!("grep");
     action!("fset");
     action!("add");
     action!("export");
+    action!("undo");
+    action!("log");
     action!("hidden");
     action!("sort");
     action!("view");
@@ -853,9 +856,12 @@ const BUILTIN_NAMES: &[&str] = &[
     "repl",
     "tasks",
     "find",
+    "grep",
     "fset",
     "add",
     "export",
+    "undo",
+    "log",
     "hidden",
     "sort",
     "view",

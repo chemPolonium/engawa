@@ -15,7 +15,9 @@ use crate::commands::{InvocationContext, analyze_command_bar};
 use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
-use crate::panels::{EditorPanel, SortKey, apply_batch_rename, build_batch_rename_pairs};
+use crate::panels::{
+    EditorPanel, SearchMode, SortKey, apply_batch_rename, build_batch_rename_pairs,
+};
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
@@ -169,6 +171,21 @@ struct InlineRename {
     input: LogicalBuffer,
 }
 
+#[derive(Clone)]
+enum UndoAction {
+    Rename {
+        /// Forward mapping `old -> new` from the completed operation.
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
+}
+
+#[derive(Clone)]
+struct OperationRecord {
+    description: String,
+    undo: Option<UndoAction>,
+    undone: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ReplCompletion {
     panel: PanelId,
@@ -266,6 +283,9 @@ enum PromptPurpose {
     SearchPattern {
         panel: PanelId,
     },
+    ContentSearchPattern {
+        panel: PanelId,
+    },
     BatchRename {
         paths: Vec<PathBuf>,
     },
@@ -288,10 +308,14 @@ enum ConfirmPurpose {
     Delete {
         paths: Vec<PathBuf>,
     },
-    Overwrite {
+    ResolveConflict {
         sources: Vec<PathBuf>,
         target: PathBuf,
         move_op: bool,
+        conflict_indices: Vec<usize>,
+        current: usize,
+        overwrite: BTreeSet<usize>,
+        skip: BTreeSet<usize>,
     },
     ClosePanel {
         panel: PanelId,
@@ -366,6 +390,8 @@ pub struct EngawaApp {
     state_path: Option<PathBuf>,
     pending_autosave: bool,
     last_autosave: Option<std::time::Instant>,
+    last_watch_poll: Option<std::time::Instant>,
+    operations: Vec<OperationRecord>,
     last_snapshot_width: u16,
     last_snapshot_height: u16,
 }
@@ -414,6 +440,8 @@ impl EngawaApp {
             state_path: None,
             pending_autosave: false,
             last_autosave: None,
+            last_watch_poll: None,
+            operations: Vec::new(),
             last_snapshot_width: 0,
             last_snapshot_height: 0,
         }
@@ -486,6 +514,76 @@ impl EngawaApp {
 
     fn set_error(&mut self, message: impl Into<String>) {
         self.status = format!("Error: {}", message.into());
+    }
+
+    fn record_operation(&mut self, description: String, undo: Option<UndoAction>) {
+        self.operations.push(OperationRecord {
+            description,
+            undo,
+            undone: false,
+        });
+        if self.operations.len() > 500 {
+            self.operations.remove(0);
+        }
+    }
+
+    fn open_operation_log(&mut self) {
+        let mut text = String::new();
+        for (index, record) in self.operations.iter().enumerate() {
+            let mark = if record.undone {
+                " [undone]"
+            } else if record.undo.is_some() {
+                " [undoable]"
+            } else {
+                ""
+            };
+            text.push_str(&format!("#{} {}{}\n", index + 1, record.description, mark));
+        }
+        if text.is_empty() {
+            text.push_str("(no operations recorded yet)\n");
+        }
+        let column = self.workspace.default_target_column(None);
+        self.workspace
+            .add_output_panel(column, "Operation log".into(), text);
+        self.set_status("Opened operation log");
+    }
+
+    fn undo_last_operation(&mut self) -> Result<(), String> {
+        let Some(index) = self
+            .operations
+            .iter()
+            .rposition(|record| !record.undone && record.undo.is_some())
+        else {
+            return Err("nothing to undo".into());
+        };
+        let Some(action) = self.operations[index].undo.clone() else {
+            return Err("nothing to undo".into());
+        };
+        match action {
+            UndoAction::Rename { pairs } => {
+                let reverse: Vec<(PathBuf, PathBuf)> = pairs
+                    .iter()
+                    .map(|(old, new)| (new.clone(), old.clone()))
+                    .collect();
+                let sources: BTreeSet<PathBuf> =
+                    reverse.iter().map(|(src, _)| src.clone()).collect();
+                for (source, target) in &reverse {
+                    if !source.exists() {
+                        return Err(format!("cannot undo: {} is missing", source.display()));
+                    }
+                    if target.exists() && !sources.contains(target) {
+                        return Err(format!("cannot undo: {} already exists", target.display()));
+                    }
+                }
+                apply_batch_rename(&reverse).map_err(|err| format!("undo failed: {err}"))?;
+                self.workspace.refresh_directories();
+                self.workspace.remap_file_set_paths(&reverse);
+                self.operations[index].undone = true;
+                let description = self.operations[index].description.clone();
+                self.set_status(format!("Undid: {description}"));
+                Ok(())
+            }
+        }
     }
 
     fn layout(&self, ctx: &dyn AppContext) -> WorkspaceLayout {
@@ -603,6 +701,14 @@ impl EngawaApp {
 
     fn process_background(&mut self, ctx: &mut dyn AppContext) {
         self.flush_autosave(false);
+        let now = std::time::Instant::now();
+        if self
+            .last_watch_poll
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(750))
+        {
+            self.last_watch_poll = Some(now);
+            self.workspace.poll_directory_watches();
+        }
         self.workspace.poll_directory_loads();
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
@@ -715,6 +821,25 @@ impl EngawaApp {
                         ));
                     }
                     _ => {}
+                }
+                let log_line = match record.status {
+                    TaskStatus::Done => record
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| format!("task #{}: {}", record.id, record.label)),
+                    TaskStatus::Cancelled => {
+                        format!("task #{} cancelled: {}", record.id, record.label)
+                    }
+                    TaskStatus::Failed => format!(
+                        "task #{} failed: {} ({})",
+                        record.id,
+                        record.label,
+                        record.message.clone().unwrap_or_default()
+                    ),
+                    _ => String::new(),
+                };
+                if !log_line.is_empty() {
+                    self.record_operation(log_line, None);
                 }
             }
         }
@@ -1412,8 +1537,13 @@ impl EngawaApp {
                     }
                     .into());
                 }
+                let (title, verb) = if cfg!(windows) {
+                    ("Confirm move to Recycle Bin", "Recycle")
+                } else {
+                    ("Confirm delete", "Delete")
+                };
                 let message = format!(
-                    "Delete {} item(s)?\n{}",
+                    "{verb} {} item(s)?\n{}",
                     paths.len(),
                     paths
                         .iter()
@@ -1423,7 +1553,7 @@ impl EngawaApp {
                         .join("\n")
                 );
                 self.modal = Some(Modal::Confirm {
-                    title: "Confirm delete".into(),
+                    title: title.into(),
                     message,
                     purpose: ConfirmPurpose::Delete { paths },
                     allow_skip: false,
@@ -1546,6 +1676,12 @@ impl EngawaApp {
             "export" => {
                 let pid = self.fileset_context_panel(context)?;
                 self.open_export_fileset_prompt(pid)?;
+            }
+            "undo" => {
+                self.undo_last_operation()?;
+            }
+            "log" => {
+                self.open_operation_log();
             }
             "fset" => {
                 let source_pid = Self::context_panel_id(context).or(
@@ -1691,6 +1827,62 @@ impl EngawaApp {
                     self.set_status("Opened search panel; use `find` there");
                 }
             }
+            "grep" => {
+                let search_pid = Self::context_panel_id(context)
+                    .filter(|pid| {
+                        matches!(
+                            self.workspace.panel(*pid).map(|p| &p.content),
+                            Some(PanelContent::Search(_))
+                        )
+                    })
+                    .or_else(|| {
+                        self.workspace.focus_panel.filter(|pid| {
+                            matches!(
+                                self.workspace.panel(*pid).map(|p| &p.content),
+                                Some(PanelContent::Search(_))
+                            )
+                        })
+                    })
+                    .filter(|_| {
+                        matches!(
+                            context,
+                            InvocationContext::Panel { .. } | InvocationContext::Global
+                        )
+                    });
+                let pid = if let Some(pid) = search_pid {
+                    pid
+                } else {
+                    let target = self.target_column_for_context(context);
+                    let root = self
+                        .directory_context_panel(context)
+                        .ok()
+                        .and_then(|pid| {
+                            self.workspace.panel(pid).map(|p| match &p.content {
+                                PanelContent::Directory(d) => d.path.clone(),
+                                _ => PathBuf::from("."),
+                            })
+                        })
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    self.workspace.add_search_panel(target, root)
+                };
+                let initial = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|p| match &p.content {
+                        PanelContent::Search(search) if search.mode == SearchMode::Content => {
+                            Some(search.pattern.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                self.workspace.focus_panel = Some(pid);
+                self.open_prompt(
+                    "Search content contains:",
+                    &initial,
+                    PromptPurpose::ContentSearchPattern { panel: pid },
+                );
+            }
             "hidden" => {
                 let pid = self.directory_context_panel(context)?;
                 if let Some(panel) = self.workspace.panel_mut(pid)
@@ -1775,6 +1967,8 @@ impl EngawaApp {
                             search.results.clear();
                             search.done = false;
                             search.error = None;
+                            search.mode = SearchMode::Name;
+                            search.pattern.clear();
                             search.rebuild();
                             message = "Search results cleared";
                         }
@@ -2095,6 +2289,20 @@ impl EngawaApp {
         match std::fs::rename(&path, &target) {
             Ok(()) => {
                 self.workspace.refresh_directories();
+                let old_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                let new_name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| value.clone());
+                self.record_operation(
+                    format!("rename {old_name} -> {new_name}"),
+                    Some(UndoAction::Rename {
+                        pairs: vec![(path.clone(), target.clone())],
+                    }),
+                );
                 self.set_status(format!("Renamed to {}", target.display()));
             }
             Err(err) => self.set_error(format!("rename failed: {err}")),
@@ -2366,12 +2574,28 @@ impl EngawaApp {
                 if target.exists() {
                     Err(format!("destination already exists: {}", target.display()))
                 } else {
-                    std::fs::rename(&path, &target)
-                        .map_err(|e| format!("rename failed: {e}"))
-                        .map(|_| {
+                    match std::fs::rename(&path, &target) {
+                        Ok(()) => {
                             self.workspace.refresh_directories();
+                            let old_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let new_name = target
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| target.display().to_string());
+                            self.record_operation(
+                                format!("rename {old_name} -> {new_name}"),
+                                Some(UndoAction::Rename {
+                                    pairs: vec![(path.clone(), target.clone())],
+                                }),
+                            );
                             self.set_status(format!("Renamed to {}", target.display()));
-                        })
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("rename failed: {err}")),
+                    }
                 }
             }
             PromptPurpose::Mkdir { column, dir } => {
@@ -2459,6 +2683,10 @@ impl EngawaApp {
             })(),
             PromptPurpose::SearchPattern { panel } => {
                 self.start_search(panel, value);
+                Ok(())
+            }
+            PromptPurpose::ContentSearchPattern { panel } => {
+                self.start_content_search(panel, value);
                 Ok(())
             }
             PromptPurpose::BatchRename { paths } => {
@@ -2597,9 +2825,10 @@ impl EngawaApp {
             self.set_status(format!("Items are already in {}", target.display()));
             return;
         }
-        let conflicts = sources
+        let conflict_indices: Vec<usize> = sources
             .iter()
-            .filter(|src| {
+            .enumerate()
+            .filter(|(_, src)| {
                 let dest = if target_is_dir {
                     target.join(src.file_name().unwrap_or_default())
                 } else {
@@ -2607,23 +2836,106 @@ impl EngawaApp {
                 };
                 dest.exists()
             })
-            .count();
-        if conflicts > 0 {
-            self.modal = Some(Modal::Confirm {
-                title: "Overwrite files".into(),
-                message: format!(
-                    "{conflicts} destination file(s) already exist. Overwrite, skip, or cancel?"
-                ),
-                purpose: ConfirmPurpose::Overwrite {
-                    sources,
-                    target,
-                    move_op,
-                },
-                allow_skip: true,
+            .map(|(index, _)| index)
+            .collect();
+        if !conflict_indices.is_empty() {
+            self.show_conflict_modal(ConfirmPurpose::ResolveConflict {
+                sources,
+                target,
+                move_op,
+                conflict_indices,
+                current: 0,
+                overwrite: BTreeSet::new(),
+                skip: BTreeSet::new(),
             });
             return;
         }
         self.start_transfer(sources, target, move_op, false, false);
+    }
+
+    fn show_conflict_modal(&mut self, purpose: ConfirmPurpose) {
+        let ConfirmPurpose::ResolveConflict {
+            sources,
+            target,
+            conflict_indices,
+            current,
+            ..
+        } = &purpose
+        else {
+            return;
+        };
+        let Some(&index) = conflict_indices.get(*current) else {
+            return;
+        };
+        let Some(source) = sources.get(index) else {
+            return;
+        };
+        let dest = if target.is_dir() {
+            target.join(source.file_name().unwrap_or_default())
+        } else {
+            target.clone()
+        };
+        self.modal = Some(Modal::Confirm {
+            title: format!("File conflict {}/{}", current + 1, conflict_indices.len()),
+            message: format!(
+                "{} already exists.\nOverwrite this file, skip it, or cancel?",
+                dest.display()
+            ),
+            purpose,
+            allow_skip: true,
+        });
+    }
+
+    fn start_resolved_transfer(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+        move_op: bool,
+        overwrite_indices: &BTreeSet<usize>,
+        skip_indices: &BTreeSet<usize>,
+    ) {
+        let target_is_dir = target.is_dir();
+        let mut ids = Vec::new();
+        let mut errors = Vec::new();
+        let mut skipped = 0usize;
+        for (index, src) in sources.iter().enumerate() {
+            if skip_indices.contains(&index) {
+                skipped += 1;
+                continue;
+            }
+            let dest = if target_is_dir {
+                target.join(src.file_name().unwrap_or_default())
+            } else {
+                target.clone()
+            };
+            let overwrite = overwrite_indices.contains(&index);
+            let result = if move_op {
+                self.tasks.spawn_move(src.clone(), dest, overwrite)
+            } else {
+                self.tasks.spawn_copy(src.clone(), dest, overwrite)
+            };
+            match result {
+                Ok(id) => ids.push(id),
+                Err(err) => errors.push(err),
+            }
+        }
+        if !ids.is_empty() {
+            self.set_status(format!(
+                "Started {} background task(s){}",
+                ids.len(),
+                if skipped > 0 {
+                    format!(", skipped {skipped}")
+                } else {
+                    String::new()
+                }
+            ));
+            self.workspace.update_task_panels(&self.tasks.snapshot());
+        } else if skipped > 0 {
+            self.set_status(format!("Skipped {skipped} existing file(s)"));
+        }
+        if let Some(err) = errors.into_iter().next() {
+            self.set_error(err);
+        }
     }
 
     fn start_transfer(
@@ -2710,9 +3022,10 @@ impl EngawaApp {
                 {
                     s.root = root;
                     s.pattern = pattern.clone();
+                    s.mode = SearchMode::Name;
                     s.attach_task(task_id, shared);
                 }
-                self.set_status(format!("Searching for \"{pattern}\"..."));
+                self.set_status(format!("Searching names for \"{pattern}\"..."));
                 self.workspace.update_task_panels(&self.tasks.snapshot());
             }
             Err(err) => {
@@ -2720,6 +3033,60 @@ impl EngawaApp {
                 if let Some(p) = self.workspace.panel_mut(panel)
                     && let PanelContent::Search(s) = &mut p.content
                 {
+                    s.mode = SearchMode::Name;
+                    s.error = Some(err);
+                    s.done = true;
+                    s.rebuild();
+                }
+            }
+        }
+    }
+
+    fn start_content_search(&mut self, panel: PanelId, pattern: String) {
+        if pattern.trim().is_empty() {
+            self.set_error("content pattern cannot be empty");
+            return;
+        }
+        let Some(root) = self.workspace.panel(panel).and_then(|p| match &p.content {
+            PanelContent::Search(s) => Some(s.root.clone()),
+            _ => None,
+        }) else {
+            self.set_error("search panel no longer exists");
+            return;
+        };
+        let previous_task = self.workspace.panel(panel).and_then(|p| match &p.content {
+            PanelContent::Search(s) => s.task_id,
+            _ => None,
+        });
+        if let Some(id) = previous_task
+            && self.tasks.get(id).is_some_and(|t| t.status.active())
+        {
+            self.tasks.cancel(id);
+        }
+        let shared = Arc::new(Mutex::new(Vec::<String>::new()));
+        match self
+            .tasks
+            .spawn_content_search(root.clone(), pattern.clone(), Arc::clone(&shared))
+        {
+            Ok(task_id) => {
+                if let Some(p) = self.workspace.panel_mut(panel)
+                    && let PanelContent::Search(s) = &mut p.content
+                {
+                    s.root = root;
+                    s.pattern = pattern.clone();
+                    s.mode = SearchMode::Content;
+                    s.attach_task(task_id, shared);
+                }
+                self.set_status(format!("Searching contents for \"{pattern}\"..."));
+                self.workspace.update_task_panels(&self.tasks.snapshot());
+            }
+            Err(err) => {
+                self.set_error(err.clone());
+                if let Some(p) = self.workspace.panel_mut(panel)
+                    && let PanelContent::Search(s) = &mut p.content
+                {
+                    s.mode = SearchMode::Content;
+                    s.pattern = pattern;
                     s.error = Some(err);
                     s.done = true;
                     s.rebuild();
@@ -2736,25 +3103,57 @@ impl EngawaApp {
             ConfirmPurpose::Delete { paths } => {
                 let mut started = 0;
                 for path in paths {
-                    match self.tasks.spawn_delete(path) {
+                    let result = if cfg!(windows) {
+                        self.tasks.spawn_recycle_bin(path)
+                    } else {
+                        self.tasks.spawn_delete(path)
+                    };
+                    match result {
                         Ok(_) => started += 1,
                         Err(err) => self.set_error(err),
                     }
                 }
                 if started > 0 {
-                    self.set_status(format!("Started {started} delete task(s)"));
+                    self.set_status(format!(
+                        "Started {started} {} task(s)",
+                        if cfg!(windows) { "recycle" } else { "delete" }
+                    ));
                     self.workspace.update_task_panels(&self.tasks.snapshot());
                 }
             }
-            ConfirmPurpose::Overwrite {
+            ConfirmPurpose::ResolveConflict {
                 sources,
                 target,
                 move_op,
+                conflict_indices,
+                current,
+                mut overwrite,
+                mut skip,
             } => {
-                if move_op {
-                    self.file_clipboard = None;
+                let Some(&index) = conflict_indices.get(current) else {
+                    return;
+                };
+                if skip_existing {
+                    skip.insert(index);
+                } else {
+                    overwrite.insert(index);
                 }
-                self.start_transfer(sources, target, move_op, true, skip_existing);
+                if current + 1 < conflict_indices.len() {
+                    self.show_conflict_modal(ConfirmPurpose::ResolveConflict {
+                        sources,
+                        target,
+                        move_op,
+                        conflict_indices,
+                        current: current + 1,
+                        overwrite,
+                        skip,
+                    });
+                } else {
+                    if move_op {
+                        self.file_clipboard = None;
+                    }
+                    self.start_resolved_transfer(sources, target, move_op, &overwrite, &skip);
+                }
             }
             ConfirmPurpose::ClosePanel { panel } => {
                 self.workspace.remove_panel(panel);
@@ -2772,7 +3171,14 @@ impl EngawaApp {
                     }
                     self.workspace.refresh_directories();
                     self.workspace.remap_file_set_paths(&pairs);
-                    self.set_status(format!("Renamed {} file(s)", pairs.len()));
+                    let count = pairs.len();
+                    self.record_operation(
+                        format!("batch rename {count} file(s)"),
+                        Some(UndoAction::Rename {
+                            pairs: pairs.clone(),
+                        }),
+                    );
+                    self.set_status(format!("Renamed {count} file(s)"));
                 }
                 Err(err) => self.set_error(err),
             },
@@ -5718,7 +6124,10 @@ impl EngawaApp {
                             "Enter directory path  ·  Enter go  ·  Esc cancel"
                         }
                         PromptPurpose::SearchPattern { .. } => {
-                            "Enter search pattern  ·  Enter search  ·  Esc cancel"
+                            "Enter name pattern  ·  Enter search  ·  Esc cancel"
+                        }
+                        PromptPurpose::ContentSearchPattern { .. } => {
+                            "Enter content pattern  ·  Enter grep  ·  Esc cancel"
                         }
                         PromptPurpose::AddToFileSet { .. } => {
                             "Enter path(s) or .fset file  ·  Enter add  ·  Esc cancel"
@@ -6309,6 +6718,8 @@ impl EngawaApp {
             state_path: None,
             pending_autosave: false,
             last_autosave: None,
+            last_watch_poll: None,
+            operations: Vec::new(),
             last_snapshot_width: 120,
             last_snapshot_height: 36,
         }
@@ -6894,7 +7305,9 @@ mod tests {
     #[test]
     fn default_command_bars_contain_only_defined_short_names() {
         let mut app = EngawaApp::new();
-        app.workspace.global_command.set_text("col run hash cmp");
+        app.workspace
+            .global_command
+            .set_text("col run hash cmp undo log");
         let mut bars: Vec<String> = vec![app.workspace.global_command.text().to_string()];
         for col in &mut app.workspace.columns {
             bars.push(col.command.text().to_string());
@@ -6919,7 +7332,7 @@ mod tests {
                 "editor" => "save close",
                 "repl" => "stop clear close",
                 "tasks" => "clear close",
-                "search" => "find fset clear close",
+                "search" => "find grep fset clear close",
                 "fileset" => "add cp mv rm ren export hash clear close",
                 "terminal" => "clear close",
                 _ => "close",
@@ -7643,6 +8056,50 @@ mod tests {
     }
 
     #[test]
+    fn operation_log_records_renames_and_undo_reverses_them_safely() {
+        let base = temp_base("undo");
+        let original = base.join("a.txt");
+        let renamed = base.join("renamed.txt");
+        std::fs::write(&original, b"a").unwrap();
+        std::fs::write(base.join("b.txt"), b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        let context = app.workspace.context_for_panel(pid).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("ren", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("renamed.txt");
+        }
+        app.submit_prompt(&mut ctx);
+        assert!(renamed.exists());
+        assert!(!original.exists());
+
+        app.execute_action("undo", &context).unwrap();
+        assert!(original.exists());
+        assert!(!renamed.exists());
+        assert!(app.status.contains("Undid"), "{}", app.status);
+        let err = app.execute_action("undo", &context).unwrap_err();
+        assert!(err.contains("nothing to undo"), "{err}");
+
+        app.execute_action("log", &InvocationContext::Global)
+            .unwrap();
+        let panel = app.workspace.focus_panel.expect("log panel focused");
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::Output(output) => {
+                assert!(output.title.contains("Operation log"));
+                let text = output.buffer.text();
+                assert!(text.contains("rename a.txt -> renamed.txt"), "{text}");
+                assert!(text.contains("[undone]"), "{text}");
+            }
+            _ => panic!("expected operation log output panel"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn file_set_can_be_generated_from_scheme() {
         let base = temp_base("fileset-scheme");
         std::fs::write(base.join("one.txt"), b"1").unwrap();
@@ -7816,6 +8273,63 @@ mod tests {
         assert_eq!(std::fs::read(dir_b.join("conflict.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(dir_b.join("fresh.txt")).unwrap(), b"fresh");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn per_file_conflict_resolution_overwrites_or_skips_each_file() {
+        let base = temp_base("conflicts");
+        let source = base.join("src");
+        let target = base.join("dst");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let first = source.join("first.txt");
+        let second = source.join("second.txt");
+        let fresh = source.join("fresh.txt");
+        std::fs::write(&first, b"new-first").unwrap();
+        std::fs::write(&second, b"new-second").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(target.join("first.txt"), b"old-first").unwrap();
+        std::fs::write(target.join("second.txt"), b"old-second").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.request_transfer(vec![first, second, fresh], target.clone(), false);
+        match &app.modal {
+            Some(Modal::Confirm { title, purpose, .. }) => {
+                assert!(title.contains("File conflict 1/2"), "{title}");
+                assert!(matches!(purpose, ConfirmPurpose::ResolveConflict { .. }));
+            }
+            _ => panic!("expected first conflict modal"),
+        }
+        // Skip the first conflict, overwrite the second.
+        app.submit_confirm(&mut ctx, true);
+        match &app.modal {
+            Some(Modal::Confirm { title, purpose, .. }) => {
+                assert!(title.contains("File conflict 2/2"), "{title}");
+                assert!(matches!(purpose, ConfirmPurpose::ResolveConflict { .. }));
+            }
+            _ => panic!("expected second conflict modal"),
+        }
+        app.submit_confirm(&mut ctx, false);
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 2, "fresh copy + overwrite for second");
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        assert_eq!(
+            std::fs::read(target.join("first.txt")).unwrap(),
+            b"old-first"
+        );
+        assert_eq!(
+            std::fs::read(target.join("second.txt")).unwrap(),
+            b"new-second"
+        );
+        assert_eq!(std::fs::read(target.join("fresh.txt")).unwrap(), b"fresh");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

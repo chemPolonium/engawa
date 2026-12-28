@@ -185,6 +185,7 @@ pub struct DirectoryPanel {
     loading: bool,
     pending_load: Option<Receiver<Result<Vec<DirEntry>, String>>>,
     repaint: Option<RepaintHandle>,
+    watch_stamp: Option<std::time::SystemTime>,
     pub edit: Option<DirectoryEdit>,
     pub buffer: LogicalBuffer,
 }
@@ -218,6 +219,7 @@ impl DirectoryPanel {
             loading,
             pending_load: None,
             repaint: None,
+            watch_stamp: None,
             edit: None,
             buffer,
         };
@@ -319,7 +321,26 @@ impl DirectoryPanel {
                 self.error = Some(err);
             }
         }
+        self.watch_stamp = std::fs::metadata(&self.path)
+            .and_then(|meta| meta.modified())
+            .ok();
         self.apply_view();
+    }
+
+    /// Poll whether the directory's metadata timestamp changed since the last
+    /// load. Used by the app's lightweight auto-refresh timer.
+    pub fn refresh_if_changed(&mut self) -> bool {
+        if self.is_editing() || self.loading || self.pending_load.is_some() {
+            return false;
+        }
+        let current = std::fs::metadata(&self.path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if current.is_some() && current != self.watch_stamp {
+            self.refresh();
+            return true;
+        }
+        false
     }
 
     fn reload_sync(&mut self) {
@@ -1283,7 +1304,12 @@ impl TasksPanel {
             let message_suffix = if record.status == TaskStatus::Done
                 && matches!(
                     record.kind,
-                    TaskKind::Hash | TaskKind::Compare | TaskKind::Search | TaskKind::Process
+                    TaskKind::Hash
+                        | TaskKind::Compare
+                        | TaskKind::Search
+                        | TaskKind::ContentSearch
+                        | TaskKind::Recycle
+                        | TaskKind::Process
                 ) {
                 record
                     .message
@@ -1398,10 +1424,27 @@ impl OutputPanel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    Name,
+    Content,
+}
+
+impl SearchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchMode::Name => "name",
+            SearchMode::Content => "content",
+        }
+    }
+}
+
 /// Dynamic search panel backed by a TaskManager search task.
 pub struct SearchPanel {
     pub root: PathBuf,
     pub pattern: String,
+    pub mode: SearchMode,
     pub buffer: LogicalBuffer,
     pub results: Vec<PathBuf>,
     pub scanned: u64,
@@ -1416,10 +1459,11 @@ impl SearchPanel {
     pub fn new(root: PathBuf) -> Self {
         let mut buffer = LogicalBuffer::readonly();
         buffer.set_wrap(true);
-        buffer.set_text("Search panel: use the `find` command bar entry to choose a pattern.\n");
+        buffer.set_text("Search panel: use `find` for file names or `grep` for file contents.\n");
         Self {
             root,
             pattern: String::new(),
+            mode: SearchMode::Name,
             buffer,
             results: Vec::new(),
             scanned: 0,
@@ -1434,6 +1478,7 @@ impl SearchPanel {
     pub fn start(&mut self, root: PathBuf, pattern: String) {
         self.root = root;
         self.pattern = pattern;
+        self.mode = SearchMode::Name;
         self.results.clear();
         self.scanned = 0;
         self.total = 0;
@@ -1513,8 +1558,9 @@ impl SearchPanel {
             return;
         }
         text.push_str(&format!(
-            "root: {}\npattern: {}\n",
+            "root: {}\nmode: {}\npattern: {}\n",
             self.root.display(),
+            self.mode.label(),
             if self.pattern.is_empty() {
                 "-"
             } else {
@@ -1522,7 +1568,7 @@ impl SearchPanel {
             }
         ));
         if self.pattern.is_empty() {
-            text.push_str("Use `find` to enter a name pattern.\n");
+            text.push_str("Use `find` for name search or `grep` for content search.\n");
         } else if !self.done {
             text.push_str(&format!(
                 "searching... {}/{} entries scanned\n",
@@ -2421,7 +2467,7 @@ mod tests {
             0,
         );
         assert_eq!(
-            panel.buffer.hotspot_at(2, 2),
+            panel.buffer.hotspot_at(2, 3),
             Some(HotspotAction::SearchResult(file.display().to_string()))
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -2542,6 +2588,20 @@ mod tests {
         panel.cancel_wdir_edit();
         assert!(!panel.is_editing());
         assert!(a.exists() && b.exists() && c.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_panel_detects_external_changes_for_auto_refresh() {
+        let dir = temp_dir("watch");
+        std::fs::write(dir.join("first.txt"), b"1").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        assert!(!panel.refresh_if_changed());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(dir.join("second.txt"), b"2").unwrap();
+        assert!(panel.refresh_if_changed());
+        assert!(!panel.refresh_if_changed());
+        assert!(panel.entries.iter().any(|entry| entry.name == "second.txt"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

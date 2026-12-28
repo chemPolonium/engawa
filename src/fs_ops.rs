@@ -333,6 +333,59 @@ pub fn delete_path_with_progress(
     Ok(removed)
 }
 
+/// Move a file or directory to the OS recycle bin. On Windows this uses
+/// `SHFileOperationW` with `FOF_ALLOWUNDO` so the operation can be undone from
+/// Explorer/Recycle Bin; other platforms report an unsupported error.
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("not found: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[repr(C)]
+        struct ShFileOpStructW {
+            hwnd: *mut std::ffi::c_void,
+            w_func: u32,
+            p_from: *const u16,
+            p_to: *const u16,
+            f_flags: u16,
+            f_any_operations_aborted: i32,
+            h_name_mappings: *mut std::ffi::c_void,
+            lpsz_progress_title: *const u16,
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+        }
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut from: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        // SHFileOperation requires a double-null-terminated path list.
+        from.push(0);
+        from.push(0);
+        let mut op = ShFileOpStructW {
+            hwnd: std::ptr::null_mut(),
+            w_func: 3, // FO_DELETE
+            p_from: from.as_ptr(),
+            p_to: std::ptr::null(),
+            f_flags: 0x40 | 0x10 | 0x400 | 0x4, // ALLOWUNDO | NOCONFIRMATION | NOERRORUI | SILENT
+            f_any_operations_aborted: 0,
+            h_name_mappings: std::ptr::null_mut(),
+            lpsz_progress_title: std::ptr::null(),
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code == 0 && op.f_any_operations_aborted == 0 {
+            Ok(())
+        } else {
+            Err(format!("recycle operation failed (code {code})"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("recycle bin is only supported on Windows".into())
+    }
+}
+
 fn file_name_string(path: &Path) -> String {
     path.file_name()
         .and_then(OsStr::to_str)
@@ -582,6 +635,60 @@ pub fn search_name_with_progress(
         }
     }
     progress(scanned, total, &results);
+    Ok(results)
+}
+
+/// Built-in fallback content search used when ripgrep is unavailable. Case-
+/// insensitive substring match over text-like files up to 16 MiB.
+pub fn search_content_with_progress(
+    root: &Path,
+    pattern: &str,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64, u64, &[PathBuf]),
+) -> Result<Vec<PathBuf>, FsError> {
+    let needle = pattern.to_lowercase();
+    if needle.is_empty() {
+        return Err(FsError::Invalid("empty content search pattern".into()));
+    }
+    let total = count_entries(root);
+    let mut results = Vec::new();
+    let mut scanned = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        control.wait_if_paused()?;
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            control.wait_if_paused()?;
+            scanned += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                let small = entry
+                    .metadata()
+                    .map(|meta| meta.len() <= 16 * 1024 * 1024)
+                    .unwrap_or(false);
+                if small
+                    && let Ok(bytes) = fs::read(&path)
+                    && !bytes.iter().take(4096).any(|byte| *byte == 0)
+                {
+                    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                    if text.contains(&needle) {
+                        results.push(path);
+                    }
+                }
+            }
+            if scanned.is_multiple_of(32) {
+                progress(scanned, total.max(scanned), &results);
+            }
+        }
+    }
+    progress(scanned, total.max(scanned), &results);
     Ok(results)
 }
 
