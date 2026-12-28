@@ -15,7 +15,9 @@ use crate::layout::{
     ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
     compute_layout,
 };
-use crate::panels::{DirectoryPanel, EditorPanel, OutputPanel, ReplPanel, SearchPanel, TasksPanel};
+use crate::panels::{
+    DirectoryPanel, EditorPanel, FileSetPanel, OutputPanel, ReplPanel, SearchPanel, TasksPanel,
+};
 use crate::terminal::TerminalPanel;
 
 #[allow(clippy::large_enum_variant)]
@@ -25,6 +27,7 @@ pub enum PanelContent {
     Repl(ReplPanel),
     Tasks(TasksPanel),
     Search(SearchPanel),
+    FileSet(FileSetPanel),
     Output(OutputPanel),
     Terminal(TerminalPanel),
 }
@@ -37,6 +40,7 @@ impl PanelContent {
             PanelContent::Repl(_) => "repl",
             PanelContent::Tasks(_) => "tasks",
             PanelContent::Search(_) => "search",
+            PanelContent::FileSet(_) => "fileset",
             PanelContent::Output(_) => "output",
             PanelContent::Terminal(_) => "terminal",
         }
@@ -69,6 +73,7 @@ impl Panel {
             PanelContent::Repl(_) => "Scheme REPL".into(),
             PanelContent::Tasks(_) => "Tasks".into(),
             PanelContent::Search(s) => format!("Search {}", s.root.display()),
+            PanelContent::FileSet(_) => "+Files".into(),
             PanelContent::Output(output) => format!("Out {}", output.title),
             PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
         }
@@ -86,11 +91,12 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "up cp mv rm ren bren mkdir touch ls paste view close",
+            "directory" => "up cp mv rm ren bren mkdir touch ls paste view fset close",
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
-            "search" => "find close",
+            "search" => "find fset clear close",
+            "fileset" => "add cp mv rm ren export hash clear close",
             "output" => "close",
             "terminal" => "clear close",
             _ => "close",
@@ -110,7 +116,7 @@ impl Column {
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
         command.set_wrap(true);
-        command.set_text("dir edit repl tasks find term colleft colright close");
+        command.set_text("dir fset edit repl tasks find term colleft colright close");
         Self {
             id,
             weight: 1.0,
@@ -429,6 +435,32 @@ impl Workspace {
 
     pub fn add_search_panel(&mut self, column: Option<ColumnId>, root: PathBuf) -> PanelId {
         self.add_panel(column, PanelContent::Search(SearchPanel::new(root)))
+    }
+
+    pub fn add_file_set_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> PanelId {
+        self.add_panel(
+            column,
+            PanelContent::FileSet(FileSetPanel::from_paths(paths)),
+        )
+    }
+
+    pub fn remap_file_set_paths(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        for panel in self
+            .columns
+            .iter_mut()
+            .flat_map(|column| column.panels.iter_mut())
+        {
+            if let PanelContent::FileSet(file_set) = &mut panel.content {
+                file_set.remap_paths(pairs);
+            }
+        }
     }
 
     pub fn add_output_panel(
@@ -812,6 +844,16 @@ impl Workspace {
                         search.pattern.clone(),
                         String::new(),
                     ),
+                    PanelContent::FileSet(file_set) => (
+                        String::new(),
+                        file_set
+                            .paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        String::new(),
+                    ),
                     PanelContent::Output(output) => (
                         output.buffer.text().to_string(),
                         output.title.clone(),
@@ -905,6 +947,8 @@ impl Workspace {
                             command_text.as_str(),
                             "up cp mv rm ren bren mkdir touch ls paste"
                                 | "up cp mv rm ren bren mkdir touch ls paste view"
+                                | "up cp mv rm ren bren mkdir touch ls paste view close"
+                                | "up cp mv rm ren bren mkdir touch ls paste view fset close"
                         )
                     {
                         command_text = Panel::default_command_text("directory").to_string();
@@ -948,6 +992,14 @@ impl Workspace {
                             search.done = true;
                             search.rebuild();
                             PanelContent::Search(search)
+                        }
+                        "fileset" => {
+                            let paths = second
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(PathBuf::from);
+                            PanelContent::FileSet(FileSetPanel::from_paths(paths))
                         }
                         "output" => PanelContent::Output(OutputPanel::new(second, first)),
                         "terminal" => {
@@ -1240,6 +1292,49 @@ mod tests {
                 assert!(editor.is_dirty());
             }
             _ => panic!("expected untitled editor panel"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn file_set_panel_persists_and_remaps_paths() {
+        let dir = temp_dir("fileset-persist");
+        let other = temp_dir("fileset-persist-other");
+        let first = dir.join("one.txt");
+        let second = other.join("two.txt");
+        std::fs::write(&first, b"1").unwrap();
+        std::fs::write(&second, b"2").unwrap();
+        let mut workspace = Workspace::new(&dir);
+        let right = workspace.columns[1].id;
+        let panel_id =
+            workspace.add_file_set_panel(Some(right), vec![first.clone(), second.clone()]);
+        let panel = workspace.panel(panel_id).unwrap();
+        assert_eq!(panel.title(), "+Files");
+        assert_eq!(panel.kind_name(), "fileset");
+        assert_eq!(
+            panel.command.text(),
+            "add cp mv rm ren export hash clear close"
+        );
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&other);
+        assert!(restored.restore_persistence(&serialized));
+        let restored_id = restored.columns[1].panels[0].id;
+        match &restored.panel(restored_id).unwrap().content {
+            PanelContent::FileSet(file_set) => {
+                assert_eq!(file_set.paths, vec![first.clone(), second.clone()]);
+                assert!(file_set.buffer.text().contains("2 files"));
+            }
+            _ => panic!("expected file set panel"),
+        }
+        let renamed = dir.join("renamed.txt");
+        workspace.remap_file_set_paths(&[(first.clone(), renamed.clone())]);
+        match &workspace.panel(panel_id).unwrap().content {
+            PanelContent::FileSet(file_set) => {
+                assert_eq!(file_set.paths[0], renamed);
+                assert_eq!(file_set.paths[1], second);
+            }
+            _ => panic!("expected file set panel"),
         }
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(other).unwrap();

@@ -430,6 +430,37 @@ pub fn read_directory(path: &Path) -> Result<Vec<DirEntry>, FsError> {
     Ok(out)
 }
 
+/// Recursively collect regular files below `root`, sorted by path. Symlinked
+/// directories are not followed to avoid cycles and accidental huge walks.
+pub fn list_files_recursive(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if root.as_os_str().is_empty() || !root.is_dir() {
+        return Err(format!("not a directory: {}", root.display()));
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            if dir == root {
+                return Err(format!("cannot read directory: {}", root.display()));
+            }
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompareResult {
     Identical { size: u64 },

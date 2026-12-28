@@ -1481,6 +1481,203 @@ impl SearchPanel {
     }
 }
 
+/// A buffer-like panel containing an ordered, deduplicated set of arbitrary
+/// file paths from any location. Unlike [`DirectoryPanel`], the paths do not
+/// need to share a parent directory.
+pub struct FileSetPanel {
+    pub paths: Vec<PathBuf>,
+    pub cursor: usize,
+    pub buffer: LogicalBuffer,
+}
+
+impl Default for FileSetPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileSetPanel {
+    pub fn new() -> Self {
+        Self::from_paths(Vec::new())
+    }
+
+    pub fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_show_scrollbar(true);
+        buffer.set_wrap(true);
+        let mut panel = Self {
+            paths: Vec::new(),
+            cursor: 0,
+            buffer,
+        };
+        panel.add_paths(paths);
+        if panel.paths.is_empty() {
+            panel.rebuild();
+        }
+        panel
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Add paths, normalizing relative paths to absolute paths and skipping
+    /// duplicates. Returns the number of newly added paths.
+    pub fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
+        let mut added = 0usize;
+        for path in paths {
+            let normalized = normalize_file_set_path(&path);
+            if normalized.as_os_str().is_empty() || self.paths.contains(&normalized) {
+                continue;
+            }
+            self.paths.push(normalized);
+            added += 1;
+        }
+        if self.cursor >= self.paths.len() {
+            self.cursor = self.paths.len().saturating_sub(1);
+        }
+        if added > 0 {
+            self.rebuild();
+        }
+        added
+    }
+
+    pub fn clear(&mut self) {
+        if self.paths.is_empty() && self.cursor == 0 {
+            return;
+        }
+        self.paths.clear();
+        self.cursor = 0;
+        self.rebuild();
+    }
+
+    pub fn selected_path(&self) -> Option<&PathBuf> {
+        self.paths.get(self.cursor)
+    }
+
+    pub fn move_cursor(&mut self, delta: i32) {
+        if self.paths.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let max = self.paths.len().saturating_sub(1) as i32;
+        let next = (self.cursor as i32 + delta).clamp(0, max) as usize;
+        if next != self.cursor {
+            self.cursor = next;
+            self.rebuild();
+        }
+    }
+
+    pub fn set_cursor(&mut self, index: usize) {
+        if self.paths.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let next = index.min(self.paths.len().saturating_sub(1));
+        if next != self.cursor {
+            self.cursor = next;
+            self.rebuild();
+        }
+    }
+
+    pub fn ensure_cursor_visible(&mut self, height: u16) {
+        if !self.paths.is_empty() {
+            self.buffer.ensure_logical_row_visible(self.cursor, height);
+        }
+    }
+
+    pub fn remap_paths(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        let mut changed = false;
+        for path in &mut self.paths {
+            if let Some((_, new_path)) = pairs
+                .iter()
+                .find(|(old, _)| normalize_file_set_path(old) == *path)
+            {
+                *path = normalize_file_set_path(new_path);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+    }
+
+    pub fn rebuild(&mut self) {
+        let p = palette().palette;
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut hotspots = Vec::new();
+        if self.paths.is_empty() {
+            let message = "(empty file set — drag files here or use `add`)";
+            let start = text.chars().count();
+            text.push_str(message);
+            let end = text.chars().count();
+            text.push_str("\n\n");
+            spans.push(BufferSpan::new(
+                start,
+                end,
+                Style::new().fg(p.muted).italic(),
+            ));
+        } else {
+            for (index, path) in self.paths.iter().enumerate() {
+                let line_start = text.chars().count();
+                let display = path.display().to_string();
+                text.push_str(&display);
+                let line_end = text.chars().count();
+                text.push('\n');
+                let style = if index == self.cursor {
+                    Style::new().fg(p.strong).bg(p.selection_row).bold()
+                } else if path.exists() {
+                    Style::new().fg(p.accent).underline()
+                } else {
+                    Style::new().fg(p.error).underline()
+                };
+                spans.push(BufferSpan::new(line_start, line_end, style));
+                hotspots.push(BufferHotspot::new(
+                    line_start,
+                    line_end,
+                    HotspotAction::FileSetEntry(index),
+                ));
+            }
+            text.push('\n');
+        }
+        let count = if self.paths.len() == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", self.paths.len())
+        };
+        let count_start = text.chars().count();
+        text.push_str(&count);
+        let count_end = text.chars().count();
+        text.push('\n');
+        spans.push(BufferSpan::new(
+            count_start,
+            count_end,
+            Style::new().fg(p.muted).italic(),
+        ));
+        let prev_view_row = self.buffer.view_row();
+        self.buffer.set_text(&text);
+        self.buffer.set_spans(spans);
+        self.buffer.set_hotspots(hotspots);
+        self.buffer.set_view_row(prev_view_row);
+    }
+}
+
+pub fn normalize_file_set_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 /// Build old -> new paths for batch rename. Supported placeholders:
 /// `{n}` (1-based index), `{name}` (stem), `{ext}` (extension with dot),
 /// `{old}` (old full file name).
@@ -2098,6 +2295,51 @@ mod tests {
             panel.buffer.hotspot_at(2, 2),
             Some(HotspotAction::SearchResult(file.display().to_string()))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_set_panel_dedupes_paths_remaps_and_exposes_hotspots() {
+        let dir = temp_dir("fileset");
+        let a = dir.join("alpha.txt");
+        let b = dir.join("beta.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut panel = FileSetPanel::new();
+        assert!(panel.is_empty());
+        assert!(panel.buffer.text().contains("0 files"));
+        assert_eq!(panel.add_paths(vec![a.clone(), a.clone()]), 1);
+        assert_eq!(panel.add_paths(vec![b.clone()]), 1);
+        assert_eq!(panel.len(), 2);
+        let text = panel.buffer.text().to_string();
+        assert!(text.contains(&a.display().to_string()), "{text}");
+        assert!(text.contains(&b.display().to_string()), "{text}");
+        assert!(text.contains("2 files"), "{text}");
+
+        let mut screen = canvat::Buffer::new(120, 8);
+        let mut view = screen.view();
+        let theme = palette();
+        panel.buffer.render(
+            &mut view,
+            canvat::Rect::new(0, 0, 120, 8),
+            &theme.palette,
+            theme.palette.panel,
+            false,
+            0,
+        );
+        assert_eq!(
+            panel.buffer.hotspot_at(1, 0),
+            Some(HotspotAction::FileSetEntry(0))
+        );
+
+        let renamed = dir.join("renamed.txt");
+        panel.remap_paths(&[(a.clone(), renamed.clone())]);
+        assert_eq!(panel.paths[0], renamed);
+        panel.move_cursor(1);
+        assert_eq!(panel.selected_path(), Some(&b));
+        panel.clear();
+        assert!(panel.is_empty());
+        assert!(panel.buffer.text().contains("0 files"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -100,6 +100,17 @@ pub enum HostPayload {
         command: String,
         context: InvocationContext,
     },
+    ListFiles {
+        root: String,
+    },
+    OpenFileSet {
+        paths: Vec<String>,
+        context: InvocationContext,
+    },
+    AddToFileSet {
+        paths: Vec<String>,
+        context: InvocationContext,
+    },
 }
 
 pub struct HostRequest {
@@ -391,10 +402,15 @@ fn register_builtins(
     action!("repl");
     action!("tasks");
     action!("find");
+    action!("fset");
+    action!("add");
+    action!("export");
     action!("hidden");
     action!("sort");
     action!("view");
-    action!("filter");
+    // `filter` is a standard Scheme list procedure; the UI command is
+    // dispatched directly by the host in `handle_invoke` so it does not
+    // shadow Scheme's own `(filter pred list)`.
     action!("clear");
     action!("stop");
     action!("bren");
@@ -639,6 +655,39 @@ fn register_builtins(
             },
         );
     }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "list-files",
+            move |root: String| -> Result<Vec<String>, String> {
+                match bridge.request(HostPayload::ListFiles { root })? {
+                    HostReply::List(items) => Ok(items),
+                    HostReply::Err(err) => Err(err),
+                    other => Err(format!("unexpected host reply: {other:?}")),
+                }
+            },
+        );
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "file-set",
+            move |paths: Vec<String>| -> Result<i64, String> {
+                let context = bridge.current_context();
+                parse_int_reply(bridge.request(HostPayload::OpenFileSet { paths, context })?)
+            },
+        );
+    }
+    {
+        let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "file-set-add",
+            move |paths: Vec<String>| -> Result<i64, String> {
+                let context = bridge.current_context();
+                parse_int_reply(bridge.request(HostPayload::AddToFileSet { paths, context })?)
+            },
+        );
+    }
 
     // Route REPL output into the UI instead of the process console.
     let format_value = |value: &SteelVal| -> String {
@@ -802,6 +851,9 @@ const BUILTIN_NAMES: &[&str] = &[
     "repl",
     "tasks",
     "find",
+    "fset",
+    "add",
+    "export",
     "hidden",
     "sort",
     "view",
@@ -829,6 +881,9 @@ const BUILTIN_NAMES: &[&str] = &[
     "fs-hash",
     "fs-compare",
     "run-command",
+    "list-files",
+    "file-set",
+    "file-set-add",
     "task-cancel",
     "task-status",
     "selected-paths",

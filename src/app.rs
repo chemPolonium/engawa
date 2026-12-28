@@ -52,6 +52,7 @@ enum FileDropHover {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FileDropTarget {
     Transfer { panel: PanelId, path: PathBuf },
+    AddToFileSet { panel: PanelId },
     OpenPanel { panel: PanelId },
     OpenColumn { column: ColumnId },
     OpenActiveColumn,
@@ -60,9 +61,9 @@ enum FileDropTarget {
 impl FileDropTarget {
     fn hover(&self) -> FileDropHover {
         match self {
-            FileDropTarget::Transfer { panel, .. } | FileDropTarget::OpenPanel { panel } => {
-                FileDropHover::Panel(*panel)
-            }
+            FileDropTarget::Transfer { panel, .. }
+            | FileDropTarget::AddToFileSet { panel }
+            | FileDropTarget::OpenPanel { panel } => FileDropHover::Panel(*panel),
             FileDropTarget::OpenColumn { column } => FileDropHover::Column(*column),
             FileDropTarget::OpenActiveColumn => FileDropHover::Global,
         }
@@ -267,6 +268,14 @@ enum PromptPurpose {
     },
     BatchRename {
         paths: Vec<PathBuf>,
+    },
+    AddToFileSet {
+        panel: PanelId,
+        base_dir: PathBuf,
+    },
+    ExportFileSet {
+        panel: PanelId,
+        base_dir: PathBuf,
     },
     RunCommand {
         column: ColumnId,
@@ -579,6 +588,12 @@ impl EngawaApp {
             self.set_error("command target no longer exists");
             return;
         };
+        if name == "filter" {
+            if let Err(err) = self.execute_action(name, &context) {
+                self.set_error(err);
+            }
+            return;
+        }
         match self.scheme.invoke(name.to_string(), context) {
             true => self.set_status(format!("Running {name} ...")),
             false => self.set_error("Scheme runtime is unavailable"),
@@ -834,22 +849,45 @@ impl EngawaApp {
                 None => HostReply::Err(format!("no such task: {id}")),
             },
             HostPayload::SelectedPaths { context } => {
-                match self.directory_context_panel(&context) {
+                match self.paths_for_selection_context(&context) {
+                    Ok(paths) => HostReply::List(
+                        paths
+                            .into_iter()
+                            .map(|path| path.display().to_string())
+                            .collect(),
+                    ),
+                    Err(err) => HostReply::Err(err),
+                }
+            }
+            HostPayload::ListFiles { root } => {
+                match crate::fs_ops::list_files_recursive(Path::new(&root)) {
+                    Ok(paths) => HostReply::List(
+                        paths
+                            .into_iter()
+                            .map(|path| path.display().to_string())
+                            .collect(),
+                    ),
+                    Err(err) => HostReply::Err(err),
+                }
+            }
+            HostPayload::OpenFileSet { paths, context } => {
+                let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+                let id = self.create_file_set_from_paths(&context, paths);
+                let count = self.fileset_paths(id).len();
+                self.set_status(format!("Opened file set with {count} file(s)"));
+                HostReply::Int(id.0 as i64)
+            }
+            HostPayload::AddToFileSet { paths, context } => {
+                match self.fileset_context_panel(&context) {
                     Ok(pid) => {
-                        let paths = self
-                            .workspace
-                            .panel(pid)
-                            .and_then(|p| match &p.content {
-                                PanelContent::Directory(d) => Some(
-                                    d.selected_paths()
-                                        .into_iter()
-                                        .map(|p| p.display().to_string())
-                                        .collect(),
-                                ),
-                                _ => None,
-                            })
-                            .unwrap_or_default();
-                        HostReply::List(paths)
+                        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+                        match self.add_paths_to_file_set(pid, paths) {
+                            Ok(added) => {
+                                self.set_status(format!("Added {added} path(s) to file set"));
+                                HostReply::Int(added as i64)
+                            }
+                            Err(err) => HostReply::Err(err),
+                        }
                     }
                     Err(err) => HostReply::Err(err),
                 }
@@ -943,6 +981,152 @@ impl EngawaApp {
             }
         }
         Err("command requires a directory panel context".into())
+    }
+
+    fn fileset_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(crate::workspace::Panel {
+                    content: PanelContent::FileSet(_),
+                    ..
+                }) => Ok(pid),
+                Some(_) => Err("command requires a file set panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && matches!(
+                self.workspace.panel(pid),
+                Some(crate::workspace::Panel {
+                    content: PanelContent::FileSet(_),
+                    ..
+                })
+            )
+        {
+            return Ok(pid);
+        }
+        Err("command requires a file set panel context".into())
+    }
+
+    fn fileset_panel_for_action(&self, context: &InvocationContext) -> Option<PanelId> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::FileSet(_)))
+                .then_some(pid);
+        }
+        if matches!(context, InvocationContext::Global) {
+            return self.workspace.focus_panel.filter(|pid| {
+                self.workspace
+                    .panel(*pid)
+                    .is_some_and(|panel| matches!(panel.content, PanelContent::FileSet(_)))
+            });
+        }
+        None
+    }
+
+    fn fileset_paths(&self, pid: PanelId) -> Vec<PathBuf> {
+        self.workspace
+            .panel(pid)
+            .and_then(|panel| match &panel.content {
+                PanelContent::FileSet(file_set) => Some(file_set.paths.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn add_paths_to_file_set(
+        &mut self,
+        pid: PanelId,
+        paths: Vec<PathBuf>,
+    ) -> Result<usize, String> {
+        let Some(panel) = self.workspace.panel_mut(pid) else {
+            return Err("file set panel no longer exists".into());
+        };
+        let PanelContent::FileSet(file_set) = &mut panel.content else {
+            return Err("not a file set panel".into());
+        };
+        Ok(file_set.add_paths(paths))
+    }
+
+    fn create_file_set_from_paths(
+        &mut self,
+        context: &InvocationContext,
+        paths: Vec<PathBuf>,
+    ) -> PanelId {
+        let target = self.target_column_for_context(context);
+        let id = self.workspace.add_file_set_panel(target, paths);
+        self.workspace.focus_panel = Some(id);
+        self.workspace.focus_command = None;
+        self.repl_completion = None;
+        id
+    }
+
+    fn fileset_base_dir(&self, pid: PanelId) -> PathBuf {
+        self.fileset_paths(pid)
+            .into_iter()
+            .next()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                self.workspace
+                    .panel_column(pid)
+                    .and_then(|column| self.workspace.column(column))
+                    .and_then(|column| {
+                        column.panels.iter().find_map(|panel| match &panel.content {
+                            PanelContent::Directory(dir) => Some(dir.path.clone()),
+                            _ => None,
+                        })
+                    })
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn open_add_fileset_prompt(&mut self, pid: PanelId) -> Result<(), String> {
+        let base_dir = self.fileset_base_dir(pid);
+        self.open_prompt(
+            "Add path(s) or .fset file (; separated):",
+            "",
+            PromptPurpose::AddToFileSet {
+                panel: pid,
+                base_dir,
+            },
+        );
+        Ok(())
+    }
+
+    fn open_export_fileset_prompt(&mut self, pid: PanelId) -> Result<(), String> {
+        let base_dir = self.fileset_base_dir(pid);
+        self.open_prompt(
+            "Export file set to:",
+            "files.fset",
+            PromptPurpose::ExportFileSet {
+                panel: pid,
+                base_dir,
+            },
+        );
+        Ok(())
+    }
+
+    fn paths_for_selection_context(
+        &self,
+        context: &InvocationContext,
+    ) -> Result<Vec<PathBuf>, String> {
+        let pid = Self::context_panel_id(context)
+            .or(self.workspace.focus_panel)
+            .ok_or_else(|| "no active panel".to_string())?;
+        let panel = self
+            .workspace
+            .panel(pid)
+            .ok_or_else(|| "context panel no longer exists".to_string())?;
+        match &panel.content {
+            PanelContent::Directory(dir) => Ok(dir.selected_paths()),
+            PanelContent::FileSet(file_set) => Ok(file_set.paths.clone()),
+            PanelContent::Search(search) => Ok(search.results.clone()),
+            _ => Err("selected paths require a directory, file set, or search panel".into()),
+        }
     }
 
     fn editor_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
@@ -1119,22 +1303,47 @@ impl EngawaApp {
                 }
             }
             "open" => {
-                let pid = self.directory_context_panel(context)?;
-                self.open_directory_cursor(pid)?;
+                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
+                    let path = self
+                        .workspace
+                        .panel(fs_pid)
+                        .and_then(|panel| match &panel.content {
+                            PanelContent::FileSet(file_set) => file_set.selected_path().cloned(),
+                            _ => None,
+                        })
+                        .ok_or_else(|| "no file selected".to_string())?;
+                    let column = self.workspace.panel_column(fs_pid);
+                    self.open_path(&path, column, Some(fs_pid))?;
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    self.open_directory_cursor(pid)?;
+                }
             }
             "cp" | "mv" => {
                 let move_op = name == "mv";
-                let pid = self.directory_context_panel(context)?;
-                let (sources, base) = match self.workspace.panel(pid).map(|p| &p.content) {
-                    Some(PanelContent::Directory(dir)) => (dir.selected_paths(), dir.path.clone()),
-                    _ => return Err("not a directory panel".into()),
+                let fileset_pid = self.fileset_panel_for_action(context);
+                let (sources, base, prompt_pid) = if let Some(pid) = fileset_pid {
+                    let sources = self.fileset_paths(pid);
+                    if sources.is_empty() {
+                        return Err("file set is empty".into());
+                    }
+                    (sources, self.fileset_base_dir(pid), pid)
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    let (sources, base) = match self.workspace.panel(pid).map(|p| &p.content) {
+                        Some(PanelContent::Directory(dir)) => {
+                            (dir.selected_paths(), dir.path.clone())
+                        }
+                        _ => return Err("not a directory panel".into()),
+                    };
+                    if sources.is_empty() {
+                        return Err("no file selected".into());
+                    }
+                    (sources, base, pid)
                 };
-                if sources.is_empty() {
-                    return Err("no file selected".into());
-                }
                 let initial = self
                     .workspace
-                    .other_directory_path(pid)
+                    .other_directory_path(prompt_pid)
                     .unwrap_or_else(|| base.clone());
                 let initial = initial.display().to_string();
                 let title = if move_op {
@@ -1153,17 +1362,26 @@ impl EngawaApp {
                 );
             }
             "rm" => {
-                let pid = self.directory_context_panel(context)?;
-                let paths = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|p| match &p.content {
-                        PanelContent::Directory(d) => Some(d.selected_paths()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let fileset_pid = self.fileset_panel_for_action(context);
+                let paths = if let Some(pid) = fileset_pid {
+                    self.fileset_paths(pid)
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    self.workspace
+                        .panel(pid)
+                        .and_then(|p| match &p.content {
+                            PanelContent::Directory(d) => Some(d.selected_paths()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
                 if paths.is_empty() {
-                    return Err("no file selected".into());
+                    return Err(if fileset_pid.is_some() {
+                        "file set is empty"
+                    } else {
+                        "no file selected"
+                    }
+                    .into());
                 }
                 let message = format!(
                     "Delete {} item(s)?\n{}",
@@ -1183,27 +1401,39 @@ impl EngawaApp {
                 });
             }
             "ren" => {
-                let pid = self.directory_context_panel(context)?;
-                let (path, dir_path) = match self.workspace.panel(pid).map(|p| &p.content) {
-                    Some(PanelContent::Directory(dir)) => {
-                        let selected = dir.selection_or_cursor();
-                        if selected.len() != 1 {
-                            return Err("select exactly one item to rename".into());
-                        }
-                        let path = dir.entries.get(selected[0]).map(|e| e.path.clone());
-                        (path, dir.path.clone())
+                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
+                    let paths = self.fileset_paths(fs_pid);
+                    if paths.is_empty() {
+                        return Err("file set is empty".into());
                     }
-                    _ => return Err("not a directory panel".into()),
-                };
-                let Some(path) = path else {
-                    return Err("no item selected".into());
-                };
-                let _ = dir_path;
-                let initial = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                self.open_prompt("Rename to:", &initial, PromptPurpose::Rename { path });
+                    self.open_prompt(
+                        "Batch rename ({n} index, {name}, {ext}, {old}):",
+                        "{name}_{n}{ext}",
+                        PromptPurpose::BatchRename { paths },
+                    );
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    let (path, dir_path) = match self.workspace.panel(pid).map(|p| &p.content) {
+                        Some(PanelContent::Directory(dir)) => {
+                            let selected = dir.selection_or_cursor();
+                            if selected.len() != 1 {
+                                return Err("select exactly one item to rename".into());
+                            }
+                            let path = dir.entries.get(selected[0]).map(|e| e.path.clone());
+                            (path, dir.path.clone())
+                        }
+                        _ => return Err("not a directory panel".into()),
+                    };
+                    let Some(path) = path else {
+                        return Err("no item selected".into());
+                    };
+                    let _ = dir_path;
+                    let initial = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.open_prompt("Rename to:", &initial, PromptPurpose::Rename { path });
+                }
             }
             "mkdir" => {
                 let pid = self.directory_context_panel(context)?;
@@ -1242,8 +1472,42 @@ impl EngawaApp {
                 );
             }
             "save" => {
-                let pid = self.editor_context_panel(context)?;
-                self.save_editor_panel(pid)?;
+                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
+                    self.open_export_fileset_prompt(fs_pid)?;
+                } else {
+                    let pid = self.editor_context_panel(context)?;
+                    self.save_editor_panel(pid)?;
+                }
+            }
+            "add" => {
+                let pid = self.fileset_context_panel(context)?;
+                self.open_add_fileset_prompt(pid)?;
+            }
+            "export" => {
+                let pid = self.fileset_context_panel(context)?;
+                self.open_export_fileset_prompt(pid)?;
+            }
+            "fset" => {
+                let source_pid = Self::context_panel_id(context).or(
+                    if matches!(context, InvocationContext::Global) {
+                        self.workspace.focus_panel
+                    } else {
+                        None
+                    },
+                );
+                let paths = source_pid
+                    .and_then(|pid| self.workspace.panel(pid))
+                    .map(|panel| match &panel.content {
+                        PanelContent::Directory(dir) => dir.selected_paths(),
+                        PanelContent::Search(search) => search.results.clone(),
+                        PanelContent::FileSet(file_set) => file_set.paths.clone(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                let count = paths.len();
+                let id = self.create_file_set_from_paths(context, paths);
+                self.workspace.focus_panel = Some(id);
+                self.set_status(format!("Opened file set with {count} file(s)"));
             }
             "close" => {
                 let pid = if let Some(pid) = Self::context_panel_id(context) {
@@ -1454,6 +1718,10 @@ impl EngawaApp {
                             search.rebuild();
                             message = "Search results cleared";
                         }
+                        PanelContent::FileSet(file_set) => {
+                            file_set.clear();
+                            message = "File set cleared";
+                        }
                         PanelContent::Terminal(terminal) => {
                             terminal.clear();
                             message = "Terminal cleared";
@@ -1474,15 +1742,18 @@ impl EngawaApp {
                 }
             }
             "bren" => {
-                let pid = self.directory_context_panel(context)?;
-                let paths = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|p| match &p.content {
-                        PanelContent::Directory(d) => Some(d.selected_paths()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let paths = if let Some(pid) = self.fileset_panel_for_action(context) {
+                    self.fileset_paths(pid)
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    self.workspace
+                        .panel(pid)
+                        .and_then(|p| match &p.content {
+                            PanelContent::Directory(d) => Some(d.selected_paths()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
                 if paths.is_empty() {
                     return Err("no files selected".into());
                 }
@@ -1493,17 +1764,26 @@ impl EngawaApp {
                 );
             }
             "hash" => {
-                let pid = self.directory_context_panel(context)?;
-                let paths = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|p| match &p.content {
-                        PanelContent::Directory(d) => Some(d.selected_paths()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let fileset_pid = self.fileset_panel_for_action(context);
+                let paths = if let Some(pid) = fileset_pid {
+                    self.fileset_paths(pid)
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    self.workspace
+                        .panel(pid)
+                        .and_then(|p| match &p.content {
+                            PanelContent::Directory(d) => Some(d.selected_paths()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
                 if paths.is_empty() {
-                    return Err("no files selected".into());
+                    return Err(if fileset_pid.is_some() {
+                        "file set is empty"
+                    } else {
+                        "no files selected"
+                    }
+                    .into());
                 }
                 let mut started = 0;
                 for path in paths {
@@ -2105,6 +2385,74 @@ impl EngawaApp {
                     Err(err) => Err(err),
                 }
             }
+            PromptPurpose::AddToFileSet { panel, base_dir } => (|| -> Result<(), String> {
+                let entries: Vec<&str> = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .collect();
+                if entries.is_empty() {
+                    return Err("no paths given".into());
+                }
+                let mut paths = Vec::new();
+                for entry in entries {
+                    let candidate = resolve_path(entry, Some(&base_dir));
+                    let is_fset = candidate
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("fset"));
+                    if is_fset && candidate.is_file() {
+                        let content = std::fs::read_to_string(&candidate)
+                            .map_err(|err| format!("read {}: {err}", candidate.display()))?;
+                        let list_base = candidate.parent().unwrap_or(&base_dir);
+                        for line in content.lines() {
+                            let line = line.trim();
+                            if line.is_empty() || line.starts_with('#') {
+                                continue;
+                            }
+                            paths.push(resolve_path(line, Some(list_base)));
+                        }
+                    } else {
+                        paths.push(candidate);
+                    }
+                }
+                let added = self.add_paths_to_file_set(panel, paths)?;
+                if added == 0 {
+                    self.set_status("File set already contains those paths");
+                } else {
+                    self.set_status(format!("Added {added} path(s) to file set"));
+                }
+                Ok(())
+            })(),
+            PromptPurpose::ExportFileSet { panel, base_dir } => (|| -> Result<(), String> {
+                let target = resolve_path(&value, Some(&base_dir));
+                if target.is_dir() {
+                    return Err("destination is a directory".into());
+                }
+                if let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|err| format!("create {}: {err}", parent.display()))?;
+                }
+                let paths = self.fileset_paths(panel);
+                let mut content = paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                std::fs::write(&target, content)
+                    .map_err(|err| format!("write {}: {err}", target.display()))?;
+                self.set_status(format!(
+                    "Exported {} path(s) to {}",
+                    paths.len(),
+                    target.display()
+                ));
+                Ok(())
+            })(),
             PromptPurpose::RunCommand { column, cwd } => {
                 if is_interactive_shell_command(&value) {
                     match self.workspace.add_terminal_panel(
@@ -2332,6 +2680,7 @@ impl EngawaApp {
             ConfirmPurpose::BatchRename { pairs } => match apply_batch_rename(&pairs) {
                 Ok(()) => {
                     self.workspace.refresh_directories();
+                    self.workspace.remap_file_set_paths(&pairs);
                     self.set_status(format!("Renamed {} file(s)", pairs.len()));
                 }
                 Err(err) => self.set_error(err),
@@ -3149,6 +3498,7 @@ impl EngawaApp {
         let content_height = layout.panel(pid).map(|p| p.content.h).unwrap_or(10).max(1);
         let mut status_update: Option<String> = None;
         let mut open_dir = false;
+        let mut open_path_from_panel: Option<PathBuf> = None;
         let mut submit_repl = false;
         let mut parent_dir = false;
         let mut rename_cursor = false;
@@ -3269,6 +3619,23 @@ impl EngawaApp {
                     }
                     _ => {}
                 },
+                PanelContent::FileSet(file_set) => match key.key {
+                    Key::Up => file_set.move_cursor(-1),
+                    Key::Down => file_set.move_cursor(1),
+                    Key::PageUp => file_set.move_cursor(-(content_height as i32)),
+                    Key::PageDown => file_set.move_cursor(content_height as i32),
+                    Key::Home => file_set.move_cursor(-(file_set.cursor as i32)),
+                    Key::End => {
+                        let max = file_set.paths.len().saturating_sub(1) as i32;
+                        file_set.move_cursor(max);
+                    }
+                    Key::Enter => {
+                        if let Some(path) = file_set.selected_path().cloned() {
+                            open_path_from_panel = Some(path);
+                        }
+                    }
+                    _ => {}
+                },
                 PanelContent::Output(output) => match key.key {
                     Key::Up => {
                         output.buffer.scroll_by(-3);
@@ -3295,13 +3662,21 @@ impl EngawaApp {
         if let Some(msg) = status_update {
             self.set_status(msg);
         }
-        if let Some(panel) = self.workspace.panel_mut(pid)
-            && let PanelContent::Directory(dir) = &mut panel.content
-        {
-            dir.ensure_cursor_visible(content_height);
+        if let Some(panel) = self.workspace.panel_mut(pid) {
+            match &mut panel.content {
+                PanelContent::Directory(dir) => dir.ensure_cursor_visible(content_height),
+                PanelContent::FileSet(file_set) => file_set.ensure_cursor_visible(content_height),
+                _ => {}
+            }
         }
         if open_dir && let Err(err) = self.open_directory_cursor(pid) {
             self.set_error(err);
+        }
+        if let Some(path) = open_path_from_panel {
+            let column = self.workspace.panel_column(pid);
+            if let Err(err) = self.open_path(&path, column, Some(pid)) {
+                self.set_error(err);
+            }
         }
         if rename_cursor {
             self.begin_inline_rename(pid);
@@ -3702,6 +4077,16 @@ impl EngawaApp {
                         column,
                         PathBuf::from(path.unwrap_or_else(|| default_root().display().to_string())),
                     ),
+                    "fileset" => {
+                        let raw = path.unwrap_or_default();
+                        let paths: Vec<PathBuf> = raw
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(PathBuf::from)
+                            .collect();
+                        self.workspace.add_file_set_panel(column, paths)
+                    }
                     "output" => self.workspace.add_output_panel(
                         column,
                         title.unwrap_or_else(|| "output".into()),
@@ -3825,6 +4210,7 @@ impl EngawaApp {
             PanelContent::Repl(repl) => Some(&repl.output),
             PanelContent::Tasks(tasks) => Some(&tasks.buffer),
             PanelContent::Search(search) => Some(&search.buffer),
+            PanelContent::FileSet(file_set) => Some(&file_set.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -3838,6 +4224,7 @@ impl EngawaApp {
             PanelContent::Repl(repl) => Some(&mut repl.input),
             PanelContent::Tasks(tasks) => Some(&mut tasks.buffer),
             PanelContent::Search(search) => Some(&mut search.buffer),
+            PanelContent::FileSet(file_set) => Some(&mut file_set.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -3888,6 +4275,18 @@ impl EngawaApp {
 
     fn handle_files_dropped(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            return;
+        }
+        if let Some(pid) = self.workspace.focus_panel
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::FileSet(_)))
+        {
+            match self.add_paths_to_file_set(pid, paths) {
+                Ok(added) => self.set_status(format!("Added {added} path(s) to file set")),
+                Err(err) => self.set_error(err),
+            }
             return;
         }
         let target = self
@@ -4064,6 +4463,7 @@ impl EngawaApp {
                 PanelContent::Editor(ed) => ed.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Tasks(tasks) => tasks.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Search(search) => search.buffer.hotspot_at(m.x, m.y),
+                PanelContent::FileSet(file_set) => file_set.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
@@ -4073,6 +4473,7 @@ impl EngawaApp {
                     HotspotAction::DirectoryPath(_)
                         | HotspotAction::DirectoryRow(_)
                         | HotspotAction::SearchResult(_)
+                        | HotspotAction::FileSetEntry(_)
                         | HotspotAction::IpcRegion { .. }
                         | HotspotAction::Command { .. }
                         | HotspotAction::TaskAction { .. }
@@ -4137,6 +4538,9 @@ impl EngawaApp {
                 PanelContent::Search(search) => {
                     search.buffer.scroll_by(delta);
                 }
+                PanelContent::FileSet(file_set) => {
+                    file_set.buffer.scroll_by(delta);
+                }
                 PanelContent::Output(output) => {
                     output.buffer.scroll_by(delta);
                 }
@@ -4162,6 +4566,13 @@ impl EngawaApp {
             return Some(FileDropTarget::OpenActiveColumn);
         }
         if let Some(geom) = layout.panel_at(m.x, m.y) {
+            // A File Set accepts drops anywhere on the panel and accumulates
+            // paths from any directory without moving/copying them.
+            if let Some(panel) = self.workspace.panel(geom.id)
+                && matches!(panel.content, PanelContent::FileSet(_))
+            {
+                return Some(FileDropTarget::AddToFileSet { panel: geom.id });
+            }
             // Dropping on a panel tag/title (or middle-dragging anywhere on a
             // panel) opens the item here instead of transferring it.
             if geom.header.contains(m.x, m.y) || gesture == DragGesture::Middle {
@@ -4217,6 +4628,9 @@ impl EngawaApp {
                     path.display()
                 ));
             }
+            Some(FileDropTarget::AddToFileSet { .. }) => {
+                self.set_status(format!("Drop to add {count} item(s) to file set"));
+            }
             Some(FileDropTarget::OpenPanel { .. }) => {
                 self.set_status(format!("Drop to open {count} item(s) here"));
             }
@@ -4251,6 +4665,12 @@ impl EngawaApp {
                     }
                 }
             },
+            Some(FileDropTarget::AddToFileSet { panel }) => {
+                match self.add_paths_to_file_set(panel, drag.sources) {
+                    Ok(added) => self.set_status(format!("Added {added} path(s) to file set")),
+                    Err(err) => self.set_error(err),
+                }
+            }
             Some(FileDropTarget::OpenPanel { panel }) => {
                 self.open_paths_at_panel(panel, drag.sources);
             }
@@ -4467,6 +4887,7 @@ impl EngawaApp {
         let mut navigated_path: Option<PathBuf> = None;
         let mut edit_path_panel: Option<PanelId> = None;
         let mut search_open: Option<String> = None;
+        let mut file_set_open: Option<PathBuf> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
         let mut handle_repl_input = false;
@@ -4567,6 +4988,22 @@ impl EngawaApp {
                         }
                     }
                 }
+                PanelContent::FileSet(file_set) => {
+                    if left_button {
+                        match file_set.buffer.hotspot_at(m.x, m.y) {
+                            Some(HotspotAction::FileSetEntry(index)) => {
+                                if let Some(path) = file_set.paths.get(index).cloned() {
+                                    file_set.set_cursor(index);
+                                    file_set_open = Some(path);
+                                }
+                            }
+                            Some(HotspotAction::IpcRegion { command }) => {
+                                ipc_region = Some(command);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 PanelContent::Output(output) => {
                     if left_button
                         && let Some(HotspotAction::IpcRegion { command }) =
@@ -4624,6 +5061,12 @@ impl EngawaApp {
         if let Some(path) = search_open {
             let column = self.workspace.panel_column(pid);
             if let Err(err) = self.open_path(Path::new(&path), column, Some(pid)) {
+                self.set_error(err);
+            }
+        }
+        if let Some(path) = file_set_open {
+            let column = self.workspace.panel_column(pid);
+            if let Err(err) = self.open_path(&path, column, Some(pid)) {
                 self.set_error(err);
             }
         }
@@ -5109,6 +5552,12 @@ impl EngawaApp {
                         }
                         PromptPurpose::SearchPattern { .. } => {
                             "Enter search pattern  ·  Enter search  ·  Esc cancel"
+                        }
+                        PromptPurpose::AddToFileSet { .. } => {
+                            "Enter path(s) or .fset file  ·  Enter add  ·  Esc cancel"
+                        }
+                        PromptPurpose::ExportFileSet { .. } => {
+                            "Enter .fset path  ·  Enter export  ·  Esc cancel"
                         }
                         PromptPurpose::BatchRename { .. } => {
                             "Enter rename pattern  ·  Enter preview  ·  Esc cancel"
@@ -5750,6 +6199,7 @@ impl EngawaApp {
                     .unwrap_or_else(|| "null".into());
                 let entries = match &panel.content {
                     PanelContent::Directory(dir) => dir.entries.len(),
+                    PanelContent::FileSet(file_set) => file_set.len(),
                     _ => 0,
                 };
                 out.push_str(&format!(
@@ -6006,6 +6456,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::FileSet(file_set) => {
+                        file_set.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::Output(output) => {
                         output.buffer.render(
                             view,
@@ -6246,16 +6706,18 @@ mod tests {
             "repl",
             "tasks",
             "search",
+            "fileset",
             "output",
             "terminal",
         ] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
-                "directory" => "up cp mv rm ren bren mkdir touch ls paste view close",
+                "directory" => "up cp mv rm ren bren mkdir touch ls paste view fset close",
                 "editor" => "save close",
                 "repl" => "stop clear close",
                 "tasks" => "clear close",
-                "search" => "find close",
+                "search" => "find fset clear close",
+                "fileset" => "add cp mv rm ren export hash clear close",
                 "terminal" => "clear close",
                 _ => "close",
             };
@@ -6627,6 +7089,291 @@ mod tests {
         ));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn file_set_collects_drops_search_results_and_directory_selection() {
+        let base = temp_base("fileset-drop");
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("alpha.txt");
+        let file_b = dir_b.join("beta.txt");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&dir_a);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        let file_set = app.workspace.add_file_set_panel(Some(right), Vec::new());
+        let layout = app.workspace.layout(120, 34, 0);
+        let geom = layout.panel(file_set).unwrap();
+        let drop = MouseEvent {
+            x: geom.content.x + 1,
+            y: geom.content.y + 1,
+            x_frac: 0,
+            y_frac: 0,
+            kind: MouseKind::Up(MouseButton::Left),
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        assert_eq!(
+            app.file_drop_target(&layout, drop, DragGesture::Left, Some(dir_panel)),
+            Some(FileDropTarget::AddToFileSet { panel: file_set })
+        );
+        app.file_drag = Some(FileDragState {
+            source_panel: dir_panel,
+            sources: vec![file_a.clone()],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+        app.finish_file_drag(&layout, drop);
+        // Dropping from a second directory appends to the same set.
+        app.file_drag = Some(FileDragState {
+            source_panel: PanelId(999),
+            sources: vec![file_b.clone()],
+            hover_drop: None,
+            gesture: DragGesture::Right,
+        });
+        app.finish_file_drag(&layout, drop);
+        // Duplicate drops are ignored.
+        app.file_drag = Some(FileDragState {
+            source_panel: PanelId(999),
+            sources: vec![file_a.clone()],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+        app.finish_file_drag(&layout, drop);
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![file_a.clone(), file_b.clone()]);
+            }
+            _ => panic!("expected file set panel"),
+        }
+
+        // Search results convert into a new file set.
+        let search = app.workspace.add_search_panel(Some(right), base.clone());
+        if let Some(panel) = app.workspace.panel_mut(search)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.results = vec![file_a.clone(), file_b.clone()];
+        }
+        let search_ctx = app.workspace.context_for_panel(search).unwrap();
+        app.execute_action("fset", &search_ctx).unwrap();
+        let from_search = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(from_search).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![file_a.clone(), file_b.clone()]);
+            }
+            _ => panic!("expected file set from search results"),
+        }
+
+        // The directory panel's current selection also converts to a set.
+        let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+        app.execute_action("fset", &dir_ctx).unwrap();
+        let from_dir = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(from_dir).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert!(set.paths.contains(&file_a));
+            }
+            _ => panic!("expected file set from directory selection"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn file_set_add_export_import_and_batch_rename_roundtrip() {
+        let base = temp_base("fileset-ops");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"a").unwrap();
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app.workspace.add_file_set_panel(None, vec![alpha.clone()]);
+        app.workspace.focus_panel = Some(file_set);
+        let context = app.workspace.context_for_panel(file_set).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("add", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(format!("{};{}", beta.display(), alpha.display()));
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![alpha.clone(), beta.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+
+        let export_path = base.join("exported.fset");
+        app.execute_action("export", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(export_path.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        let exported = std::fs::read_to_string(&export_path).unwrap();
+        assert!(exported.contains(&alpha.display().to_string()));
+        assert!(exported.contains(&beta.display().to_string()));
+
+        // Importing the exported .fset file through `add` restores the paths.
+        let imported = app.workspace.add_file_set_panel(None, Vec::new());
+        app.workspace.focus_panel = Some(imported);
+        let imported_ctx = app.workspace.context_for_panel(imported).unwrap();
+        app.execute_action("add", &imported_ctx).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(export_path.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(imported).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![alpha.clone(), beta.clone()]);
+            }
+            _ => panic!("expected imported file set"),
+        }
+
+        // Batch rename renames the files and remaps the set paths.
+        app.execute_action("ren", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("{name}_{n}{ext}");
+        }
+        app.submit_prompt(&mut ctx);
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        app.submit_confirm(&mut ctx, false);
+        let alpha_renamed = base.join("alpha_1.txt");
+        let beta_renamed = base.join("beta_2.txt");
+        assert!(alpha_renamed.exists());
+        assert!(beta_renamed.exists());
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![alpha_renamed, beta_renamed]);
+            }
+            _ => panic!("expected file set"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn file_set_whole_set_commands_target_all_paths() {
+        let base = temp_base("fileset-commands");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"a").unwrap();
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app
+            .workspace
+            .add_file_set_panel(None, vec![alpha.clone(), beta.clone()]);
+        app.workspace.focus_panel = Some(file_set);
+        let context = app.workspace.context_for_panel(file_set).unwrap();
+
+        app.execute_action("cp", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                purpose:
+                    PromptPurpose::CopyTo {
+                        sources, move_op, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(sources, vec![alpha.clone(), beta.clone()]);
+                assert!(!move_op);
+            }
+            _ => panic!("copy prompt missing"),
+        }
+
+        app.execute_action("mv", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                purpose:
+                    PromptPurpose::CopyTo {
+                        sources, move_op, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(sources, vec![alpha.clone(), beta.clone()]);
+                assert!(move_op);
+            }
+            _ => panic!("move prompt missing"),
+        }
+
+        app.execute_action("rm", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                purpose: ConfirmPurpose::Delete { paths },
+                ..
+            }) => assert_eq!(paths, vec![alpha.clone(), beta.clone()]),
+            _ => panic!("delete confirmation missing"),
+        }
+
+        app.execute_action("hash", &context).unwrap();
+        assert_eq!(app.tasks.snapshot().len(), 2);
+        app.execute_action("clear", &context).unwrap();
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => assert!(set.is_empty()),
+            _ => panic!("expected file set"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn file_set_can_be_generated_from_scheme() {
+        let base = temp_base("fileset-scheme");
+        std::fs::write(base.join("one.txt"), b"1").unwrap();
+        std::fs::create_dir_all(base.join("nested")).unwrap();
+        std::fs::write(base.join("nested").join("two.txt"), b"2").unwrap();
+        let mut app = EngawaApp::new_headless(&base);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.handle_event(&mut ctx, Event::Tick);
+        let root = base
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('"', "\\\"");
+        let code = format!("(file-set (filter (lambda (p) #t) (list-files \"{root}\")))");
+        assert!(app.scheme.eval(code, InvocationContext::Global));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            app.handle_event(&mut ctx, Event::Tick);
+            found = app
+                .workspace
+                .columns
+                .iter()
+                .flat_map(|column| column.panels.iter())
+                .any(|panel| match &panel.content {
+                    PanelContent::FileSet(set) => set.len() == 2,
+                    _ => false,
+                });
+            if found {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(found, "scheme file-set failed: {}", app.status);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn filter_command_opens_prompt_without_shadowing_scheme_filter() {
+        let mut app = EngawaApp::new();
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.handle_invoke(CommandTarget::Panel(pid), "filter");
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::SetFilter { panel },
+                ..
+            }) if panel == pid
+        ));
     }
 
     #[test]

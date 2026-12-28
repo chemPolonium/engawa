@@ -44,6 +44,12 @@ cargo run --release
   - Invocations always carry an explicit execution context (global / column / panel / REPL); Scheme can query it with `(context)`, producing strings such as `panel:<column>:<panel>:<kind>:<path>`.
 - **Automatic text wrapping**: column menus, panel titles/command bars, directory paths and file lists, the editor, REPL input/output, task, search, and output panels all wrap to the available width. When REPL input wraps, the input area grows upward automatically.
 - **Directory view**: directory panels default to a detail-free multi-column mode similar to Linux `ls`, displaying only file names. Each column width is computed from the longest name in that column, and the layout tries the maximum number of columns that fit, so one long name only widens its own column. Ordering is row-major (keeping the Anvil style: Up/Down move by whole rows, Left/Right move by cells). Use the `view` command to switch between the multi-column mode and a detailed list with type/size/modification time. Dotfiles starting with `.` are shown by default; `hidden` toggles them. View mode, sort order, and the dotfile toggle persist with the layout. Directory contents are read on a background thread and show `(loading...)` while loading, so the UI is not blocked. Hover highlighting, Shift range selection, alphanumeric type-ahead jump, and Enter/double-click opening are all supported in multi-column mode.
+- **File Set (`+Files`)**: a special character-buffer panel listing arbitrary paths from any location (not limited to one parent directory). Its default command bar is `add cp mv rm ren export hash clear close`.
+  - Drag selected files from any directory panel and drop them anywhere on a File Set panel to add them without copying or moving; duplicate paths are ignored. Dropping OS files onto a focused File Set panel also adds them.
+  - Click a path, or move with `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` and press `Enter`, to open the file or navigate to the directory.
+  - `fset` creates a new File Set: from a Dir panel it uses the current selection, from a Search panel it converts all current results, and from a column/global context it opens an empty set. `add` accepts `;`-separated paths or loads a previously exported `.fset` file. `export` writes the paths one per line; `save` also exports in a File Set context.
+  - `cp`, `mv`, `rm`, `ren`, and `hash` act on the whole set. `ren` uses the same batch-rename template as `bren` and remaps the set paths after a successful rename. Paths and panel state persist with the layout; missing paths are shown in the error color.
+  - Scheme can build sets dynamically from filesystem walks and predicates with `(file-set (filter pred (list-files "root")))`; `(file-set-add paths)` and `(selected-paths)` also work in a File Set context.
 - **Panel drag square**: the `█` at the top-right of each panel. Left-drag:
   - Reorders panels within the same column when crossing another panel's midpoint.
   - Moves a panel into another column at the drop position.
@@ -55,17 +61,17 @@ cargo run --release
   - Column top-right `█`: left-drag adjusts the adjacent column width; right-drag reorders columns; holding both buttons, then releasing both, equalizes all column widths.
   - Terminal content: left-drag selects characters; right-drag selects whole lines; left+right drag selects a rectangular block (`Ctrl+Shift+C` copies).
   - Terminal scrollbar: left-button down responds immediately with absolute positioning; right-button down responds immediately with relative scrolling (3 lines per cell); no left+right chord on the scrollbar.
-  - Directory file dragging: left-drag moves, right-drag copies, left+right chord creates hard links / symbolic links.
+  - Directory file dragging: left-drag moves, right-drag copies, left+right chord creates hard links / symbolic links. Dropping a directory selection on a File Set panel adds the paths to the set instead.
   - The first line of a directory panel shows the path as a clickable breadcrumb per directory level: left-click any level to enter it; files can be dragged onto any level (left move, right copy, both link); hovering highlights the target level.
   - Non-scrollbar drags take effect on mouse release; a left+right chord must press one button, then the other, and only performs its action after both buttons are released (releasing only one does not trigger early).
 - **Scrollbars**: located at the right edge of each panel's content, using Canvat vector scrollbars.
-- **Layout persistence and column reordering**: column order, column widths, panel weights, panel command bars, and the global command bar are saved through Canvat `Context::state_value` into `WindowConfig::state_path` (on Windows, `%LOCALAPPDATA%\engawa\state.txt`, shared with window position/size). Directory, editor, REPL, task, search, and output panels are restored; `colleft` / `colright` move the current column.
+- **Layout persistence and column reordering**: column order, column widths, panel weights, panel command bars, and the global command bar are saved through Canvat `Context::state_value` into `WindowConfig::state_path` (on Windows, `%LOCALAPPDATA%\engawa\state.txt`, shared with window position/size). Directory, editor, REPL, task, search, File Set, and output panels are restored; File Set paths are stored with the panel. `colleft` / `colright` move the current column.
 - **IME composition text**: `Event::Composition` is forwarded to the current editable logical buffer (editor, REPL input, command bar, or modal input). The logical buffer renders the pre-edit text inline at the cursor and shifts the suffix to the right.
 - **REPL completion popup**: typing an identifier opens completion automatically, or press `Tab` / `Ctrl+Space` explicitly. Candidates come from the shared Steel environment: built-in procedures, macros, and user-defined functions/variables from `(define ...)`. Matching follows the fuzzy rules of the roxy-can script editor: case-insensitive, exact prefix first, then contiguous substring, then ordered subsequence (boundary hits and smaller gaps score better; for example `clwd` matches `columnwidth`). Like a filter picker, candidates are deduplicated and capped at 64. Use `Up`/`Down` / `PageUp`/`PageDown` to select, `Tab` / `Enter` to accept, and `Esc` to close; mouse clicks on candidates are supported too.
 - **Edit new buffer**: `edit` directly opens a blank untitled editor panel in the current column without asking for a path; `save` or `Ctrl+S` on an untitled buffer opens a save-path prompt.
 - **Terminal protocol panel**: `term` launches a real terminal program through ConPTY on Windows. The command to run and the panel title are stored in the shared Scheme variables `term-command` / `term-title`; redefine them in the REPL or in `~/.engawa/init.scm` with `(define term-command "pwsh -NoLogo")` and `(define term-title "PowerShell")`. Any command-line tool can be opened with a custom title and working directory through `(term-run "lazygit" "Lazygit")` or `(term-run-in "cargo" "Cargo" "path")`. The initial `term-command` comes from `ENGAWA_TERM` if set; otherwise Windows uses `%COMSPEC% /K` (usually `cmd.exe`) and Unix uses `$SHELL`. The built-in VT/ANSI emulator supports cursor movement, erase, SGR colors, scroll regions, scrollback, alternate screen, OSC titles, DA/DSR replies, application cursor keys, bracketed paste, and basic mouse reporting; terminal-based tools such as `vim`/`nvim`, `less`, and `htop` can run directly.
 - **IPC / plugin boundary**: `src/ipc.rs` defines request/response types (list panels, create/close panels, read/write buffers, register clickable regions, invoke commands) and an event queue; `EngawaApp::handle_ipc_request` / `drain_ipc_events` are transport-agnostic entry points.
-- **Drag-to-open / transfer**: dropping on a directory panel's content area transfers (left move, right copy, both link, or onto a breadcrumb level). Dropping on a panel title — or middle-dragging onto any panel — opens here (directories navigate the target Dir panel; files open in the target Editor or insert a quoted path into Terminal/REPL). Dropping on a column header/empty column opens a new panel in that column; dropping on the global bar opens in the active column. The target panel, column, or global bar gets an accent outline and a status hint.
+- **Drag-to-open / transfer**: dropping on a directory panel's content area transfers (left move, right copy, both link, or onto a breadcrumb level); dropping anywhere on a File Set panel adds the paths to that set. Dropping on a panel title — or middle-dragging onto any non-File-Set panel — opens here (directories navigate the target Dir panel; files open in the target Editor or insert a quoted path into Terminal/REPL). Dropping on a column header/empty column opens a new panel in that column; dropping on the global bar opens in the active column. The target panel, column, or global bar gets an accent outline and a status hint.
 - **Directory history and path editing**: each Dir panel keeps independent back/forward history (`Alt+Left/Right`); click blank space in the path row or press `Ctrl+L` to type a path and jump there.
 - **Keyboard shortcuts**: `F2` starts inline rename in a Dir panel; `F5` refreshes; `/` filters; `Space` quick-previews a text file (opens a Preview output panel); `Tab` / `Shift+Tab` cycles panel focus (left to the shell in terminals); `Ctrl+Space` toggles multi-selection in directories.
 - **Autosave**: after layout changes, the state file is written back with a 500ms debounce (Canvat still writes the final geometry on normal exit). Directory history, view/sort/dotfile state are persisted, so the most recent layout can recover after a crash.
@@ -83,7 +89,9 @@ cargo run --release
 | `Ctrl+W` | Close the focused panel (confirm if unsaved changes) |
 | `Ctrl+Q` | Quit (confirm if unsaved changes) |
 | `Ctrl+C` / `Ctrl+X` | Copy/cut editor, command-bar, or REPL input selection; in a directory panel copy/cut selected files; send interrupt to a running Scheme evaluation when the REPL has no selection |
-| Directory panel drag and drop | Drop on directory content/breadcrumb: left move, right copy, both link; drop on panel title, column title/empty column, global bar, or middle-drag: open at the target |
+| Directory panel drag and drop | Drop on directory content/breadcrumb: left move, right copy, both link; drop on a File Set panel to add paths; drop on panel title, column title/empty column, global bar, or middle-drag: open at the target |
+| File Set panel `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` | Move the path cursor |
+| File Set panel click path / `Enter` | Open the selected file or directory |
 | `Ctrl+V` | Paste text (delivered by Canvat as `Event::Paste`); when a directory panel is focused, paste the internal file clipboard (cut entries move) |
 | `Ctrl+Z` / `Ctrl+Y` | Editor undo / redo |
 | Directory panel `Up`/`Down`/`Left`/`Right`/`PageUp`/`PageDown`/`Home`/`End` | Move the cursor by grid row/column |
@@ -110,12 +118,13 @@ cargo run --release
 Command names are kept short to fit narrow columns. Defaults:
 
 - Global: `col run hash cmp`
-- Column: `dir edit repl tasks find term colleft colright close`
-- Directory panel: `up cp mv rm ren bren mkdir touch ls paste view close`
+- Column: `dir fset edit repl tasks find term colleft colright close`
+- Directory panel: `up cp mv rm ren bren mkdir touch ls paste view fset close`
+- File Set panel: `add cp mv rm ren export hash clear close`
 - Editor panel: `save close`
 - REPL panel: `stop clear close`
 - Tasks panel: `clear close`
-- Search panel: `find close`
+- Search panel: `find fset clear close`
 - Output panel: `close`
 - Terminal panel: `clear close`
 
@@ -126,32 +135,35 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `ls` | Refresh the current directory panel |
 | `up` | Go to the parent directory |
 | `open` | Open the directory or file under the cursor |
-| `cp` / `mv` | Copy/move the selection to an arbitrary destination path entered at the prompt; defaults to another directory panel's path |
-| `rm` | Delete the selection (confirmation first, then a background task) |
-| `ren` | Rename the selection |
+| `cp` / `mv` | Copy/move the selection or all File Set paths to a destination path entered at the prompt; defaults to another directory panel's path |
+| `rm` | Delete the selection or all File Set paths (confirmation first, then background tasks) |
+| `ren` | Rename one selected directory entry, or batch-rename all File Set paths using a template |
 | `mkdir` | Create a directory |
 | `touch` | Create a file and open it in an editor |
-| `save` | Save the editor panel; untitled buffers prompt for a path |
+| `save` | Save the editor panel (untitled buffers prompt for a path); in a File Set context, export the set |
 | `hidden` | Toggle visibility of dotfiles starting with `.` (shown by default) |
 | `sort` | Cycle sorting by name / size / time |
 | `view` | Toggle between the detail-free multi-column directory view and the detailed list |
 | `filter` | Filter the directory panel by name substring |
 | `find` | Prompt for a pattern in a search panel; in other contexts open a new search panel |
-| `clear` | Clear directory filter, REPL output, finished tasks, or search results |
+| `fset` | Create a File Set panel from the current directory selection or search results; elsewhere open an empty File Set |
+| `add` | Add `;`-separated paths or load a `.fset` file into the current File Set |
+| `export` | Export the current File Set paths to a `.fset` text file |
+| `clear` | Clear directory filter, REPL output, finished tasks, search results, or a File Set |
 | `close` | Close the panel; in a column command bar, close the whole column (confirm if unsaved changes) |
 | `col` | Add a column |
 | `dir` / `repl` / `tasks` | Add the corresponding panel to the current column |
 | `edit` | Immediately open a new blank untitled editor buffer in the current column (no path prompt) |
 | `stop` | Interrupt a running Scheme evaluation (also `Ctrl+C` in the REPL) |
 | `bren` | Batch rename: enter a `{n}` / `{name}` / `{ext}` / `{old}` template, preview first, then confirm |
-| `hash` | Submit a background FNV-1a 64 hash task for selected files |
+| `hash` | Submit background FNV-1a 64 hash tasks for selected files or File Set paths |
 | `cmp` | Submit a byte-by-byte comparison task for two selected files, reporting identical or the first differing offset |
 | `paste` | Paste the internal file clipboard into the current directory panel (moves when cut) |
 | `run` | Prompt for a command and run it in the background with the system shell; output goes to an output panel |
 | `colleft` / `colright` | Move the current column one position left/right |
 | `term` | Open a terminal protocol panel in the current column (Windows ConPTY; runs the command in Scheme variable `term-command` with title from `term-title`) |
 
-`cp`/`mv` default to another directory panel's path when one exists. Existing destination files open an overwrite confirmation offering overwrite all, skip existing files (skip each existing file and continue copying the rest), or cancel. `rm` shows a confirmation dialog first; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
+`cp`/`mv` default to another directory panel's path when one exists. Existing destination files open an overwrite confirmation offering overwrite all, skip existing files (skip each existing file and continue copying the rest), or cancel. `rm` shows a confirmation dialog first; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. A File Set can gather paths from multiple directories, convert search results with `fset`, export/import a `.fset` text list, and run `cp`/`mv`/`rm`/`ren`/`hash` over all members; its paths are persisted with the workspace layout and remapped after batch rename. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
 
 ## Shared Scheme Kernel
 
@@ -163,7 +175,7 @@ Zero-argument built-ins that act on the current invocation context (using the sa
 
 ```
 ls up open cp mv rm ren bren mkdir touch save close
-col dir edit repl tasks find hidden sort view filter clear stop
+col dir edit repl tasks find fset add export hidden sort view filter clear stop
 hash cmp paste run term colleft colright
 ```
 
@@ -185,10 +197,23 @@ Built-ins with arguments:
 (run-command "cmd /c dir")     ; run an external program in the background in the invocation context's cwd; returns task id
 (task-cancel 3)                ; cancel a task (active or queued); returns whether it was found
 (task-status 3)                ; return a status string
-(selected-paths)               ; return the selected paths in the current directory panel
+(list-files "C:/work")         ; recursively list files under a directory, sorted by path
+(file-set '("a.txt" "sub/b.txt")) ; open a new File Set panel with these paths; returns panel id
+(file-set-add '("c.txt"))      ; add paths to the current File Set panel; returns number added
+(selected-paths)               ; return selected paths in a directory, all File Set paths, or search results
 (selected-path)                ; return the first selected path
 (displayln "hello") (display "x") (write-line "x") (newline) (print "x") (println "x")
 ```
+
+Scheme can generate a file set dynamically from the recursive file listing and standard list procedures such as `filter`, for example:
+
+```scheme
+(file-set
+  (filter (lambda (path) (equal? (string-length path) 42))
+          (list-files "C:/work")))
+```
+
+The command-bar `filter` action is dispatched by the host directly, so it does not shadow Scheme's standard `(filter pred list)` procedure.
 
 `display` / `displayln` and similar output are redirected to the REPL panel; without an open REPL they appear in the status bar.
 
@@ -236,8 +261,8 @@ The script also writes a clean high-resolution screenshot (without the synthetic
 | `src/workspace.rs` | Workspace model: columns, panels, focus, explicit contexts, add/remove/move/resize, layout snapshot restore |
 | `src/buffer.rs` | Unified logical character buffer: wraps Canvat `TextInputState` editing core and overlays semantic style spans, executable hotspots, row selection, vector decorations, and custom rendering |
 | `src/commands.rs` | Command-bar lexical tokenization (function names only), defined/undefined annotations, invocation context descriptions |
-| `src/panels.rs` | Directory, editor, REPL, task, search, and output panel state and logical-buffer content generation; batch rename planning/rollback |
-| `src/fs_ops.rs` | Synchronous filesystem primitives: conflict checks, chunked copy progress, cancel/pause, recursive copy/delete, hash, compare, recursive search, directory listing |
+| `src/panels.rs` | Directory, editor, REPL, task, search, File Set, and output panel state and logical-buffer content generation; batch rename planning/rollback |
+| `src/fs_ops.rs` | Synchronous filesystem primitives: conflict checks, chunked copy progress, cancel/pause, recursive copy/delete, hash, compare, recursive search, directory/file listing |
 | `src/tasks.rs` | Background task queue: max 2 concurrent tasks with queuing, copy/move/delete/hash/compare/search/process tasks, progress, cancel, pause/resume |
 | `src/ipc.rs` | Transport-agnostic IPC/plugin request, response, and event types |
 | `src/terminal.rs` | Windows ConPTY PTY backend, VT/ANSI terminal emulator, keyboard/paste/mouse input encoding, terminal panel |
@@ -250,7 +275,7 @@ The script also writes a clean high-resolution screenshot (without the synthetic
 ### Key Technical Choices
 
 - **Canvat reuse**: `View` grid, boundary rules (column dividers), `ScrollState` vector scrollbars, `TextInputState` editing/selection/IME primitives, `VectorCanvas` progress bars, `Theme::orange()`, borderless integrated window controls, and window drag regions.
-- **Logical Buffer**: directory listings, text files, REPL output/input, command bars, task lists, search output, and output panels are all `LogicalBuffer` values, not separate per-panel GUI widget systems; IME pre-edit text is also rendered inline at this layer.
+- **Logical Buffer**: directory listings, text files, REPL output/input, command bars, task lists, search output, File Set lists, and output panels are all `LogicalBuffer` values, not separate per-panel GUI widget systems; IME pre-edit text is also rendered inline at this layer.
 - **Scheme choice**: Steel 0.8.3 (`steel-core`, crate library name `steel`) because it is a fairly complete R7RS Scheme in pure Rust with closures/macros/GC, host Rust function registration, optional synchronous execution, and `ThreadStateController` evaluation interruption. `stak` is smaller but lacks dynamic REPL compilation support and built-in interruption control; Guile/Chibi bindings require external C libraries and system installation, which does not fit a single-file Windows prototype.
 - **Async isolation**: Scheme evaluation and file tasks run on background threads; the UI polls results through channels and only draws, so browsing, editing, and layout adjustments remain responsive during large copies.
 
@@ -275,7 +300,8 @@ Tests run headlessly and off-screen: layout/command/buffer/task/filesystem/searc
 - REPL completion currently uses global bindings, built-ins, and macros from the shared environment and does not resolve unevaluated local `let` / `lambda` lexical variables; REPL input is still single-line.
 - New untitled buffers persist their text with the layout, but multiple untitled panels share the same title; saving does not overwrite an existing path.
 - The IPC/plugin boundary is currently in-process request/response types and an event queue, with no named-pipe/local-socket transport or dynamic host loading.
-- Search panel results and task list state do not persist with the workspace layout; output panel text is saved with the layout, and very large external command output can make the state file large.
+- Search panel results and task list state do not persist with the workspace layout; output panel text and File Set panel paths are saved with the layout, and very large external command output can make the state file large.
+- File Sets are flat path lists with no glob syntax inside `add` (use Scheme `(list-files ...)` plus `filter` for predicates); copy/move/delete tasks change the filesystem asynchronously and do not automatically prune entries that become missing (missing paths are shown in the error color), while batch rename does remap set paths.
 - Directories are read in one background pass; very large directories show `(loading...)` until the first load completes and cannot browse partial contents during that time.
 - Internal directory-panel drop supports left-move, right-copy, and both-link; Explorer drag-in currently only copies. Use file-clipboard cut+paste or `mv`/`paste` for moves.
 - The terminal protocol backend currently implements only Windows ConPTY; Unix pseudo-terminals are not wired up yet. The VT emulator covers the common subset needed by CLI/TUI tools but does not yet support terminal text selection, OSC 52 clipboard, sixel/Kitty graphics protocols.
