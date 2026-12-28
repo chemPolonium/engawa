@@ -2,6 +2,8 @@
 name = "engawa"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/chemPolonium/engawa"
 
 [dependencies]
 canvat = { git = "https://github.com/chemPolonium/canvat.git", rev = "d34c23c4f408c2ea4f7c68332f9c9635efacd852" }
