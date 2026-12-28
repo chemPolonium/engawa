@@ -93,6 +93,7 @@ pub struct LogicalBuffer {
     wrap_prefix_style: Style,
     show_scrollbar: bool,
     follow_tail: bool,
+    follow_pending: bool,
     spans: Vec<BufferSpan>,
     hotspots: Vec<BufferHotspot>,
     decorations: Vec<Decoration>,
@@ -103,6 +104,8 @@ pub struct LogicalBuffer {
     view_col: usize,
     scroll_to_cursor: bool,
     last_content: Rect,
+    last_rect: Rect,
+    last_total_lines: usize,
     drag_anchor: Option<usize>,
     last_activity_tick: u64,
     undo_stack: Vec<(String, usize)>,
@@ -122,6 +125,7 @@ impl LogicalBuffer {
             wrap_prefix_style: Style::new(),
             show_scrollbar: true,
             follow_tail: false,
+            follow_pending: false,
             spans: Vec::new(),
             hotspots: Vec::new(),
             decorations: Vec::new(),
@@ -132,6 +136,8 @@ impl LogicalBuffer {
             view_col: 0,
             scroll_to_cursor: false,
             last_content: Rect::default(),
+            last_rect: Rect::default(),
+            last_total_lines: 0,
             drag_anchor: None,
             last_activity_tick: 0,
             undo_stack: Vec::new(),
@@ -151,6 +157,7 @@ impl LogicalBuffer {
             wrap_prefix_style: Style::new(),
             show_scrollbar: !single_line,
             follow_tail: false,
+            follow_pending: false,
             spans: Vec::new(),
             hotspots: Vec::new(),
             decorations: Vec::new(),
@@ -161,6 +168,8 @@ impl LogicalBuffer {
             view_col: 0,
             scroll_to_cursor: true,
             last_content: Rect::default(),
+            last_rect: Rect::default(),
+            last_total_lines: 0,
             drag_anchor: None,
             last_activity_tick: 0,
             undo_stack: Vec::new(),
@@ -196,6 +205,9 @@ impl LogicalBuffer {
 
     pub fn set_follow_tail(&mut self, follow: bool) {
         self.follow_tail = follow;
+        if follow {
+            self.follow_pending = true;
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -214,24 +226,32 @@ impl LogicalBuffer {
         self.redo_stack.clear();
         self.view_row = 0;
         self.view_col = 0;
+        self.follow_pending = self.follow_tail;
         self.scroll_to_cursor = true;
     }
 
-    /// Append text to a (usually read-only) buffer. When follow-tail is on the
-    /// view automatically stays at the bottom.
+    fn max_view_row(&self) -> usize {
+        let lines = self.visual_line_count();
+        let h = self.last_content.h as usize;
+        lines.saturating_sub(h.max(1))
+    }
+
+    /// Append text to a (usually read-only) buffer. When follow-tail is on and
+    /// the viewport is already at the bottom, the next render follows the tail;
+    /// scrolling up pauses following until the user returns to the bottom.
     pub fn append_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        let at_bottom =
+            self.follow_pending || self.last_content.h == 0 || self.view_row >= self.max_view_row();
         let mut content = self.input.text().to_string();
         content.push_str(text);
         self.input.set_text(&content);
         self.undo_stack.clear();
         self.redo_stack.clear();
-        if self.follow_tail {
-            let lines = self.line_count();
-            let h = self.last_content.h as usize;
-            self.view_row = lines.saturating_sub(h.max(1));
+        if self.follow_tail && at_bottom {
+            self.follow_pending = true;
         }
     }
 
@@ -502,6 +522,7 @@ impl LogicalBuffer {
     pub fn set_view_row(&mut self, row: usize) {
         let max = self.visual_line_count().saturating_sub(1);
         self.view_row = row.min(max);
+        self.follow_pending = false;
     }
 
     pub fn scroll_by(&mut self, delta: i32) -> bool {
@@ -512,6 +533,7 @@ impl LogicalBuffer {
         let changed = next != self.view_row;
         self.view_row = next;
         self.scroll_to_cursor = false;
+        self.follow_pending = false;
         changed
     }
 
@@ -547,6 +569,96 @@ impl LogicalBuffer {
     pub fn scroll_to_bottom(&mut self, height: u16) {
         let lines = self.visual_line_count();
         self.view_row = lines.saturating_sub(height.max(1) as usize);
+    }
+
+    fn scrollbar_lane(&self) -> Option<Rect> {
+        if !self.show_scrollbar || self.last_rect.w <= 4 || self.last_content.h == 0 {
+            return None;
+        }
+        if self.last_total_lines <= self.last_content.h as usize {
+            return None;
+        }
+        Some(Rect::new(
+            self.last_rect.right().saturating_sub(1),
+            self.last_rect.y,
+            1,
+            self.last_rect.h,
+        ))
+    }
+
+    pub fn scrollbar_hit(&self, x: u16, y: u16) -> bool {
+        self.scrollbar_lane()
+            .is_some_and(|lane| lane.contains(x, y))
+    }
+
+    /// Map a pointer row to the scrollbar track's continuous coordinate range
+    /// `0..=track`. Spreading the first and last cell over the full track
+    /// endpoints guarantees that dragging to either edge reaches the start or
+    /// end of the buffer even though the pointer stays within the panel.
+    fn scrollbar_pointer(lane: Rect, y: u16) -> f32 {
+        if lane.h <= 1 {
+            return 0.0;
+        }
+        let relative = i32::from(y) - i32::from(lane.y);
+        (relative as f32 / f32::from(lane.h - 1)) * f32::from(lane.h)
+    }
+
+    /// Compute the pointer's grab offset inside the scrollbar thumb when a
+    /// drag starts at `(x, y)`. Clicking the track recenters the thumb at the
+    /// pointer. Returns `None` when the scrollbar lane is not active.
+    pub fn scrollbar_grab_offset(&self, x: u16, y: u16) -> Option<f32> {
+        let lane = self.scrollbar_lane()?;
+        if !lane.contains(x, y) {
+            return None;
+        }
+        let total = self.last_total_lines as f32;
+        let viewport = self.last_content.h as f32;
+        let max_offset = total - viewport;
+        if max_offset <= 0.0 {
+            return None;
+        }
+        let track = f32::from(lane.h);
+        let thumb = ((track * viewport) / total).clamp(f32::EPSILON, track);
+        let travel = (track - thumb).max(0.0);
+        let start = if travel > 0.0 {
+            (self.view_row.min((total - viewport) as usize) as f32 / max_offset) * travel
+        } else {
+            0.0
+        };
+        let pointer = Self::scrollbar_pointer(lane, y);
+        if pointer >= start && pointer <= start + thumb {
+            Some((pointer - start).clamp(0.0, thumb))
+        } else {
+            Some(thumb / 2.0)
+        }
+    }
+
+    /// Update the viewport from a drag position in the scrollbar lane. The
+    /// `grab_offset` is the distance (in cells) from the thumb top to the
+    /// pointer captured by [`LogicalBuffer::scrollbar_grab_offset`].
+    pub fn scrollbar_drag_to(&mut self, y: u16, grab_offset: f32) {
+        let Some(lane) = self.scrollbar_lane() else {
+            return;
+        };
+        let total = self.last_total_lines as f32;
+        let viewport = self.last_content.h as f32;
+        let max_offset = total - viewport;
+        if max_offset <= 0.0 {
+            return;
+        }
+        let track = f32::from(lane.h);
+        let thumb = ((track * viewport) / total).clamp(f32::EPSILON, track);
+        let travel = (track - thumb).max(0.0);
+        let pointer = Self::scrollbar_pointer(lane, y);
+        let start = (pointer - grab_offset).clamp(0.0, travel);
+        let offset = if travel > 0.0 {
+            ((start / travel) * max_offset).round() as usize
+        } else {
+            0
+        };
+        self.view_row = offset.min(max_offset.max(0.0) as usize);
+        self.scroll_to_cursor = false;
+        self.follow_pending = false;
     }
 
     /// Character ranges of each logical line: `(start, end)` excluding `\n`.
@@ -900,6 +1012,7 @@ impl LogicalBuffer {
             rect.w.saturating_sub(u16::from(has_scrollbar)),
             rect.h,
         );
+        self.last_rect = rect;
         self.last_content = content;
         let base = Style::new().fg(palette.text).bg(background);
         view.fill_style(content, base);
@@ -908,11 +1021,13 @@ impl LogicalBuffer {
             view.fill_style(lane, Style::new().fg(palette.text).bg(background));
         }
         if content.is_empty() || content.w == 0 {
+            self.last_total_lines = 0;
             return BufferMetrics::default();
         }
         let (chars, _prefix_len, command_offset) = self.wrapped_content();
         let rows = Self::wrapped_rows(&chars, content.w as usize);
         let total_lines = rows.len();
+        self.last_total_lines = total_lines;
         let cursor_char = self.cursor();
         let cursor_combined = command_offset.saturating_add(cursor_char).min(chars.len());
         let (cursor_row, cursor_col) =
@@ -927,8 +1042,9 @@ impl LogicalBuffer {
             self.scroll_to_cursor = false;
         }
         let max_view_row = total_lines.saturating_sub(content.h as usize);
-        if self.follow_tail {
+        if self.follow_tail && self.follow_pending {
             self.view_row = max_view_row;
+            self.follow_pending = false;
         }
         self.view_row = self.view_row.min(max_view_row);
 
@@ -1101,6 +1217,8 @@ impl LogicalBuffer {
         ticks: u64,
     ) -> BufferMetrics {
         if rect.is_empty() {
+            self.last_rect = Rect::default();
+            self.last_total_lines = 0;
             return BufferMetrics::default();
         }
         if self.wrap {
@@ -1115,6 +1233,8 @@ impl LogicalBuffer {
             rect.w.saturating_sub(u16::from(has_scrollbar)),
             rect.h,
         );
+        self.last_rect = rect;
+        self.last_total_lines = total_lines;
         self.last_content = content;
         let base = Style::new().fg(palette.text).bg(background);
         view.fill_style(content, base);
@@ -1145,8 +1265,9 @@ impl LogicalBuffer {
             self.scroll_to_cursor = false;
         }
         let max_view_row = total_lines.saturating_sub(content.h as usize);
-        if self.follow_tail {
+        if self.follow_tail && self.follow_pending {
             self.view_row = max_view_row;
+            self.follow_pending = false;
         }
         self.view_row = self.view_row.min(max_view_row);
 
@@ -1374,6 +1495,43 @@ mod tests {
         assert_eq!(buf.selected_text().as_deref(), Some("hello"));
         assert_eq!(buf.cut_selection().as_deref(), Some("hello"));
         assert_eq!(buf.text(), "!\nworld");
+    }
+
+    #[test]
+    fn logical_buffer_scrollbar_drag_updates_view_row() {
+        let mut buf = LogicalBuffer::readonly();
+        let text = (0..80)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        buf.set_text(&text);
+        let mut screen = Buffer::new(40, 10);
+        let mut view = screen.view();
+        let theme = Theme::orange();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 8),
+            &theme.palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        let x = 39;
+        assert!(buf.scrollbar_hit(x, 0));
+        assert!(!buf.scrollbar_hit(38, 0));
+        let bottom_grab = buf.scrollbar_grab_offset(x, 7).unwrap();
+        buf.scrollbar_drag_to(7, bottom_grab);
+        assert!(
+            buf.view_row() > 0,
+            "clicking the bottom track should scroll"
+        );
+        let top_grab = buf.scrollbar_grab_offset(x, 0).unwrap_or(0.0);
+        buf.scrollbar_drag_to(0, top_grab);
+        assert_eq!(buf.view_row(), 0, "dragging to the top returns to row 0");
+        let bottom_grab = buf.scrollbar_grab_offset(x, 7).unwrap();
+        buf.scrollbar_drag_to(7, bottom_grab);
+        let max = buf.view_row();
+        assert!(max >= 70, "dragging to the bottom reaches the end: {max}");
     }
 
     #[test]

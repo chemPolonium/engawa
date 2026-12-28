@@ -171,6 +171,26 @@ struct InlineRename {
     input: LogicalBuffer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollTarget {
+    Directory,
+    DirectoryEdit,
+    Editor,
+    ReplOutput,
+    Tasks,
+    Search,
+    FileSet,
+    Help,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollDragState {
+    panel: PanelId,
+    target: ScrollTarget,
+    grab: f32,
+}
+
 #[derive(Clone)]
 enum UndoAction {
     Rename {
@@ -388,6 +408,7 @@ pub struct EngawaApp {
     file_clipboard: Option<FileClipboard>,
     pending_file_drag: Option<PendingFileDrag>,
     file_drag: Option<FileDragState>,
+    scroll_drag: Option<ScrollDragState>,
     inline_rename: Option<InlineRename>,
     ipc_events: Vec<IpcEvent>,
     last_saved_layout: Option<String>,
@@ -438,6 +459,7 @@ impl EngawaApp {
             file_clipboard: None,
             pending_file_drag: None,
             file_drag: None,
+            scroll_drag: None,
             inline_rename: None,
             ipc_events: Vec::new(),
             last_saved_layout: None,
@@ -719,6 +741,19 @@ impl EngawaApp {
             self.workspace.poll_directory_watches();
         }
         self.workspace.poll_directory_loads();
+        let mut clipboard_writes = Vec::new();
+        for column in &self.workspace.columns {
+            for panel in &column.panels {
+                if let PanelContent::Terminal(terminal) = &panel.content
+                    && let Some(text) = terminal.take_clipboard_request()
+                {
+                    clipboard_writes.push(text);
+                }
+            }
+        }
+        for text in clipboard_writes {
+            ctx.set_clipboard(text);
+        }
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
         for event in self.scheme.drain_events() {
@@ -4088,6 +4123,14 @@ impl EngawaApp {
             self.drag = Some(drag);
             return;
         }
+        if self.scroll_drag.is_some() {
+            if key.key == Key::Esc {
+                self.scroll_drag = None;
+                ctx.reset_cursor();
+                self.set_status("Scrollbar drag cancelled");
+            }
+            return;
+        }
         if self.workspace.focus_command.is_none()
             && let Some(pid) = self.workspace.focus_panel
             && matches!(
@@ -4700,6 +4743,24 @@ impl EngawaApp {
             self.handle_drag_mouse(ctx, m);
             return;
         }
+        if let Some(drag) = self.scroll_drag {
+            match m.kind {
+                MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
+                    if let Some(buffer) = self.scroll_buffer_mut(&drag) {
+                        buffer.scrollbar_drag_to(m.y, drag.grab);
+                    }
+                    ctx.set_cursor(PointerShape::ResizeVertical);
+                    return;
+                }
+                MouseKind::Up(_) => {
+                    self.scroll_drag = None;
+                    ctx.reset_cursor();
+                    return;
+                }
+                MouseKind::Down(_) => return,
+                _ => {}
+            }
+        }
         let layout = self.layout(ctx);
         let (left, right) = self.mouse_left_right();
         if !matches!(
@@ -4796,6 +4857,22 @@ impl EngawaApp {
             | MouseKind::Down(MouseButton::Right)
             | MouseKind::Down(MouseButton::Middle) => {
                 let primary = matches!(m.kind, MouseKind::Down(MouseButton::Left));
+                if primary
+                    && let Some((pid, target, grab)) = self.scrollbar_target_at(&layout, m.x, m.y)
+                {
+                    self.focus_panel(pid, &layout);
+                    let state = ScrollDragState {
+                        panel: pid,
+                        target,
+                        grab,
+                    };
+                    if let Some(buffer) = self.scroll_buffer_mut(&state) {
+                        buffer.scrollbar_drag_to(m.y, grab);
+                    }
+                    self.scroll_drag = Some(state);
+                    ctx.set_cursor(PointerShape::ResizeVertical);
+                    return;
+                }
                 if primary && layout.mode_button.contains(m.x, m.y) {
                     self.mode.toggle();
                     if self.mode == CommandMode::Use {
@@ -5375,6 +5452,10 @@ impl EngawaApp {
                 return;
             }
         }
+        if self.scrollbar_target_at(layout, m.x, m.y).is_some() {
+            ctx.set_cursor(PointerShape::ResizeVertical);
+            return;
+        }
         if let Some(geom) = layout.panel_at(m.x, m.y)
             && geom.content.contains(m.x, m.y)
             && let Some(comp) = self.repl_completion.as_ref()
@@ -5432,7 +5513,7 @@ impl EngawaApp {
                         _ => false,
                     })
             {
-                ctx.set_cursor(PointerShape::Arrow);
+                ctx.set_cursor(PointerShape::ResizeVertical);
                 return;
             }
             let editable = match &panel.content {
@@ -5454,6 +5535,53 @@ impl EngawaApp {
             }
         }
         ctx.set_cursor(PointerShape::Arrow);
+    }
+
+    fn scrollbar_target_at(
+        &self,
+        layout: &WorkspaceLayout,
+        x: u16,
+        y: u16,
+    ) -> Option<(PanelId, ScrollTarget, f32)> {
+        let geom = layout.panel_at(x, y)?;
+        let panel = self.workspace.panel(geom.id)?;
+        let (target, buffer): (ScrollTarget, &LogicalBuffer) = match &panel.content {
+            PanelContent::Directory(dir) => {
+                if let Some(edit) = &dir.edit {
+                    (ScrollTarget::DirectoryEdit, &edit.buffer)
+                } else {
+                    (ScrollTarget::Directory, &dir.buffer)
+                }
+            }
+            PanelContent::Editor(editor) => (ScrollTarget::Editor, &editor.buffer),
+            PanelContent::Repl(repl) => (ScrollTarget::ReplOutput, &repl.output),
+            PanelContent::Tasks(tasks) => (ScrollTarget::Tasks, &tasks.buffer),
+            PanelContent::Search(search) => (ScrollTarget::Search, &search.buffer),
+            PanelContent::FileSet(file_set) => (ScrollTarget::FileSet, &file_set.buffer),
+            PanelContent::Help(help) => (ScrollTarget::Help, &help.buffer),
+            PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
+            PanelContent::Terminal(_) => return None,
+        };
+        let grab = buffer.scrollbar_grab_offset(x, y)?;
+        Some((geom.id, target, grab))
+    }
+
+    fn scroll_buffer_mut(&mut self, drag: &ScrollDragState) -> Option<&mut LogicalBuffer> {
+        let panel = self.workspace.panel_mut(drag.panel)?;
+        match (&mut panel.content, drag.target) {
+            (PanelContent::Directory(dir), ScrollTarget::Directory) => Some(&mut dir.buffer),
+            (PanelContent::Directory(dir), ScrollTarget::DirectoryEdit) => {
+                dir.edit.as_mut().map(|edit| &mut edit.buffer)
+            }
+            (PanelContent::Editor(editor), ScrollTarget::Editor) => Some(&mut editor.buffer),
+            (PanelContent::Repl(repl), ScrollTarget::ReplOutput) => Some(&mut repl.output),
+            (PanelContent::Tasks(tasks), ScrollTarget::Tasks) => Some(&mut tasks.buffer),
+            (PanelContent::Search(search), ScrollTarget::Search) => Some(&mut search.buffer),
+            (PanelContent::FileSet(file_set), ScrollTarget::FileSet) => Some(&mut file_set.buffer),
+            (PanelContent::Help(help), ScrollTarget::Help) => Some(&mut help.buffer),
+            (PanelContent::Output(output), ScrollTarget::Output) => Some(&mut output.buffer),
+            _ => None,
+        }
     }
 
     fn scroll_panel(&mut self, _pid: PanelId, geom: PanelGeometry, m: MouseEvent, delta: i32) {
@@ -5493,9 +5621,10 @@ impl EngawaApp {
                     output.buffer.scroll_by(delta);
                 }
                 PanelContent::Terminal(terminal) => {
-                    if terminal.alternate_screen() && terminal.mouse_reporting() && !m.shift {
-                        terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
-                    } else {
+                    let reported = terminal.mouse_reporting()
+                        && !m.shift
+                        && terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
+                    if !reported {
                         terminal.scroll(delta);
                     }
                 }
@@ -7074,6 +7203,7 @@ impl EngawaApp {
                 }
                 self.pending_file_drag = None;
                 self.file_drag = None;
+                self.scroll_drag = None;
                 self.clear_directory_hover();
                 self.apply_composition(None);
                 ctx.reset_cursor();
@@ -7127,6 +7257,7 @@ impl EngawaApp {
             file_clipboard: None,
             pending_file_drag: None,
             file_drag: None,
+            scroll_drag: None,
             inline_rename: None,
             ipc_events: Vec::new(),
             last_saved_layout: None,
@@ -9221,6 +9352,123 @@ mod tests {
             })
             .unwrap_or(0);
         assert_eq!(offset, 3);
+    }
+
+    #[test]
+    fn scrollbar_drag_works_for_output_and_follow_tail_repl() {
+        use crate::headless::HeadlessContext;
+        let mut app = EngawaApp::new();
+        let right = app.workspace.columns[1].id;
+        let output_text = (0..120)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output_panel =
+            app.workspace
+                .add_output_panel(Some(right), "Long output".into(), output_text);
+        let repl_panel = app.workspace.add_repl_panel(Some(right));
+        if let Some(panel) = app.workspace.panel_mut(repl_panel)
+            && let PanelContent::Repl(repl) = &mut panel.content
+        {
+            for index in 0..120 {
+                repl.push_line(&format!("repl line {index:02}"));
+            }
+        }
+        let mut ctx = HeadlessContext::new(120, 30);
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 30, 0);
+        let geom = layout.panel(output_panel).expect("output geometry");
+        let mouse = |x, y, kind| MouseEvent {
+            x,
+            y,
+            x_frac: 0,
+            y_frac: 0,
+            kind,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        let output_view_row =
+            |app: &EngawaApp| match &app.workspace.panel(output_panel).unwrap().content {
+                PanelContent::Output(output) => output.buffer.view_row(),
+                _ => panic!("expected output panel"),
+            };
+        let sx = geom.content.right().saturating_sub(1);
+        let top_y = geom.content.y;
+        let bottom_y = geom.content.bottom().saturating_sub(1);
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, bottom_y, MouseKind::Down(MouseButton::Left)),
+        );
+        let bottom_row = output_view_row(&app);
+        let expected_max = 120usize.saturating_sub(geom.content.h as usize);
+        assert_eq!(
+            bottom_row, expected_max,
+            "clicking track bottom reaches end"
+        );
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, top_y, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_eq!(output_view_row(&app), 0, "dragging to top reaches start");
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, bottom_y, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_eq!(
+            output_view_row(&app),
+            expected_max,
+            "dragging to bottom reaches end"
+        );
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, bottom_y, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(app.scroll_drag.is_none());
+        app.handle_mouse(&mut ctx, mouse(sx, top_y, MouseKind::Move));
+        assert_eq!(ctx.cursor, PointerShape::ResizeVertical);
+
+        // REPL output follows its tail once, but dragging the scrollbar must
+        // not be snapped back on the next frame, and new output should not
+        // pull the view down while the user is reading history.
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 30, 0);
+        let geom = layout.panel(repl_panel).expect("repl geometry");
+        let repl_view_row =
+            |app: &EngawaApp| match &app.workspace.panel(repl_panel).unwrap().content {
+                PanelContent::Repl(repl) => repl.output.view_row(),
+                _ => panic!("expected repl panel"),
+            };
+        let sx = geom.content.right().saturating_sub(1);
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, geom.content.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert_eq!(repl_view_row(&app), 0);
+        app.handle_mouse(
+            &mut ctx,
+            mouse(sx, geom.content.y, MouseKind::Up(MouseButton::Left)),
+        );
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        assert_eq!(repl_view_row(&app), 0, "scroll position survives redraw");
+        if let Some(panel) = app.workspace.panel_mut(repl_panel)
+            && let PanelContent::Repl(repl) = &mut panel.content
+        {
+            repl.push_line("new output while reading history");
+        }
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        assert_eq!(repl_view_row(&app), 0, "tail does not yank while scrolled");
     }
 
     #[test]
