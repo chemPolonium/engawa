@@ -673,6 +673,29 @@ impl TerminalEmulator {
         self.scrollbar_drag = None;
     }
 
+    pub fn cancel_pointer_drag(&mut self) -> bool {
+        if let Some(drag) = self.scrollbar_drag.take() {
+            self.view_offset = drag.start_offset;
+            self.selecting = false;
+            return true;
+        }
+        if self.selecting {
+            self.clear_selection();
+            return true;
+        }
+        false
+    }
+
+    pub fn pointer_drag_kind(&self) -> Option<&'static str> {
+        if self.scrollbar_drag.is_some() {
+            Some("scrollbar")
+        } else if self.selecting {
+            Some("selection")
+        } else {
+            None
+        }
+    }
+
     fn selection_position(&self, screen_row: usize, col: usize) -> (usize, usize) {
         let row = screen_row.min(self.rows.saturating_sub(1));
         let col = col.min(self.cols.saturating_sub(1));
@@ -4136,6 +4159,21 @@ impl TerminalPanel {
             .unwrap_or(false)
     }
 
+    pub fn pointer_drag_kind(&self) -> Option<&'static str> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.pointer_drag_kind())
+    }
+
+    pub fn cancel_pointer_drag(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .map(|mut state| state.cancel_pointer_drag())
+            .unwrap_or(false)
+    }
+
     pub fn handle_mouse(
         &self,
         m: MouseEvent,
@@ -5329,6 +5367,37 @@ mod tests {
         assert_eq!(emu.view_offset, 2);
         emu.scrollbar_drag = None;
         assert_eq!(emu.view_offset, 2);
+    }
+
+    #[test]
+    fn cancel_pointer_drag_restores_scroll_offset_and_clears_selection() {
+        let mut emu = TerminalEmulator::new(5, 2);
+        emu.feed(b"1\r\n2\r\n3\r\n4");
+        emu.view_offset = 1;
+        emu.begin_scrollbar_drag(DragMode::Right, 1, 2);
+        emu.update_scrollbar_drag(0, 2);
+        assert_ne!(emu.view_offset, 1);
+        assert_eq!(emu.pointer_drag_kind(), Some("scrollbar"));
+        assert!(emu.cancel_pointer_drag());
+        assert_eq!(emu.view_offset, 1);
+        assert!(emu.pointer_drag_kind().is_none());
+        assert!(!emu.cancel_pointer_drag());
+
+        emu.begin_selection(0, 0, SelectionMode::Chars);
+        emu.update_selection(1, 2);
+        assert_eq!(emu.pointer_drag_kind(), Some("selection"));
+        assert!(emu.cancel_pointer_drag());
+        assert!(emu.selection.is_none());
+        assert!(!emu.selecting);
+        assert!(emu.pointer_drag_kind().is_none());
+
+        // A completed selection is not a drag and must survive Esc.
+        emu.begin_selection(0, 0, SelectionMode::Chars);
+        emu.update_selection(0, 3);
+        emu.finish_selection();
+        assert!(emu.selected_text().is_some());
+        assert!(!emu.cancel_pointer_drag());
+        assert!(emu.selected_text().is_some());
     }
 
     #[test]

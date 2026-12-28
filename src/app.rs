@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use canvat::{
-    App, Context, Event, Key, KeyEvent, Line, MouseButton, MouseEvent, MouseKind, PointerShape,
-    Rect, RepaintHandle, Style, Theme, View, text_width,
+    App, Color, Context, Event, Key, KeyEvent, Line, MouseButton, MouseEvent, MouseKind,
+    PointerShape, Rect, RepaintHandle, Style, Theme, ThemePalette, View, text_width,
 };
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
@@ -35,6 +35,7 @@ enum DragGesture {
 }
 
 impl DragGesture {
+    #[cfg(test)]
     fn verb(self) -> &'static str {
         match self {
             DragGesture::Left => "move",
@@ -191,6 +192,7 @@ struct ScrollDragState {
     panel: PanelId,
     target: ScrollTarget,
     grab: f32,
+    start_row: usize,
 }
 
 #[derive(Clone)]
@@ -377,6 +379,30 @@ enum ConfirmPurpose {
     CloseApp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTone {
+    Focus,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAnchor {
+    Panel(PanelId),
+    Column(ColumnId),
+    Global,
+    Footer,
+}
+
+#[derive(Clone, Debug)]
+struct DragFeedback {
+    message: String,
+    anchor: DragAnchor,
+    tone: DragTone,
+}
+
 enum DragState {
     ColumnResize {
         index: usize,
@@ -387,6 +413,7 @@ enum DragState {
     },
     ColumnMove {
         column: ColumnId,
+        start_order: Vec<ColumnId>,
         start_geometry: WorkspaceLayout,
     },
     ColumnBalance,
@@ -419,6 +446,9 @@ pub struct EngawaApp {
     mode: CommandMode,
     modal: Option<Modal>,
     drag: Option<DragState>,
+    drag_feedback: Option<DragFeedback>,
+    hovered_panel: Option<PanelId>,
+    hover_hint: Option<String>,
     mouse_buttons: u8,
     ticks: u64,
     initialized: bool,
@@ -471,6 +501,9 @@ impl EngawaApp {
             mode: CommandMode::Use,
             modal: None,
             drag: None,
+            drag_feedback: None,
+            hovered_panel: None,
+            hover_hint: None,
             mouse_buttons: 0,
             ticks: 0,
             initialized: false,
@@ -555,8 +588,8 @@ impl EngawaApp {
         )
     }
 
-    fn left_right_released(&self) -> bool {
-        self.mouse_buttons & (MOUSE_LEFT | MOUSE_RIGHT) == 0
+    fn drag_buttons_released(&self) -> bool {
+        self.mouse_buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE) == 0
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -4517,6 +4550,179 @@ impl EngawaApp {
         }
     }
 
+    fn cancel_active_text_drag(&mut self) -> bool {
+        for column in &mut self.workspace.columns {
+            for panel in &mut column.panels {
+                let cancelled = match &mut panel.content {
+                    PanelContent::Directory(dir) => dir
+                        .edit
+                        .as_mut()
+                        .is_some_and(|edit| edit.buffer.cancel_text_drag()),
+                    PanelContent::Editor(editor) => editor.buffer.cancel_text_drag(),
+                    PanelContent::Repl(repl) => repl.input.cancel_text_drag(),
+                    _ => false,
+                };
+                if cancelled {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn cancel_terminal_pointer_drags(&mut self) -> bool {
+        let mut cancelled = false;
+        for column in &mut self.workspace.columns {
+            for panel in &mut column.panels {
+                if let PanelContent::Terminal(terminal) = &mut panel.content {
+                    cancelled |= terminal.cancel_pointer_drag();
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Cancel whichever pointer gesture is currently active, restoring the
+    /// pre-drag layout, column sizes/order, scroll position, or selection.
+    fn cancel_active_drag(&mut self, ctx: &mut dyn AppContext) -> bool {
+        let mut message = None;
+        if let Some(drag) = self.drag.take() {
+            match &drag {
+                DragState::ColumnResize { start_weights, .. } => {
+                    self.workspace.restore_column_weights(start_weights);
+                }
+                DragState::ColumnMove { start_order, .. } => {
+                    self.workspace.restore_column_order(start_order);
+                }
+                DragState::PanelDrag { snapshot, .. } | DragState::PanelSwap { snapshot, .. } => {
+                    self.workspace.restore_layout(snapshot);
+                }
+                DragState::ColumnBalance | DragState::PanelBalance { .. } => {}
+            }
+            message = Some("Drag cancelled");
+        }
+        if let Some(drag) = self.scroll_drag.take() {
+            if let Some(buffer) = self.scroll_buffer_mut(&drag) {
+                buffer.set_view_row(drag.start_row);
+            }
+            message = Some("Scrollbar drag cancelled");
+        }
+        if self.file_drag.take().is_some() || self.pending_file_drag.take().is_some() {
+            message = Some("File drag cancelled");
+        }
+        if message.is_none() {
+            if self.cancel_active_text_drag() {
+                message = Some("Selection drag cancelled");
+            } else if self.cancel_terminal_pointer_drags() {
+                message = Some("Terminal drag cancelled");
+            }
+        }
+        let Some(message) = message else {
+            return false;
+        };
+        self.drag_feedback = None;
+        self.hover_hint = None;
+        self.clear_directory_hover();
+        ctx.reset_cursor();
+        self.set_status(message);
+        true
+    }
+
+    fn handle_text_drag_mouse(
+        &mut self,
+        ctx: &mut dyn AppContext,
+        layout: &WorkspaceLayout,
+        m: MouseEvent,
+    ) -> bool {
+        if !matches!(m.kind, MouseKind::Drag(_) | MouseKind::Up(_)) {
+            return false;
+        }
+        let Some(pid) = self.workspace.focus_panel else {
+            return false;
+        };
+        if layout.panel(pid).is_none() {
+            return false;
+        }
+        let mut handled = false;
+        let mut still_dragging = false;
+        if let Some(panel) = self.workspace.panel_mut(pid) {
+            match &mut panel.content {
+                PanelContent::Directory(dir)
+                    if dir
+                        .edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.buffer.is_text_dragging()) =>
+                {
+                    let edit = dir.edit.as_mut().expect("checked above");
+                    handled = edit.buffer.handle_mouse_edit(m, ctx.ticks());
+                    still_dragging = edit.buffer.is_text_dragging();
+                }
+                PanelContent::Editor(editor) if editor.buffer.is_text_dragging() => {
+                    handled = editor.buffer.handle_mouse_edit(m, ctx.ticks());
+                    still_dragging = editor.buffer.is_text_dragging();
+                }
+                PanelContent::Repl(repl) if repl.input.is_text_dragging() => {
+                    handled = repl.input.handle_mouse_edit(m, ctx.ticks());
+                    still_dragging = repl.input.is_text_dragging();
+                }
+                _ => {}
+            }
+        }
+        if !handled {
+            return false;
+        }
+        if still_dragging {
+            self.drag_feedback = Some(DragFeedback {
+                message: "SELECTION — drag to select text · release to finish · Esc cancels".into(),
+                anchor: DragAnchor::Panel(pid),
+                tone: DragTone::Focus,
+            });
+            ctx.set_cursor(PointerShape::IBeam);
+        } else {
+            if self
+                .drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.starts_with("SELECTION "))
+            {
+                self.drag_feedback = None;
+            }
+            ctx.reset_cursor();
+        }
+        true
+    }
+
+    fn update_terminal_pointer_feedback(&mut self, panel: PanelId, kind: Option<&'static str>) {
+        match kind {
+            Some("scrollbar") => {
+                self.drag_feedback = Some(DragFeedback {
+                    message:
+                        "TERMINAL SCROLLBAR — drag to scroll history · release to finish · Esc cancels"
+                            .into(),
+                    anchor: DragAnchor::Panel(panel),
+                    tone: DragTone::Focus,
+                });
+            }
+            Some("selection") => {
+                self.drag_feedback = Some(DragFeedback {
+                    message:
+                        "TERMINAL SELECTION — drag to select text · release to finish · Esc cancels"
+                            .into(),
+                    anchor: DragAnchor::Panel(panel),
+                    tone: DragTone::Focus,
+                });
+            }
+            _ => {
+                if self
+                    .drag_feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.message.starts_with("TERMINAL "))
+                {
+                    self.drag_feedback = None;
+                }
+            }
+        }
+    }
+
     fn handle_key(&mut self, ctx: &mut dyn AppContext, key: KeyEvent) {
         self.ticks = ctx.ticks();
         if self.modal.is_some() {
@@ -4545,27 +4751,17 @@ impl EngawaApp {
             }
             return;
         }
-        if let Some(drag) = self.drag.take() {
+        if self.drag.is_some()
+            || self.scroll_drag.is_some()
+            || self.file_drag.is_some()
+            || self.pending_file_drag.is_some()
+        {
             if key.key == Key::Esc {
-                if let DragState::PanelDrag { snapshot, .. }
-                | DragState::PanelSwap { snapshot, .. } = &drag
-                {
-                    self.workspace.restore_layout(snapshot);
-                }
-                self.drag = None;
-                self.set_status("Drag cancelled");
-                ctx.reset_cursor();
-                return;
+                self.cancel_active_drag(ctx);
             }
-            self.drag = Some(drag);
             return;
         }
-        if self.scroll_drag.is_some() {
-            if key.key == Key::Esc {
-                self.scroll_drag = None;
-                ctx.reset_cursor();
-                self.set_status("Scrollbar drag cancelled");
-            }
+        if key.key == Key::Esc && !key.ctrl && !key.alt && self.cancel_active_drag(ctx) {
             return;
         }
         if self.workspace.focus_command.is_none()
@@ -5213,15 +5409,27 @@ impl EngawaApp {
         if let Some(drag) = self.scroll_drag {
             match m.kind {
                 MouseKind::Drag(MouseButton::Left) | MouseKind::Move => {
+                    let mut row = 0usize;
                     if let Some(buffer) = self.scroll_buffer_mut(&drag) {
                         buffer.scrollbar_drag_to(m.y, drag.grab);
+                        row = buffer.view_row();
                     }
+                    self.drag_feedback = Some(DragFeedback {
+                        message: format!(
+                            "SCROLLBAR DRAG — view row {row} · release to finish · Esc cancels"
+                        ),
+                        anchor: DragAnchor::Panel(drag.panel),
+                        tone: DragTone::Focus,
+                    });
                     ctx.set_cursor(PointerShape::ResizeVertical);
                     return;
                 }
                 MouseKind::Up(_) => {
-                    self.scroll_drag = None;
-                    ctx.reset_cursor();
+                    if self.drag_buttons_released() {
+                        self.scroll_drag = None;
+                        self.drag_feedback = None;
+                        ctx.reset_cursor();
+                    }
                     return;
                 }
                 MouseKind::Down(_) => return,
@@ -5240,14 +5448,26 @@ impl EngawaApp {
         ) && let Some(pid) = self.workspace.focus_panel
             && let Some(geom) = layout.panel(pid)
             && (geom.content.contains(m.x, m.y) || !matches!(m.kind, MouseKind::Move))
-            && let Some(panel) = self.workspace.panel_mut(pid)
-            && let PanelContent::Terminal(terminal) = &mut panel.content
         {
-            terminal.handle_mouse(m, geom.content, left, right);
-            if matches!(m.kind, MouseKind::Move) {
-                self.update_directory_path_hover(&layout, None);
-                self.update_directory_entry_hover(&layout, None);
+            let mut terminal_drag_kind = None;
+            let mut handled_terminal = false;
+            if let Some(panel) = self.workspace.panel_mut(pid)
+                && let PanelContent::Terminal(terminal) = &mut panel.content
+            {
+                terminal.handle_mouse(m, geom.content, left, right);
+                terminal_drag_kind = terminal.pointer_drag_kind();
+                handled_terminal = true;
             }
+            if handled_terminal {
+                if matches!(m.kind, MouseKind::Move) {
+                    self.update_directory_path_hover(&layout, None);
+                    self.update_directory_entry_hover(&layout, None);
+                }
+                self.update_terminal_pointer_feedback(pid, terminal_drag_kind);
+                return;
+            }
+        }
+        if self.handle_text_drag_mouse(ctx, &layout, m) {
             return;
         }
         let gesture = self.drag_gesture();
@@ -5308,12 +5528,13 @@ impl EngawaApp {
                 | MouseKind::Down(MouseButton::Middle) => {
                     if let Some(pending) = self.pending_file_drag.as_mut() {
                         pending.gesture = gesture;
-                        return;
                     }
                     if let Some(drag) = self.file_drag.as_mut() {
                         drag.gesture = gesture;
-                        return;
+                        let layout = self.layout(ctx);
+                        self.update_file_drag(&layout, m);
                     }
+                    return;
                 }
                 _ => {}
             }
@@ -5328,15 +5549,26 @@ impl EngawaApp {
                     && let Some((pid, target, grab)) = self.scrollbar_target_at(&layout, m.x, m.y)
                 {
                     self.focus_panel(pid, &layout);
-                    let state = ScrollDragState {
+                    let mut state = ScrollDragState {
                         panel: pid,
                         target,
                         grab,
+                        start_row: 0,
                     };
+                    let mut row = 0usize;
                     if let Some(buffer) = self.scroll_buffer_mut(&state) {
+                        state.start_row = buffer.view_row();
                         buffer.scrollbar_drag_to(m.y, grab);
+                        row = buffer.view_row();
                     }
                     self.scroll_drag = Some(state);
+                    self.drag_feedback = Some(DragFeedback {
+                        message: format!(
+                            "SCROLLBAR DRAG — view row {row} · release to finish · Esc cancels"
+                        ),
+                        anchor: DragAnchor::Panel(pid),
+                        tone: DragTone::Focus,
+                    });
                     ctx.set_cursor(PointerShape::ResizeVertical);
                     return;
                 }
@@ -5377,19 +5609,43 @@ impl EngawaApp {
                                 start_weights: self.workspace.column_weights(),
                                 workspace_width: layout.workspace.w,
                             });
+                            let message = format!(
+                                "RESIZE COLUMN {} → drag divider · release to apply · Esc cancels",
+                                column.index + 1
+                            );
+                            self.set_drag_feedback(
+                                message,
+                                DragAnchor::Column(column.id),
+                                DragTone::Focus,
+                            );
                             ctx.set_cursor(PointerShape::ResizeHorizontal);
                         }
                         DragGesture::Right => {
                             self.drag = Some(DragState::ColumnMove {
                                 column: column.id,
+                                start_order: self.workspace.column_order(),
                                 start_geometry: layout.clone(),
                             });
                             ctx.set_cursor(PointerShape::ResizeAll);
-                            self.set_status("Drag column grip right-button to reorder column");
+                            let message = format!(
+                                "REORDER COLUMN {} → drag left/right · release to apply · Esc cancels",
+                                column.index + 1
+                            );
+                            self.set_drag_feedback(
+                                message,
+                                DragAnchor::Column(column.id),
+                                DragTone::Focus,
+                            );
                         }
                         DragGesture::Both => {
                             self.drag = Some(DragState::ColumnBalance);
-                            self.set_status("Hold both buttons and release to balance columns");
+                            let message =
+                                "BALANCE COLUMN WIDTHS · release both buttons · Esc cancels";
+                            self.set_drag_feedback(
+                                message.into(),
+                                DragAnchor::Footer,
+                                DragTone::Focus,
+                            );
                         }
                         DragGesture::Middle => {}
                     }
@@ -5874,15 +6130,86 @@ impl EngawaApp {
         }
     }
 
-    fn clear_directory_hover(&mut self) {
+    fn update_list_hover(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
+        let mut file_set_hit: Option<(PanelId, usize)> = None;
+        let mut search_hit: Option<(PanelId, PathBuf)> = None;
+        let mut places_hit: Option<(PanelId, PathBuf)> = None;
+        if let Some(geom) = layout.panel_at(m.x, m.y)
+            && geom.content.contains(m.x, m.y)
+            && let Some(panel) = self.workspace.panel(geom.id)
+        {
+            match &panel.content {
+                PanelContent::FileSet(file_set) => {
+                    if let Some(HotspotAction::FileSetEntry(index)) =
+                        file_set.buffer.hotspot_at(m.x, m.y)
+                    {
+                        file_set_hit = Some((geom.id, index));
+                    }
+                }
+                PanelContent::Search(search) => {
+                    if let Some(HotspotAction::SearchResult(path)) =
+                        search.buffer.hotspot_at(m.x, m.y)
+                    {
+                        search_hit = Some((geom.id, PathBuf::from(path)));
+                    }
+                }
+                PanelContent::Places(places) => {
+                    if let Some(HotspotAction::DirectoryPath(path)) =
+                        places.buffer.hotspot_at(m.x, m.y)
+                    {
+                        places_hit = Some((geom.id, path));
+                    }
+                }
+                _ => {}
+            }
+        }
         for column in &mut self.workspace.columns {
             for panel in &mut column.panels {
-                if let PanelContent::Directory(dir) = &mut panel.content {
-                    dir.set_hovered_path(None);
-                    dir.set_hovered_entry(None);
+                match &mut panel.content {
+                    PanelContent::FileSet(file_set) => {
+                        let hovered = match file_set_hit {
+                            Some((id, index)) if id == panel.id => Some(index),
+                            _ => None,
+                        };
+                        file_set.set_hovered_entry(hovered);
+                    }
+                    PanelContent::Search(search) => {
+                        let hovered = match &search_hit {
+                            Some((id, path)) if *id == panel.id => Some(path.clone()),
+                            _ => None,
+                        };
+                        search.set_hovered_path(hovered);
+                    }
+                    PanelContent::Places(places) => {
+                        let hovered = match &places_hit {
+                            Some((id, path)) if *id == panel.id => Some(path.clone()),
+                            _ => None,
+                        };
+                        places.set_hovered_path(hovered);
+                    }
+                    _ => {}
                 }
             }
         }
+    }
+
+    fn clear_directory_hover(&mut self) {
+        for column in &mut self.workspace.columns {
+            for panel in &mut column.panels {
+                match &mut panel.content {
+                    PanelContent::Directory(dir) => {
+                        dir.set_hovered_path(None);
+                        dir.set_hovered_entry(None);
+                    }
+                    PanelContent::FileSet(file_set) => file_set.set_hovered_entry(None),
+                    PanelContent::Search(search) => search.set_hovered_path(None),
+                    PanelContent::Places(places) => places.set_hovered_path(None),
+                    _ => {}
+                }
+            }
+        }
+        self.hovered_panel = None;
+        self.hover_hint = None;
     }
 
     fn update_hover_cursor(
@@ -5891,16 +6218,32 @@ impl EngawaApp {
         layout: &WorkspaceLayout,
         m: MouseEvent,
     ) {
+        self.hovered_panel = layout.panel_at(m.x, m.y).map(|geom| geom.id);
+        self.hover_hint = None;
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
         let entry_hit = self.directory_entry_at(layout, m.x, m.y);
         self.update_directory_entry_hover(layout, entry_hit);
+        self.update_list_hover(layout, m);
         if layout.grip_at(m.x, m.y).is_some() {
+            self.hover_hint = Some(
+                "Panel █ — left-drag: move/resize · right-drag: swap · both: equalize · Esc cancels"
+                    .into(),
+            );
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
         if layout.column_grip_at(m.x, m.y).is_some() {
+            self.hover_hint = Some(
+                "Column █ — left-drag: resize · right-drag: reorder · both: equalize · Esc cancels"
+                    .into(),
+            );
             ctx.set_cursor(PointerShape::ResizeHorizontal);
+            return;
+        }
+        if layout.drag_rect.contains(m.x, m.y) {
+            self.hover_hint = Some("Window drag strip — drag to move the window".into());
+            ctx.set_cursor(PointerShape::Arrow);
             return;
         }
         if let Some((hit, _)) = layout.command_bar_at(m.x, m.y) {
@@ -6159,10 +6502,35 @@ impl EngawaApp {
         None
     }
 
+    fn gesture_operation_label(gesture: DragGesture) -> &'static str {
+        match gesture {
+            DragGesture::Left => "MOVE — deletes source after transfer",
+            DragGesture::Right => "COPY",
+            DragGesture::Both => "LINK (creates links)",
+            DragGesture::Middle => "OPEN",
+        }
+    }
+
+    fn gesture_tone(gesture: DragGesture) -> DragTone {
+        match gesture {
+            DragGesture::Left => DragTone::Danger,
+            DragGesture::Right => DragTone::Focus,
+            DragGesture::Both => DragTone::Success,
+            DragGesture::Middle => DragTone::Info,
+        }
+    }
+
     fn update_file_drag(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
         self.update_directory_entry_hover(layout, None);
+        self.update_list_hover(
+            layout,
+            MouseEvent {
+                kind: MouseKind::Move,
+                ..m
+            },
+        );
         let (gesture, source_panel, count) = self
             .file_drag
             .as_ref()
@@ -6172,33 +6540,62 @@ impl EngawaApp {
         if let Some(drag) = self.file_drag.as_mut() {
             drag.hover_drop = target.as_ref().map(FileDropTarget::hover);
         }
-        match target {
-            Some(FileDropTarget::Transfer { path, .. }) => {
-                self.set_status(format!(
-                    "Drop to {} {count} item(s) into {}",
-                    gesture.verb(),
+        let operation = Self::gesture_operation_label(gesture);
+        let gesture_tone = Self::gesture_tone(gesture);
+        let (message, anchor, tone) = match &target {
+            Some(FileDropTarget::Transfer { panel, path }) => (
+                format!(
+                    "{operation} {count} item(s) → {} · drop to apply · Esc cancels",
                     path.display()
-                ));
+                ),
+                DragAnchor::Panel(*panel),
+                gesture_tone,
+            ),
+            Some(FileDropTarget::AddToFileSet { panel }) => (
+                format!("ADD {count} item(s) → File Set · drop to add · Esc cancels"),
+                DragAnchor::Panel(*panel),
+                DragTone::Focus,
+            ),
+            Some(FileDropTarget::OpenPanel { panel }) => {
+                let title = self.panel_title(*panel);
+                (
+                    format!("OPEN {count} item(s) → panel '{title}' · drop to open · Esc cancels"),
+                    DragAnchor::Panel(*panel),
+                    DragTone::Info,
+                )
             }
-            Some(FileDropTarget::AddToFileSet { .. }) => {
-                self.set_status(format!("Drop to add {count} item(s) to file set"));
+            Some(FileDropTarget::OpenColumn { column }) => {
+                let position = layout
+                    .columns
+                    .iter()
+                    .position(|candidate| candidate.id == *column)
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                (
+                    format!(
+                        "OPEN {count} item(s) → Column {position} · drop to open · Esc cancels"
+                    ),
+                    DragAnchor::Column(*column),
+                    DragTone::Info,
+                )
             }
-            Some(FileDropTarget::OpenPanel { .. }) => {
-                self.set_status(format!("Drop to open {count} item(s) here"));
-            }
-            Some(FileDropTarget::OpenColumn { .. }) => {
-                self.set_status(format!("Drop to open {count} item(s) in this column"));
-            }
-            Some(FileDropTarget::OpenActiveColumn) => {
-                self.set_status(format!("Drop to open {count} item(s) in the active column"));
-            }
-            None => {
-                self.set_status(format!(
-                    "Dragging {count} item(s) ({}) — drop on a directory to transfer, or a panel/column to open",
-                    gesture.verb()
-                ));
-            }
-        }
+            Some(FileDropTarget::OpenActiveColumn) => (
+                format!("OPEN {count} item(s) → active column · drop to open · Esc cancels"),
+                DragAnchor::Global,
+                DragTone::Info,
+            ),
+            None => (
+                format!("{operation} {count} item(s) — no valid drop target · Esc cancels"),
+                DragAnchor::Footer,
+                gesture_tone,
+            ),
+        };
+        self.set_status(message.clone());
+        self.drag_feedback = Some(DragFeedback {
+            message,
+            anchor,
+            tone,
+        });
     }
 
     fn finish_file_drag(&mut self, layout: &WorkspaceLayout, m: MouseEvent) {
@@ -6206,6 +6603,9 @@ impl EngawaApp {
             return;
         };
         self.clear_directory_hover();
+        self.drag_feedback = None;
+        self.hover_hint = None;
+        self.hovered_panel = layout.panel_at(m.x, m.y).map(|geom| geom.id);
         match self.file_drop_target(layout, m, drag.gesture, Some(drag.source_panel)) {
             Some(FileDropTarget::Transfer { path, .. }) => match drag.gesture {
                 DragGesture::Left => self.request_transfer(drag.sources, path, true),
@@ -6244,6 +6644,72 @@ impl EngawaApp {
                 );
             }
         }
+    }
+
+    fn drag_tone_color(palette: &ThemePalette, tone: DragTone) -> Color {
+        match tone {
+            DragTone::Focus => palette.accent,
+            DragTone::Info => palette.info,
+            DragTone::Success => palette.success,
+            DragTone::Warning => palette.warning,
+            DragTone::Danger => palette.error,
+        }
+    }
+
+    fn draw_drag_feedback(
+        &self,
+        view: &mut View<'_>,
+        layout: &WorkspaceLayout,
+        palette: &ThemePalette,
+    ) {
+        let Some(feedback) = &self.drag_feedback else {
+            return;
+        };
+        let rect = match feedback.anchor {
+            DragAnchor::Panel(id) => layout.panel(id).map(|geom| geom.rect),
+            DragAnchor::Column(id) => layout.column(id).map(|column| column.rect),
+            DragAnchor::Global => Some(layout.global_bar),
+            DragAnchor::Footer => Some(layout.footer),
+        };
+        let Some(rect) = rect.filter(|rect| !rect.is_empty()) else {
+            return;
+        };
+        let color = Self::drag_tone_color(palette, feedback.tone);
+        if !matches!(feedback.anchor, DragAnchor::Footer) {
+            view.outline(rect, Line::medium(color));
+        }
+        if rect.w < 3 || rect.h == 0 {
+            return;
+        }
+        let banner_y = if matches!(feedback.anchor, DragAnchor::Footer | DragAnchor::Global) {
+            rect.y
+        } else {
+            rect.bottom().saturating_sub(1)
+        };
+        let area = Rect::new(rect.x, banner_y, rect.w, 1);
+        let style = Style::new().fg(palette.background).bg(color).bold();
+        view.fill_style(area, style);
+        let available = area.w.saturating_sub(2) as usize;
+        let message = fit_line(&feedback.message, available);
+        view.print(area.x.saturating_add(1), area.y, &message, style);
+    }
+
+    fn focused_selection_count(&self) -> usize {
+        if self.workspace.focus_command.is_some() {
+            return 0;
+        }
+        let Some(pid) = self.workspace.focus_panel else {
+            return 0;
+        };
+        self.workspace
+            .panel(pid)
+            .map(|panel| match &panel.content {
+                PanelContent::Directory(dir) => dir.selected.len(),
+                PanelContent::FileSet(file_set) => file_set.selected.len(),
+                PanelContent::Search(search) => search.selected.len(),
+                _ => 0,
+            })
+            .unwrap_or(0)
     }
 
     fn quote_path_for_shell(path: &Path) -> String {
@@ -6445,6 +6911,7 @@ impl EngawaApp {
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
         let mut handle_repl_input = false;
+        let mut terminal_drag_kind = None;
         let content_h = geom.content.h.max(1);
         if let Some(panel) = self.workspace.panel_mut(pid) {
             match &mut panel.content {
@@ -6602,8 +7069,12 @@ impl EngawaApp {
                 }
                 PanelContent::Terminal(terminal) => {
                     let _ = terminal.handle_mouse(m, geom.content, mouse_left, mouse_right);
+                    terminal_drag_kind = terminal.pointer_drag_kind();
                 }
             }
+        }
+        if terminal_drag_kind.is_some() {
+            self.update_terminal_pointer_feedback(pid, terminal_drag_kind);
         }
         if let Some(path) = navigated_path {
             self.workspace.note_directory_visit(&path);
@@ -6700,6 +7171,23 @@ impl EngawaApp {
         }
     }
 
+    fn set_drag_feedback(&mut self, message: String, anchor: DragAnchor, tone: DragTone) {
+        self.set_status(message.clone());
+        self.drag_feedback = Some(DragFeedback {
+            message,
+            anchor,
+            tone,
+        });
+        self.hover_hint = None;
+    }
+
+    fn panel_title(&self, id: PanelId) -> String {
+        self.workspace
+            .panel(id)
+            .map(|panel| panel.title())
+            .unwrap_or_else(|| "panel".into())
+    }
+
     fn begin_panel_drag(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
         let Some((ci, pi)) = self.workspace.panel_location(geom.id) else {
             return;
@@ -6716,6 +7204,11 @@ impl EngawaApp {
             start_geometry: layout.clone(),
         });
         self.focus_panel(geom.id, layout);
+        let title = self.panel_title(geom.id);
+        let message = format!(
+            "MOVE PANEL '{title}' — drag to reorder/resize · release to apply · Esc cancels"
+        );
+        self.set_drag_feedback(message, DragAnchor::Panel(geom.id), DragTone::Focus);
     }
 
     fn begin_panel_swap(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout, m: MouseEvent) {
@@ -6731,7 +7224,11 @@ impl EngawaApp {
         });
         self.focus_panel(geom.id, layout);
         let _ = m;
-        self.set_status("Right-drag panel grip to swap panels");
+        let title = self.panel_title(geom.id);
+        let message = format!(
+            "SWAP PANEL '{title}' — right-drag onto another panel · release to swap · Esc cancels"
+        );
+        self.set_drag_feedback(message, DragAnchor::Panel(geom.id), DragTone::Focus);
     }
 
     fn begin_panel_balance(&mut self, geom: PanelGeometry, layout: &WorkspaceLayout) {
@@ -6741,7 +7238,11 @@ impl EngawaApp {
         let column = self.workspace.columns[ci].id;
         self.drag = Some(DragState::PanelBalance { column });
         self.focus_panel(geom.id, layout);
-        self.set_status("Release both buttons to balance panel heights");
+        let message = format!(
+            "BALANCE PANEL HEIGHTS in Column {} · release both buttons · Esc cancels",
+            ci + 1
+        );
+        self.set_drag_feedback(message, DragAnchor::Column(column), DragTone::Focus);
     }
 
     fn preview_column_move(&mut self, column: ColumnId, start_geometry: &WorkspaceLayout, x: u16) {
@@ -6752,7 +7253,16 @@ impl EngawaApp {
             .unwrap_or_else(|| start_geometry.columns.len().saturating_sub(1));
         if self.workspace.move_column(column, target) {
             self.workspace.active_column = Some(column);
-            self.set_status(format!("Column moved to position {}", target + 1));
+            let position = self
+                .workspace
+                .column_index(column)
+                .map(|index| index + 1)
+                .unwrap_or(target + 1);
+            let total = self.workspace.columns.len();
+            let message = format!(
+                "REORDER COLUMN → Position {position} of {total} · release to apply · Esc cancels"
+            );
+            self.set_drag_feedback(message, DragAnchor::Column(column), DragTone::Focus);
         }
     }
 
@@ -6765,16 +7275,32 @@ impl EngawaApp {
     ) {
         self.workspace.restore_layout(snapshot);
         let Some(target) = start_geometry.panel_at(px, py) else {
+            let title = self.panel_title(panel);
+            let message = format!(
+                "SWAP PANEL '{title}' → hover another panel · release to swap · Esc cancels"
+            );
+            self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
             return;
         };
         if target.id != panel && self.workspace.swap_panels(panel, target.id) {
-            self.set_status("Swapping panels");
+            let source_title = self.panel_title(panel);
+            let target_title = self.panel_title(target.id);
+            let message = format!(
+                "SWAP PANEL '{source_title}' ↔ '{target_title}' · release to swap · Esc cancels"
+            );
+            self.set_drag_feedback(message, DragAnchor::Panel(target.id), DragTone::Focus);
+        } else {
+            let title = self.panel_title(panel);
+            let message = format!(
+                "SWAP PANEL '{title}' → hover another panel · release to swap · Esc cancels"
+            );
+            self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
         }
     }
 
     fn handle_drag_mouse(&mut self, ctx: &mut dyn AppContext, m: MouseEvent) {
         let gesture = self.drag_gesture();
-        let release_all = self.left_right_released();
+        let release_all = self.drag_buttons_released();
         let Some(mut drag) = self.drag.take() else {
             return;
         };
@@ -6797,12 +7323,40 @@ impl EngawaApp {
                             delta,
                             *workspace_width,
                         );
+                        if let Some(column) = self.workspace.columns.get(*index) {
+                            let total: f32 = self
+                                .workspace
+                                .columns
+                                .iter()
+                                .map(|column| column.weight.max(0.05))
+                                .sum();
+                            let percent = if total > 0.0 {
+                                (column.weight.max(0.05) / total * 100.0).round() as i32
+                            } else {
+                                0
+                            };
+                            let message = format!(
+                                "RESIZE COLUMN → {percent}% width · release to apply · Esc cancels"
+                            );
+                            self.set_drag_feedback(
+                                message,
+                                DragAnchor::Column(column.id),
+                                DragTone::Focus,
+                            );
+                        }
                         self.drag = Some(drag);
                     }
                     MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                         if gesture == DragGesture::Both {
+                            self.workspace.restore_column_weights(start_weights);
                             self.drag = Some(DragState::ColumnBalance);
-                            self.set_status("Release both buttons to balance columns");
+                            let message =
+                                "BALANCE COLUMN WIDTHS · release both buttons · Esc cancels";
+                            self.set_drag_feedback(
+                                message.into(),
+                                DragAnchor::Footer,
+                                DragTone::Focus,
+                            );
                         } else {
                             self.drag = Some(drag);
                         }
@@ -6812,6 +7366,8 @@ impl EngawaApp {
                     | MouseKind::Up(MouseButton::Middle)
                         if release_all =>
                     {
+                        self.drag_feedback = None;
+                        self.set_status("Column resized");
                         ctx.reset_cursor();
                     }
                     MouseKind::Up(_) => {
@@ -6824,6 +7380,7 @@ impl EngawaApp {
             }
             DragState::ColumnMove {
                 column,
+                start_order,
                 start_geometry,
             } => match m.kind {
                 MouseKind::Drag(MouseButton::Left)
@@ -6834,8 +7391,10 @@ impl EngawaApp {
                 }
                 MouseKind::Down(MouseButton::Left) | MouseKind::Down(MouseButton::Right) => {
                     if gesture == DragGesture::Both {
+                        self.workspace.restore_column_order(start_order);
                         self.drag = Some(DragState::ColumnBalance);
-                        self.set_status("Release both buttons to balance columns");
+                        let message = "BALANCE COLUMN WIDTHS · release both buttons · Esc cancels";
+                        self.set_drag_feedback(message.into(), DragAnchor::Footer, DragTone::Focus);
                     } else {
                         self.drag = Some(drag);
                     }
@@ -6845,6 +7404,8 @@ impl EngawaApp {
                 | MouseKind::Up(MouseButton::Middle)
                     if release_all =>
                 {
+                    self.drag_feedback = None;
+                    self.set_status("Column reordered");
                     ctx.reset_cursor();
                 }
                 MouseKind::Up(_) => {
@@ -6864,6 +7425,7 @@ impl EngawaApp {
                     if release_all =>
                 {
                     self.workspace.equalize_columns();
+                    self.drag_feedback = None;
                     self.set_status("Balanced column widths");
                     ctx.reset_cursor();
                 }
@@ -6903,7 +7465,19 @@ impl EngawaApp {
                         let snapshot = snapshot.clone();
                         self.workspace.restore_layout(&snapshot);
                         self.drag = Some(DragState::PanelBalance { column });
-                        self.set_status("Release both buttons to balance panel heights");
+                        let column_number = self
+                            .workspace
+                            .column_index(column)
+                            .map(|index| index + 1)
+                            .unwrap_or(0);
+                        let message = format!(
+                            "BALANCE PANEL HEIGHTS in Column {column_number} · release both buttons · Esc cancels"
+                        );
+                        self.set_drag_feedback(
+                            message,
+                            DragAnchor::Column(column),
+                            DragTone::Focus,
+                        );
                     } else {
                         self.drag = Some(drag);
                     }
@@ -6913,6 +7487,8 @@ impl EngawaApp {
                 | MouseKind::Up(MouseButton::Middle)
                     if release_all =>
                 {
+                    self.drag_feedback = None;
+                    self.set_status("Panel layout updated");
                     ctx.reset_cursor();
                 }
                 MouseKind::Up(_) => {
@@ -6940,7 +7516,19 @@ impl EngawaApp {
                         let snapshot = snapshot.clone();
                         self.workspace.restore_layout(&snapshot);
                         self.drag = Some(DragState::PanelBalance { column });
-                        self.set_status("Release both buttons to balance panel heights");
+                        let column_number = self
+                            .workspace
+                            .column_index(column)
+                            .map(|index| index + 1)
+                            .unwrap_or(0);
+                        let message = format!(
+                            "BALANCE PANEL HEIGHTS in Column {column_number} · release both buttons · Esc cancels"
+                        );
+                        self.set_drag_feedback(
+                            message,
+                            DragAnchor::Column(column),
+                            DragTone::Focus,
+                        );
                     } else {
                         self.drag = Some(drag);
                     }
@@ -6950,6 +7538,8 @@ impl EngawaApp {
                 | MouseKind::Up(MouseButton::Middle)
                     if release_all =>
                 {
+                    self.drag_feedback = None;
+                    self.set_status("Panels swapped");
                     ctx.reset_cursor();
                 }
                 MouseKind::Up(_) => {
@@ -6969,6 +7559,7 @@ impl EngawaApp {
                     if release_all =>
                 {
                     self.workspace.equalize_panels(*column);
+                    self.drag_feedback = None;
                     self.set_status("Balanced panel heights");
                     ctx.reset_cursor();
                 }
@@ -6994,7 +7585,12 @@ impl EngawaApp {
         (px, py): (u16, u16),
     ) {
         self.workspace.restore_layout(snapshot);
+        let title = self.panel_title(panel);
         let Some(target_col_geom) = start_geometry.column_at_x(px) else {
+            let message = format!(
+                "MOVE PANEL '{title}' → outside columns; release to keep original · Esc cancels"
+            );
+            self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Warning);
             return;
         };
         let target_column = target_col_geom.id;
@@ -7011,6 +7607,16 @@ impl EngawaApp {
             }
             self.workspace
                 .move_panel(panel, target_column, insert_index);
+            if let Some((ci, pi)) = self.workspace.panel_location(panel) {
+                let total = self.workspace.columns[ci].panels.len();
+                let message = format!(
+                    "MOVE PANEL '{title}' → Column {} · Slot {}/{} · release to apply · Esc cancels",
+                    ci + 1,
+                    pi + 1,
+                    total
+                );
+                self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
+            }
             return;
         }
         // Same column: compute insertion index in the remaining panels.
@@ -7035,6 +7641,16 @@ impl EngawaApp {
                     rem_index
                 };
                 self.workspace.move_panel(panel, source_column, pass_index);
+                if let Some((ci, pi)) = self.workspace.panel_location(panel) {
+                    let total = self.workspace.columns[ci].panels.len();
+                    let message = format!(
+                        "MOVE PANEL '{title}' → Column {} · Slot {}/{} · release to apply · Esc cancels",
+                        ci + 1,
+                        pi + 1,
+                        total
+                    );
+                    self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
+                }
                 return;
             }
             // Pointer is still inside this panel's slot: left-drag adjusts
@@ -7044,8 +7660,30 @@ impl EngawaApp {
                 let delta = i32::from(py) - i32::from(start_y);
                 self.workspace
                     .resize_panel_boundary(source_column, source_index, delta);
+                let column_number = self
+                    .workspace
+                    .column_index(source_column)
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                let weights = self.workspace.column_panel_weights(source_column);
+                let upper = weights.get(source_index - 1).copied().unwrap_or(0);
+                let lower = weights.get(source_index).copied().unwrap_or(0);
+                let message = format!(
+                    "RESIZE PANEL STACK in Column {column_number} → {upper}:{lower} rows · release to apply · Esc cancels"
+                );
+                self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
             } else {
                 let _ = start_x;
+                if let Some((ci, pi)) = self.workspace.panel_location(panel) {
+                    let total = self.workspace.columns[ci].panels.len();
+                    let message = format!(
+                        "MOVE PANEL '{title}' → Column {} · Slot {}/{} · release to apply · Esc cancels",
+                        ci + 1,
+                        pi + 1,
+                        total
+                    );
+                    self.set_drag_feedback(message, DragAnchor::Panel(panel), DragTone::Focus);
+                }
             }
         }
     }
@@ -7250,24 +7888,42 @@ impl EngawaApp {
                 );
             }
         } else {
-            let (title, message, allow_skip) = match self.modal.as_ref() {
+            let (title, message, allow_skip, dangerous) = match self.modal.as_ref() {
                 Some(Modal::Confirm {
                     title,
                     message,
+                    purpose,
                     allow_skip,
-                    ..
-                }) => (title.clone(), message.clone(), *allow_skip),
+                }) => (
+                    title.clone(),
+                    message.clone(),
+                    *allow_skip,
+                    matches!(
+                        purpose,
+                        ConfirmPurpose::Delete { .. } | ConfirmPurpose::ResolveConflict { .. }
+                    ),
+                ),
                 _ => return,
             };
             let (mrect, _, _) = modal_confirm_rects(width, height);
             let (yes, skip, no) = confirm_button_rects(mrect, allow_skip);
             view.cover(mrect, Style::new().fg(p.text).bg(p.popup));
-            view.outline(mrect, Line::medium(p.border));
+            view.outline(
+                mrect,
+                Line::medium(if dangerous { p.error } else { p.border }),
+            );
+            let display_title = if dangerous {
+                format!("DANGER — {title}")
+            } else {
+                title
+            };
             view.print(
                 mrect.x.saturating_add(2),
                 mrect.y.saturating_add(1),
-                &title,
-                Style::new().fg(p.text).bold(),
+                &display_title,
+                Style::new()
+                    .fg(if dangerous { p.error } else { p.text })
+                    .bold(),
             );
             for (i, line) in message.lines().take(4).enumerate() {
                 view.print(
@@ -7277,12 +7933,13 @@ impl EngawaApp {
                     Style::new().fg(p.text),
                 );
             }
-            view.fill_style(yes, Style::new().fg(p.background).bg(p.primary).bold());
+            let confirm_color = if dangerous { p.error } else { p.primary };
+            view.fill_style(yes, Style::new().fg(p.background).bg(confirm_color).bold());
             view.print(
                 yes.x + 1,
                 yes.y,
                 if allow_skip { "Overwrite" } else { "Yes" },
-                Style::new().fg(p.background).bg(p.primary).bold(),
+                Style::new().fg(p.background).bg(confirm_color).bold(),
             );
             if let Some(skip) = skip {
                 view.fill_style(skip, Style::new().fg(p.background).bg(p.secondary));
@@ -7312,6 +7969,21 @@ impl EngawaApp {
             );
         }
     }
+}
+
+fn fit_line(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 1 {
+        return "…".into();
+    }
+    let mut fitted: String = text.chars().take(width - 1).collect();
+    fitted.push('…');
+    fitted
 }
 
 fn modal_geometry(width: u16, height: u16) -> (Rect, Rect) {
@@ -7940,16 +8612,11 @@ impl EngawaApp {
             Event::Wake | Event::Tick => {}
             Event::Resize(_, _) => {}
             Event::Blur => {
+                self.cancel_active_drag(ctx);
                 self.mouse_buttons = 0;
-                if let Some(drag) = self.drag.take()
-                    && let DragState::PanelDrag { snapshot, .. }
-                    | DragState::PanelSwap { snapshot, .. } = drag
-                {
-                    self.workspace.restore_layout(&snapshot);
-                }
-                self.pending_file_drag = None;
-                self.file_drag = None;
-                self.scroll_drag = None;
+                self.drag_feedback = None;
+                self.hover_hint = None;
+                self.hovered_panel = None;
                 self.clear_directory_hover();
                 self.apply_composition(None);
                 ctx.reset_cursor();
@@ -7997,6 +8664,9 @@ impl EngawaApp {
             mode: CommandMode::Use,
             modal: None,
             drag: None,
+            drag_feedback: None,
+            hovered_panel: None,
+            hover_hint: None,
             mouse_buttons: 0,
             ticks: 0,
             initialized: false,
@@ -8150,18 +8820,27 @@ impl App for EngawaApp {
         if !layout.drag_rect.is_empty() {
             view.fill_style(layout.drag_rect, Style::new().fg(p.muted).bg(p.status_bar));
             let mut reg = view.region(layout.drag_rect);
-            let msg = if self.status.chars().count() > layout.drag_rect.w as usize {
-                format!(
-                    "{}…",
-                    self.status
-                        .chars()
-                        .take(layout.drag_rect.w.saturating_sub(1) as usize)
-                        .collect::<String>()
+            let (text, text_style) = if let Some(feedback) = &self.drag_feedback {
+                (
+                    feedback.message.clone(),
+                    Style::new()
+                        .fg(Self::drag_tone_color(&p, feedback.tone))
+                        .bg(p.status_bar)
+                        .bold(),
+                )
+            } else if let Some(hint) = &self.hover_hint {
+                (
+                    hint.clone(),
+                    Style::new().fg(p.strong).bg(p.status_bar).bold(),
                 )
             } else {
-                self.status.clone()
+                (
+                    self.status.clone(),
+                    Style::new().fg(p.muted).bg(p.status_bar),
+                )
             };
-            reg.print(1.min(reg.width()), 0, &msg, Style::new().fg(p.muted));
+            let msg = fit_line(&text, layout.drag_rect.w.saturating_sub(2) as usize);
+            reg.print(1.min(reg.width()), 0, &msg, text_style);
             view.add_window_drag_rect(layout.drag_rect);
         }
 
@@ -8226,16 +8905,27 @@ impl App for EngawaApp {
                 };
                 let focused = self.workspace.focus_panel == Some(panel_geom.id)
                     && self.workspace.focus_command.is_none();
+                let hovered = !focused && self.hovered_panel == Some(panel_geom.id);
                 let cmd_focused = mode == CommandMode::Edit
                     && self.workspace.focus_command == Some(CommandTarget::Panel(panel_geom.id));
                 let panel = &mut self.workspace.columns[col_index].panels[pi];
                 let title = panel.title();
-                let header_bg = if focused { p.header } else { p.panel_alt };
+                let header_bg = if focused || hovered {
+                    p.header
+                } else {
+                    p.panel_alt
+                };
                 view.fill_style(panel_geom.header, Style::new().fg(p.text).bg(header_bg));
                 panel.command.set_wrap_prefix(
                     &title,
                     Style::new()
-                        .fg(if focused { p.strong } else { p.text })
+                        .fg(if focused {
+                            p.accent
+                        } else if hovered {
+                            p.strong
+                        } else {
+                            p.text
+                        })
                         .bg(header_bg)
                         .bold(),
                 );
@@ -8421,34 +9111,40 @@ impl App for EngawaApp {
                         );
                     }
                 }
-                if let Some(FileDropHover::Panel(id)) =
-                    self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
-                    && id == panel_geom.id
-                {
-                    view.outline(panel_geom.rect, Line::medium(p.accent));
+                if focused && !panel_geom.header.is_empty() {
+                    view.hline(
+                        panel_geom.header.x,
+                        panel_geom.header.bottom(),
+                        panel_geom.header.w,
+                        Line::medium(p.accent),
+                    );
+                } else if hovered && !panel_geom.header.is_empty() {
+                    view.hline(
+                        panel_geom.header.x,
+                        panel_geom.header.bottom(),
+                        panel_geom.header.w,
+                        Line::thin(p.border),
+                    );
                 }
                 // Boundary rule at panel top (does not occupy a cell).
                 if panel_geom.rect.y > col_geom.body.y {
+                    let line = if focused {
+                        Line::medium(p.accent)
+                    } else if hovered {
+                        Line::thin(p.border)
+                    } else {
+                        Line::thin(p.border_soft)
+                    };
                     view.hline(
                         panel_geom.rect.x,
                         panel_geom.rect.y,
                         panel_geom.rect.w,
-                        Line::thin(p.border_soft),
+                        line,
                     );
                 }
             }
-            if let Some(FileDropHover::Column(id)) =
-                self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
-                && id == col_geom.id
-            {
-                view.outline(col_geom.rect, Line::medium(p.accent));
-            }
         }
-        if let Some(FileDropHover::Global) =
-            self.file_drag.as_ref().and_then(|drag| drag.hover_drop)
-        {
-            view.outline(layout.global_bar, Line::medium(p.accent));
-        }
+        self.draw_drag_feedback(view, &layout, &p);
         if let Some(comp) = self.command_completion.as_ref()
             && let Some(bar) = Self::command_bar_rect(&layout, comp.target)
         {
@@ -8507,20 +9203,37 @@ impl App for EngawaApp {
         // Footer status bar.
         if !layout.footer.is_empty() {
             view.fill_style(layout.footer, Style::new().fg(p.muted).bg(p.status_bar));
-            let left = format!(
-                "{} · {} task(s) active",
-                self.status,
-                self.tasks.active_count()
-            );
+            let selected = self.focused_selection_count();
+            let left = if selected > 1 {
+                format!(
+                    "{} · {} task(s) active · {} selected",
+                    self.status,
+                    self.tasks.active_count(),
+                    selected
+                )
+            } else {
+                format!(
+                    "{} · {} task(s) active",
+                    self.status,
+                    self.tasks.active_count()
+                )
+            };
+            let hint = "Ctrl+E edit/use · Ctrl+S save · Ctrl+W close · Ctrl+Q quit";
+            let hint_w = text_width(hint);
+            let show_hint = layout.footer.w > hint_w + 12;
+            let left_width = if show_hint {
+                layout.footer.w.saturating_sub(hint_w + 3)
+            } else {
+                layout.footer.w.saturating_sub(2)
+            };
+            let left = fit_line(&left, left_width as usize);
             view.print(
                 1.min(layout.footer.w),
                 layout.footer.y,
                 &left,
                 Style::new().fg(p.muted).bg(p.status_bar),
             );
-            let hint = "Ctrl+E edit/use · Ctrl+S save · Ctrl+W close · Ctrl+Q quit";
-            let hint_w = text_width(hint);
-            if layout.footer.w > hint_w + 4 {
+            if show_hint {
                 view.print(
                     layout.footer.right().saturating_sub(hint_w + 1),
                     layout.footer.y,
@@ -10590,5 +11303,1006 @@ mod tests {
         app.execute_action("colleft", &InvocationContext::Column { column: first.0 })
             .unwrap();
         assert_eq!(app.workspace.columns[0].id, first);
+    }
+
+    fn test_mouse(x: u16, y: u16, kind: MouseKind) -> MouseEvent {
+        MouseEvent {
+            x,
+            y,
+            x_frac: 0,
+            y_frac: 0,
+            kind,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        }
+    }
+
+    fn test_key(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    #[test]
+    fn file_drag_feedback_uses_semantic_tone_operation_and_target() {
+        let base = temp_base("drag-feedback");
+        let source_dir = base.join("source");
+        let dest_dir = base.join("dest");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source_file = source_dir.join("alpha.txt");
+        std::fs::write(&source_file, b"alpha").unwrap();
+
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let source_panel = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        let dest_panel = app
+            .workspace
+            .add_directory_panel(Some(right), dest_dir.clone());
+        let file_set = app.workspace.add_file_set_panel(Some(right), Vec::new());
+        let layout = app.workspace.layout(120, 40, 0);
+        let dest_geom = layout.panel(dest_panel).unwrap();
+        let body = test_mouse(
+            dest_geom.content.x + 1,
+            dest_geom.content.y + 1,
+            MouseKind::Move,
+        );
+        app.file_drag = Some(FileDragState {
+            source_panel,
+            sources: vec![source_file],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+
+        app.update_file_drag(&layout, body);
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Danger);
+        assert_eq!(feedback.anchor, DragAnchor::Panel(dest_panel));
+        assert!(
+            feedback.message.contains("MOVE")
+                && feedback.message.contains("deletes source")
+                && feedback.message.contains("item(s)"),
+            "{}",
+            feedback.message
+        );
+        assert_eq!(
+            app.file_drag.as_ref().unwrap().hover_drop,
+            Some(FileDropHover::Panel(dest_panel))
+        );
+
+        app.file_drag.as_mut().unwrap().gesture = DragGesture::Right;
+        app.update_file_drag(&layout, body);
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Focus);
+        assert!(feedback.message.starts_with("COPY"), "{}", feedback.message);
+
+        app.file_drag.as_mut().unwrap().gesture = DragGesture::Both;
+        app.update_file_drag(&layout, body);
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Success);
+        assert!(feedback.message.starts_with("LINK"), "{}", feedback.message);
+
+        app.file_drag.as_mut().unwrap().gesture = DragGesture::Middle;
+        app.update_file_drag(&layout, body);
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Info);
+        assert!(feedback.message.starts_with("OPEN"), "{}", feedback.message);
+        assert_eq!(feedback.anchor, DragAnchor::Panel(dest_panel));
+
+        let set_geom = layout.panel(file_set).unwrap();
+        let set_body = test_mouse(
+            set_geom.content.x + 1,
+            set_geom.content.y + 1,
+            MouseKind::Move,
+        );
+        app.file_drag.as_mut().unwrap().gesture = DragGesture::Left;
+        app.update_file_drag(&layout, set_body);
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Focus);
+        assert_eq!(feedback.anchor, DragAnchor::Panel(file_set));
+        assert!(feedback.message.starts_with("ADD"), "{}", feedback.message);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn esc_cancels_column_drags_and_restores_sizes_and_order() {
+        let mut app = EngawaApp::new();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let layout = app.workspace.layout(120, 34, 0);
+        let weights_before = app.workspace.column_weights();
+
+        // Left-drag resizes a divider; Esc restores the starting weights.
+        let grip = layout.columns[0].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnResize { .. })));
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("RESIZE COLUMN"))
+        );
+        let drag_x = grip.x.saturating_add(20);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(drag_x, grip.y, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_ne!(app.workspace.column_weights(), weights_before);
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.column_weights(), weights_before);
+        assert!(app.drag_feedback.is_none());
+        assert_eq!(app.status, "Drag cancelled");
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(drag_x, grip.y, MouseKind::Up(MouseButton::Left)),
+        );
+
+        // Right-drag reorders columns; Esc restores the original order.
+        let layout = app.workspace.layout(120, 34, 0);
+        let order_before = app.workspace.column_order();
+        let grip = layout.columns[1].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnMove { .. })));
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("REORDER COLUMN"))
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(3, grip.y, MouseKind::Drag(MouseButton::Right)),
+        );
+        assert_ne!(app.workspace.column_order(), order_before);
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.column_order(), order_before);
+        assert_eq!(app.status, "Drag cancelled");
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(3, grip.y, MouseKind::Up(MouseButton::Right)),
+        );
+    }
+
+    #[test]
+    fn esc_cancels_panel_move_and_swap_restoring_layout() {
+        let mut app = EngawaApp::new();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let left = app.workspace.columns[0].id;
+        let right = app.workspace.columns[1].id;
+        let repl = app.workspace.add_repl_panel(Some(right));
+
+        // Left-drag moves a panel across columns; Esc restores the snapshot.
+        let layout = app.workspace.layout(120, 34, 0);
+        let panel = layout.columns[0].panels[0].id;
+        let grip = layout.panel(panel).unwrap().grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelDrag { .. })));
+        let target = layout.column(right).unwrap().rect;
+        let px = target.x.saturating_add(2);
+        let py = target.y.saturating_add(4);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_eq!(app.workspace.panel_location(panel).unwrap().0, 1);
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("MOVE PANEL"))
+        );
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.panel_location(panel), Some((0, 0)));
+        assert_eq!(app.workspace.panel_location(repl), Some((1, 0)));
+        assert_eq!(app.status, "Drag cancelled");
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Up(MouseButton::Left)),
+        );
+
+        // Right-drag swaps two panels; Esc restores the snapshot again.
+        let layout = app.workspace.layout(120, 34, 0);
+        let repl_geom = layout.panel(repl).unwrap();
+        let swap_x = repl_geom.rect.x + repl_geom.rect.w / 2;
+        let swap_y = repl_geom.rect.y + repl_geom.rect.h / 2;
+        let grip = layout.panel(panel).unwrap().grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelSwap { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(swap_x, swap_y, MouseKind::Drag(MouseButton::Right)),
+        );
+        assert_ne!(app.workspace.panel_location(panel), Some((0, 0)));
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("SWAP PANEL"))
+        );
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.panel_location(panel), Some((0, 0)));
+        assert_eq!(app.workspace.panel_location(repl), Some((1, 0)));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(swap_x, swap_y, MouseKind::Up(MouseButton::Right)),
+        );
+        let _ = left;
+    }
+
+    #[test]
+    fn esc_cancels_file_and_pending_drags_without_transfer() {
+        let mut app = EngawaApp::new();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.file_drag = Some(FileDragState {
+            source_panel: PanelId(1),
+            sources: vec![PathBuf::from("alpha.txt")],
+            hover_drop: Some(FileDropHover::Panel(PanelId(2))),
+            gesture: DragGesture::Left,
+        });
+        app.drag_feedback = Some(DragFeedback {
+            message: "MOVE alpha".into(),
+            anchor: DragAnchor::Panel(PanelId(2)),
+            tone: DragTone::Danger,
+        });
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.file_drag.is_none());
+        assert!(app.drag_feedback.is_none());
+        assert_eq!(app.status, "File drag cancelled");
+
+        app.pending_file_drag = Some(PendingFileDrag {
+            panel: PanelId(1),
+            start: (4, 4),
+            sources: vec![PathBuf::from("beta.txt")],
+            gesture: DragGesture::Left,
+        });
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.pending_file_drag.is_none());
+        assert_eq!(app.status, "File drag cancelled");
+    }
+
+    #[test]
+    fn esc_cancels_scrollbar_drag_and_restores_view_row() {
+        let mut app = EngawaApp::new();
+        let right = app.workspace.columns[1].id;
+        let output_text = (0..120)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pid = app
+            .workspace
+            .add_output_panel(Some(right), "History".into(), output_text);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 30, 0);
+        let geom = layout.panel(pid).unwrap();
+        if let Some(panel) = app.workspace.panel_mut(pid)
+            && let PanelContent::Output(output) = &mut panel.content
+        {
+            output.buffer.set_view_row(0);
+        }
+        let view_row = |app: &EngawaApp| match &app.workspace.panel(pid).unwrap().content {
+            PanelContent::Output(output) => output.buffer.view_row(),
+            _ => panic!("expected output panel"),
+        };
+        let sx = geom.content.right().saturating_sub(1);
+        let bottom_y = geom.content.bottom().saturating_sub(1);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, bottom_y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(app.scroll_drag.is_some());
+        assert!(view_row(&app) > 0);
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("SCROLLBAR DRAG"))
+        );
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.scroll_drag.is_none());
+        assert!(app.drag_feedback.is_none());
+        assert_eq!(view_row(&app), 0);
+        assert_eq!(app.status, "Scrollbar drag cancelled");
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, bottom_y, MouseKind::Up(MouseButton::Left)),
+        );
+    }
+
+    #[test]
+    fn scrollbar_drag_waits_for_both_buttons_before_release() {
+        let mut app = EngawaApp::new();
+        let right = app.workspace.columns[1].id;
+        let output_text = (0..80)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pid = app
+            .workspace
+            .add_output_panel(Some(right), "History".into(), output_text);
+        let mut ctx = crate::headless::HeadlessContext::new(100, 26);
+        let mut screen = Buffer::new(100, 26);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(100, 26, 0);
+        let geom = layout.panel(pid).unwrap();
+        let sx = geom.content.right().saturating_sub(1);
+        let top_y = geom.content.y;
+        let bottom_y = geom.content.bottom().saturating_sub(1);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, bottom_y, MouseKind::Down(MouseButton::Left)),
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, top_y, MouseKind::Drag(MouseButton::Left)),
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, top_y, MouseKind::Down(MouseButton::Right)),
+        );
+        // Releasing only the left button does not finish the drag while the
+        // right button is still held.
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, top_y, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(app.scroll_drag.is_some());
+        assert!(app.drag_feedback.is_some());
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(sx, top_y, MouseKind::Up(MouseButton::Right)),
+        );
+        assert!(app.scroll_drag.is_none());
+        assert!(app.drag_feedback.is_none());
+    }
+
+    #[test]
+    fn esc_cancels_text_selection_drag_and_restores_caret() {
+        let base = temp_base("text-drag");
+        let path = base.join("doc.txt");
+        std::fs::write(&path, "hello world").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let editor = app.workspace.add_editor_panel(None, path).unwrap();
+        app.workspace.focus_panel = Some(editor);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+        let mut screen = Buffer::new(100, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(100, 30, 0);
+        let geom = layout.panel(editor).unwrap();
+        let x0 = geom.content.x.saturating_add(1);
+        let y = geom.content.y;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(x0, y, MouseKind::Down(MouseButton::Left)),
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(x0.saturating_add(5), y, MouseKind::Drag(MouseButton::Left)),
+        );
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                assert!(editor.buffer.selection().is_some());
+                assert!(editor.buffer.is_text_dragging());
+            }
+            _ => panic!("expected editor"),
+        }
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.starts_with("SELECTION"))
+        );
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                assert!(editor.buffer.selection().is_none());
+                assert_eq!(editor.buffer.cursor(), 0);
+                assert!(!editor.buffer.is_text_dragging());
+            }
+            _ => panic!("expected editor"),
+        }
+        assert!(app.drag_feedback.is_none());
+        assert_eq!(app.status, "Selection drag cancelled");
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(x0.saturating_add(5), y, MouseKind::Up(MouseButton::Left)),
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn chord_grip_drags_wait_for_full_release_and_recover_originals() {
+        let mut app = EngawaApp::new();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let left = app.workspace.columns[0].id;
+        let _second = app.workspace.add_repl_panel(Some(left));
+        app.workspace.columns[0].panels[0].weight = 1;
+        app.workspace.columns[0].panels[1].weight = 3;
+        let layout = app.workspace.layout(120, 34, 0);
+        let first = layout.columns[0].panels[0].id;
+        let grip = layout.columns[0].panels[0].grip;
+        let target = layout.columns[1].rect;
+        let px = target.x.saturating_add(2);
+        let py = target.y.saturating_add(4);
+
+        // Pressing left starts a panel move; adding right converts it to a
+        // balance chord, restoring the pre-move snapshot instead of committing
+        // the move on either single-button release.
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelDrag { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_eq!(app.workspace.panel_location(first).unwrap().0, 1);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Down(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelBalance { .. })));
+        assert_eq!(app.workspace.panel_location(first), Some((0, 0)));
+        assert_eq!(app.workspace.column_panel_weights(left), vec![1, 3]);
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("BALANCE PANEL HEIGHTS"))
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Up(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelBalance { .. })));
+        assert_eq!(app.workspace.column_panel_weights(left), vec![1, 3]);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(px, py, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.column_panel_weights(left), vec![1, 1]);
+        assert_eq!(app.status, "Balanced panel heights");
+
+        // Right-button first starts a swap; adding left must restore the swap
+        // preview and keep the balance result until both buttons are released.
+        let mut app = EngawaApp::new();
+        let right = app.workspace.columns[1].id;
+        let repl = app.workspace.add_repl_panel(Some(right));
+        let layout = app.workspace.layout(120, 34, 0);
+        let first = layout.columns[0].panels[0].id;
+        let grip = layout.columns[0].panels[0].grip;
+        let repl_geom = layout.panel(repl).unwrap();
+        let cx = repl_geom.rect.x + repl_geom.rect.w / 2;
+        let cy = repl_geom.rect.y + repl_geom.rect.h / 2;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelSwap { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(cx, cy, MouseKind::Drag(MouseButton::Right)),
+        );
+        assert_ne!(app.workspace.panel_location(first), Some((0, 0)));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(cx, cy, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelBalance { .. })));
+        assert_eq!(app.workspace.panel_location(first), Some((0, 0)));
+        assert_eq!(app.workspace.panel_location(repl), Some((1, 0)));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(cx, cy, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::PanelBalance { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(cx, cy, MouseKind::Up(MouseButton::Right)),
+        );
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn chord_column_grips_wait_for_full_release_and_equalize() {
+        let mut app = EngawaApp::new();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.workspace.columns[0].weight = 1.0;
+        app.workspace.columns[1].weight = 3.0;
+        let layout = app.workspace.layout(120, 34, 0);
+        let grip = layout.columns[0].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnResize { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(
+                grip.x.saturating_add(20),
+                grip.y,
+                MouseKind::Drag(MouseButton::Left),
+            ),
+        );
+        assert_ne!(app.workspace.column_weights(), vec![1.0, 3.0]);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(
+                grip.x.saturating_add(20),
+                grip.y,
+                MouseKind::Down(MouseButton::Right),
+            ),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnBalance)));
+        assert_eq!(app.workspace.column_weights(), vec![1.0, 3.0]);
+        assert!(
+            app.drag_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.message.contains("BALANCE COLUMN WIDTHS"))
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(
+                grip.x.saturating_add(20),
+                grip.y,
+                MouseKind::Up(MouseButton::Right),
+            ),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnBalance)));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(
+                grip.x.saturating_add(20),
+                grip.y,
+                MouseKind::Up(MouseButton::Left),
+            ),
+        );
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.column_weights(), vec![1.0, 1.0]);
+        assert_eq!(app.status, "Balanced column widths");
+
+        // Right-first reorder chord restores column order before balancing.
+        app.workspace.columns[0].weight = 1.0;
+        app.workspace.columns[1].weight = 3.0;
+        let layout = app.workspace.layout(120, 34, 0);
+        let order_before = app.workspace.column_order();
+        let grip = layout.columns[1].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Right)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnMove { .. })));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(2, grip.y, MouseKind::Drag(MouseButton::Right)),
+        );
+        assert_ne!(app.workspace.column_order(), order_before);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(2, grip.y, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnBalance)));
+        assert_eq!(app.workspace.column_order(), order_before);
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(2, grip.y, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(matches!(app.drag, Some(DragState::ColumnBalance)));
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(2, grip.y, MouseKind::Up(MouseButton::Right)),
+        );
+        assert!(app.drag.is_none());
+        assert_eq!(app.workspace.column_weights(), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn file_drag_chord_links_only_after_both_buttons_release() {
+        let base = temp_base("file-chord");
+        let source_dir = base.join("source");
+        let dest_dir = base.join("dest");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source_file = source_dir.join("alpha.txt");
+        std::fs::write(&source_file, b"alpha").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let source_panel = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        let dest_panel = app
+            .workspace
+            .add_directory_panel(Some(right), dest_dir.clone());
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let mut screen = Buffer::new(120, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 34, 0);
+        let src_geom = layout.panel(source_panel).unwrap();
+        let row = match &app.workspace.panel(source_panel).unwrap().content {
+            PanelContent::Directory(dir) => dir
+                .entries
+                .iter()
+                .position(|entry| entry.name == "alpha.txt")
+                .expect("alpha entry"),
+            _ => panic!("expected directory panel"),
+        };
+        let mut hit = None;
+        'scan: for y in src_geom.content.y..src_geom.content.bottom() {
+            for x in src_geom.content.x..src_geom.content.right() {
+                let matches_row = match &app.workspace.panel(source_panel).unwrap().content {
+                    PanelContent::Directory(dir) => {
+                        matches!(
+                            dir.buffer.hotspot_at(x, y),
+                            Some(HotspotAction::DirectoryRow(found)) if found == row
+                        )
+                    }
+                    _ => false,
+                };
+                if matches_row {
+                    hit = Some((x, y));
+                    break 'scan;
+                }
+            }
+        }
+        let (hx, hy) = hit.expect("directory row hotspot");
+        let dest_geom = layout.panel(dest_panel).unwrap();
+        let drop_x = dest_geom.content.x + 2;
+        let drop_y = dest_geom.content.y + 2;
+
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(hx, hy, MouseKind::Down(MouseButton::Left)),
+        );
+        assert!(
+            app.pending_file_drag
+                .as_ref()
+                .is_some_and(|pending| pending.gesture == DragGesture::Left)
+        );
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(hx, hy, MouseKind::Down(MouseButton::Right)),
+        );
+        assert_eq!(
+            app.pending_file_drag
+                .as_ref()
+                .map(|pending| pending.gesture),
+            Some(DragGesture::Both)
+        );
+        assert!(app.file_drag.is_none());
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(drop_x, drop_y, MouseKind::Drag(MouseButton::Left)),
+        );
+        assert_eq!(
+            app.file_drag.as_ref().map(|drag| drag.gesture),
+            Some(DragGesture::Both)
+        );
+        let feedback = app.drag_feedback.as_ref().expect("chord feedback");
+        assert_eq!(feedback.tone, DragTone::Success);
+        assert!(feedback.message.starts_with("LINK"), "{}", feedback.message);
+        assert_eq!(feedback.anchor, DragAnchor::Panel(dest_panel));
+        assert!(!dest_dir.join("alpha.txt").exists());
+        // Releasing one chord button must not apply the link yet.
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(drop_x, drop_y, MouseKind::Up(MouseButton::Left)),
+        );
+        assert!(app.file_drag.is_some());
+        assert!(!dest_dir.join("alpha.txt").exists());
+        // Releasing the second button applies the chord's link operation.
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(drop_x, drop_y, MouseKind::Up(MouseButton::Right)),
+        );
+        assert!(app.file_drag.is_none());
+        assert!(dest_dir.join("alpha.txt").exists());
+        assert_eq!(std::fs::read(dest_dir.join("alpha.txt")).unwrap(), b"alpha");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
+        let mut app = EngawaApp::new();
+        app.set_status("Persistent status");
+        let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+        let mut screen = Buffer::new(120, 30);
+        let layout = app.workspace.layout(120, 30, 0);
+        let col_grip = layout.columns[0].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(col_grip.x, col_grip.y, MouseKind::Move),
+        );
+        let hint = app.hover_hint.clone().expect("column grip hint");
+        assert!(hint.contains("Column █"), "{hint}");
+        assert!(
+            hint.contains("left-drag: resize")
+                && hint.contains("right-drag: reorder")
+                && hint.contains("both: equalize")
+                && hint.contains("Esc cancels"),
+            "{hint}"
+        );
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
+            .map(|x| screen.cell(x, 0).ch)
+            .collect();
+        assert!(strip.contains("Column █"), "{strip:?}");
+        let footer: String = (0..120).map(|x| screen.cell(x, 29).ch).collect();
+        assert!(footer.contains("Persistent status"), "{footer:?}");
+
+        let panel_grip = layout.columns[0].panels[0].grip;
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(panel_grip.x, panel_grip.y, MouseKind::Move),
+        );
+        let hint = app.hover_hint.clone().expect("panel grip hint");
+        assert!(hint.contains("Panel █"), "{hint}");
+        assert!(
+            hint.contains("left-drag: move/resize")
+                && hint.contains("right-drag: swap")
+                && hint.contains("both: equalize")
+                && hint.contains("Esc cancels"),
+            "{hint}"
+        );
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
+            .map(|x| screen.cell(x, 0).ch)
+            .collect();
+        assert!(strip.contains("Panel █"), "{strip:?}");
+        let footer: String = (0..120).map(|x| screen.cell(x, 29).ch).collect();
+        assert!(footer.contains("Persistent status"), "{footer:?}");
+
+        let drag_x = layout.drag_rect.x + layout.drag_rect.w / 2;
+        app.handle_mouse(&mut ctx, test_mouse(drag_x, 0, MouseKind::Move));
+        let hint = app.hover_hint.clone().expect("window drag hint");
+        assert!(hint.contains("Window drag strip"), "{hint}");
+        assert!(hint.contains("drag to move"), "{hint}");
+        let mut screen = Buffer::new(120, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
+            .map(|x| screen.cell(x, 0).ch)
+            .collect();
+        assert!(strip.contains("Window drag strip"), "{strip:?}");
+        let footer: String = (0..120).map(|x| screen.cell(x, 29).ch).collect();
+        assert!(footer.contains("Persistent status"), "{footer:?}");
+    }
+
+    #[test]
+    fn focus_hover_selection_and_drop_states_have_distinct_styles() {
+        let base = temp_base("visual-states");
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            std::fs::write(base.join(name), b"x").unwrap();
+        }
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_id = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        let dest_id = app.workspace.add_directory_panel(Some(right), dest);
+        app.workspace.focus_panel = Some(dir_id);
+        app.workspace.focus_command = None;
+        app.set_status("Ready");
+        let mut ctx = crate::headless::HeadlessContext::new(140, 34);
+        let mut screen = Buffer::new(140, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let p = app.palette().palette;
+        let layout = app.workspace.layout(140, 34, 0);
+        let dir_geom = layout.panel(dir_id).unwrap();
+        let dest_geom = layout.panel(dest_id).unwrap();
+
+        // Focused panel: accent title on header background; unfocused panel:
+        // normal text on panel_alt background.
+        let focused_title = screen.cell(dir_geom.header.x, dir_geom.header.y);
+        assert_eq!(focused_title.style.fg, p.accent);
+        assert_eq!(focused_title.style.bg, p.header);
+        let unfocused_title = screen.cell(dest_geom.header.x, dest_geom.header.y);
+        assert_eq!(unfocused_title.style.fg, p.text);
+        assert_eq!(unfocused_title.style.bg, p.panel_alt);
+
+        // Hovering a non-focused panel distinguishes it from both focus and
+        // inactivity: strong title on header bg, with a subtle boundary rule.
+        app.handle_mouse(
+            &mut ctx,
+            test_mouse(dest_geom.header.x + 1, dest_geom.header.y, MouseKind::Move),
+        );
+        let mut screen = Buffer::new(140, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let hovered_title = screen.cell(dest_geom.header.x, dest_geom.header.y);
+        assert_eq!(hovered_title.style.fg, p.strong);
+        assert_eq!(hovered_title.style.bg, p.header);
+        let focused_rule = screen
+            .horizontal_rule(dir_geom.header.x + 2, dir_geom.header.bottom())
+            .expect("focused panel rule");
+        let hovered_rule = screen
+            .horizontal_rule(dest_geom.header.x + 2, dest_geom.header.bottom())
+            .expect("hovered panel rule");
+        assert_eq!(focused_rule.color, p.accent);
+        assert_eq!(hovered_rule.color, p.border);
+
+        // Multi-selection uses the selection row fill and reports its count,
+        // while row hover uses the separate hover fill.
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_id)
+            .map(|panel| &mut panel.content)
+        {
+            dir.click_row(0, false, false);
+            dir.click_row(1, true, false);
+            dir.click_row(2, true, false);
+            dir.click_row(0, false, false);
+            dir.click_row(1, true, false);
+        }
+        let mut screen = Buffer::new(140, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let footer: String = (0..140).map(|x| screen.cell(x, 33).ch).collect();
+        assert!(footer.contains("2 selected"), "{footer:?}");
+        let selected_cells = (dir_geom.content.y..dir_geom.content.bottom())
+            .flat_map(|y| (dir_geom.content.x..dir_geom.content.right()).map(move |x| (x, y)))
+            .filter(|(x, y)| screen.cell(*x, *y).style.bg == p.selection_row)
+            .count();
+        assert!(selected_cells > 0);
+
+        // Find a hover hotspot on a non-selected row and verify the hover fill.
+        let hover_hit = match &app.workspace.panel(dir_id).unwrap().content {
+            PanelContent::Directory(dir) => {
+                let selected = &dir.selected;
+                let mut found = None;
+                'rows: for y in dir_geom.content.y..dir_geom.content.bottom() {
+                    for x in dir_geom.content.x..dir_geom.content.right() {
+                        if let Some(HotspotAction::DirectoryRow(row)) = dir.buffer.hotspot_at(x, y)
+                            && !selected.contains(&row)
+                        {
+                            found = Some((x, y));
+                            break 'rows;
+                        }
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        if let Some((hx, hy)) = hover_hit {
+            app.handle_mouse(&mut ctx, test_mouse(hx, hy, MouseKind::Move));
+            let mut screen = Buffer::new(140, 34);
+            let mut view = screen.view();
+            app.draw(&mut view);
+            let hover_cells = (dir_geom.content.y..dir_geom.content.bottom())
+                .flat_map(|y| (dir_geom.content.x..dir_geom.content.right()).map(move |x| (x, y)))
+                .filter(|(x, y)| screen.cell(*x, *y).style.bg == p.accent_bg)
+                .count();
+            assert!(
+                hover_cells > 0,
+                "hovered directory row should use accent_bg"
+            );
+        }
+
+        // Drop target feedback uses the move=danger tone and paints a bright
+        // banner on the target panel.
+        app.file_drag = Some(FileDragState {
+            source_panel: dir_id,
+            sources: vec![base.join("one.txt")],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+        app.update_file_drag(
+            &layout,
+            test_mouse(
+                dest_geom.content.x + 2,
+                dest_geom.content.y + 1,
+                MouseKind::Move,
+            ),
+        );
+        let feedback = app.drag_feedback.as_ref().unwrap();
+        assert_eq!(feedback.tone, DragTone::Danger);
+        let mut screen = Buffer::new(140, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let banner_y = dest_geom.rect.bottom() - 1;
+        let banner = screen.cell(dest_geom.rect.x + 1, banner_y);
+        assert_eq!(banner.style.bg, p.error);
+        assert_eq!(banner.style.fg, p.background);
+        assert_eq!(banner.ch, 'M');
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn narrow_frame_clips_footer_banner_and_danger_modal() {
+        let mut app = EngawaApp::new();
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.set_status("a very long status message that cannot possibly fit in a narrow footer");
+        app.drag_feedback = Some(DragFeedback {
+            message: "MOVE — deletes source after transfer → a very long destination path · drop to apply · Esc cancels".into(),
+            anchor: DragAnchor::Panel(pid),
+            tone: DragTone::Danger,
+        });
+        let (w, h) = (32u16, 12u16);
+        let mut screen = Buffer::new(w, h);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(w, h, 0);
+        let p = app.palette().palette;
+        let footer: String = (0..w).map(|x| screen.cell(x, h - 1).ch).collect();
+        assert_eq!(footer.chars().count(), w as usize);
+        assert!(
+            footer.contains('…'),
+            "footer should be ellipsized: {footer:?}"
+        );
+        assert!(
+            !footer.contains("Ctrl+E"),
+            "hint must hide on narrow footer"
+        );
+        let geom = layout.panel(pid).unwrap();
+        assert!(geom.rect.right() <= w && geom.rect.bottom() <= h);
+        assert!(geom.content.y >= geom.header.bottom());
+        let banner_y = geom.rect.bottom() - 1;
+        let banner: String = (geom.rect.x..geom.rect.right())
+            .map(|x| screen.cell(x, banner_y).ch)
+            .collect();
+        assert!(
+            banner.contains('…'),
+            "banner should be ellipsized: {banner:?}"
+        );
+        assert!(
+            banner.contains('M'),
+            "banner should keep the operation prefix: {banner:?}"
+        );
+        let first = screen.cell(geom.rect.x + 1, banner_y);
+        assert_eq!(first.style.bg, p.error);
+        assert_eq!(first.style.fg, p.background);
+
+        // Dangerous confirmations use the error-toned border/title/button.
+        let mut app = EngawaApp::new();
+        app.modal = Some(Modal::Confirm {
+            title: "Delete 1 item".into(),
+            message: "Move 1 item to the Recycle Bin?".into(),
+            purpose: ConfirmPurpose::Delete {
+                paths: vec![PathBuf::from("item.txt")],
+            },
+            allow_skip: false,
+        });
+        let mut screen = Buffer::new(80, 24);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let p = app.palette().palette;
+        let (mrect, _, _) = modal_confirm_rects(80, 24);
+        let title: String = (mrect.x..mrect.right())
+            .map(|x| screen.cell(x, mrect.y + 1).ch)
+            .collect();
+        assert!(title.contains("DANGER"), "{title:?}");
+        let (yes, _, _) = confirm_button_rects(mrect, false);
+        let yes_cell = screen.cell(yes.x + 1, yes.y);
+        assert_eq!(yes_cell.style.bg, p.error);
+        assert_eq!(yes_cell.style.fg, p.background);
     }
 }

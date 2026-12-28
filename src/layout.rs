@@ -633,4 +633,147 @@ mod tests {
         assert_eq!(empty.global_bar.w, 8);
         assert_eq!(empty.drag_rect.x, 8);
     }
+
+    #[test]
+    fn narrow_wrapped_command_menu_and_panel_header_keep_content_below_and_hittable() {
+        let columns = vec![LayoutColumn {
+            id: ColumnId(7),
+            weight: 1.0,
+            command_width: 200,
+            panels: vec![LayoutPanel {
+                id: PanelId(70),
+                weight: 10,
+                title_text_width: 60,
+                command_width: 200,
+            }],
+        }];
+        let layout = compute_layout(24, 20, 0, 0, &columns);
+        let column = &layout.columns[0];
+        assert_eq!(column.rect.w, 24);
+        assert_eq!(column.command_bar.w, 23);
+        assert!(
+            column.command_bar.h > 1,
+            "narrow column menu must wrap: {:?}",
+            column.command_bar
+        );
+        assert_eq!(column.body.y, column.command_bar.bottom());
+        assert_eq!(
+            column.command_bar.h + column.body.h,
+            column.rect.h,
+            "wrapped column menu pushes body down"
+        );
+        // Every wrapped row of the menu remains a column-command hit target.
+        for offset in 0..column.command_bar.h {
+            let (hit, _) = layout
+                .command_bar_at(column.command_bar.x + 1, column.command_bar.y + offset)
+                .expect("wrapped column menu hit");
+            assert_eq!(hit, CommandBarHit::Column(ColumnId(7)));
+        }
+        assert!(
+            layout
+                .column_grip_at(column.grip.x, column.grip.y)
+                .is_some()
+        );
+        let panel = &column.panels[0];
+        assert_eq!(panel.rect.x, column.rect.x);
+        assert_eq!(panel.rect.y, column.body.y);
+        assert_eq!(panel.command_bar.w, 23);
+        assert!(
+            panel.header.h > 1,
+            "narrow panel title+commands must wrap: {:?}",
+            panel.header
+        );
+        assert_eq!(panel.rect.y, column.body.y);
+        assert_eq!(panel.content.y, panel.header.bottom());
+        assert_eq!(panel.header.h + panel.content.h, panel.rect.h);
+        assert!(panel.content.h >= 1, "content keeps at least one row");
+        for offset in 0..panel.header.h {
+            let (hit, _) = layout
+                .command_bar_at(panel.command_bar.x + 1, panel.command_bar.y + offset)
+                .expect("wrapped panel menu hit");
+            assert_eq!(hit, CommandBarHit::Panel(PanelId(70)));
+        }
+        assert_eq!(
+            layout.grip_at(panel.grip.x, panel.grip.y).unwrap().id,
+            PanelId(70)
+        );
+        assert_eq!(panel.grip.x, panel.rect.right() - 1);
+        assert_eq!(panel.grip.y, panel.rect.y);
+    }
+
+    #[test]
+    fn tiny_frames_clamp_wrapped_columns_panels_and_command_bars_inside_frame() {
+        let columns = vec![
+            LayoutColumn {
+                id: ColumnId(1),
+                weight: 1.0,
+                command_width: 80,
+                panels: vec![
+                    LayoutPanel {
+                        id: PanelId(11),
+                        weight: 5,
+                        title_text_width: 40,
+                        command_width: 80,
+                    },
+                    LayoutPanel {
+                        id: PanelId(12),
+                        weight: 5,
+                        title_text_width: 40,
+                        command_width: 80,
+                    },
+                ],
+            },
+            LayoutColumn {
+                id: ColumnId(2),
+                weight: 1.0,
+                command_width: 80,
+                panels: vec![LayoutPanel {
+                    id: PanelId(21),
+                    weight: 10,
+                    title_text_width: 40,
+                    command_width: 80,
+                }],
+            },
+        ];
+        for width in 1u16..=28 {
+            for height in 1u16..=10 {
+                let layout = compute_layout(width, height, 0, 80, &columns);
+                assert!(layout.global_bar.right() <= width);
+                assert!(layout.drag_rect.right() <= width);
+                assert!(layout.mode_button.right() <= width);
+                assert!(layout.footer.bottom() <= height);
+                assert!(layout.workspace.bottom() <= height);
+                for column in &layout.columns {
+                    assert!(column.rect.right() <= width, "{width}x{height}");
+                    assert!(column.rect.bottom() <= height, "{width}x{height}");
+                    if column.rect.w > 0 {
+                        assert_eq!(column.command_bar.w, column.rect.w.saturating_sub(1));
+                        assert_eq!(
+                            column.command_bar.right(),
+                            column.rect.right().saturating_sub(1)
+                        );
+                    } else {
+                        assert_eq!(column.command_bar.w, 0);
+                    }
+                    assert!(column.body.y >= column.command_bar.bottom());
+                    for panel in &column.panels {
+                        assert!(panel.rect.right() <= width);
+                        assert!(panel.rect.bottom() <= height);
+                        assert!(panel.header.bottom() <= panel.rect.bottom());
+                        assert_eq!(panel.content.x, panel.rect.x);
+                        assert_eq!(panel.content.y, panel.header.bottom());
+                        assert!(panel.content.bottom() <= panel.rect.bottom());
+                        if !panel.grip.is_empty() {
+                            assert_eq!(panel.grip.y, panel.rect.y);
+                            assert_eq!(panel.grip.x, panel.rect.right() - 1);
+                        }
+                    }
+                }
+                for divider in &layout.dividers {
+                    assert!(divider.boundary_x <= width);
+                    assert!(divider.hit.right() <= width);
+                }
+            }
+        }
+    }
 }

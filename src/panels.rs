@@ -1509,6 +1509,9 @@ impl DirectoryPanel {
 pub struct PlacesPanel {
     pub buffer: LogicalBuffer,
     pub entries: Vec<PathBuf>,
+    favorites: Vec<PathBuf>,
+    recent: Vec<PathBuf>,
+    hovered: Option<PathBuf>,
 }
 
 pub fn system_roots() -> Vec<PathBuf> {
@@ -1546,6 +1549,7 @@ fn append_place_section(
     title: &str,
     items: &[PathBuf],
     empty_message: &str,
+    hovered: Option<&Path>,
 ) {
     let start = text.chars().count();
     text.push_str(title);
@@ -1569,11 +1573,12 @@ fn append_place_section(
         text.push_str(&display);
         let line_end = text.chars().count();
         text.push('\n');
-        spans.push(BufferSpan::new(
-            line_start,
-            line_end,
-            Style::new().fg(p.text).underline(),
-        ));
+        let style = if hovered == Some(item.as_path()) {
+            Style::new().fg(p.strong).bg(p.accent_bg).bold()
+        } else {
+            Style::new().fg(p.text).underline()
+        };
+        spans.push(BufferSpan::new(line_start, line_end, style));
         hotspots.push(BufferHotspot::new(
             line_start,
             line_end,
@@ -1591,18 +1596,33 @@ impl PlacesPanel {
         let mut panel = Self {
             buffer,
             entries: Vec::new(),
+            favorites: favorites.to_vec(),
+            recent: recent.to_vec(),
+            hovered: None,
         };
         panel.rebuild(favorites, recent);
         panel
     }
 
+    pub fn set_hovered_path(&mut self, path: Option<PathBuf>) {
+        if self.hovered != path {
+            self.hovered = path;
+            let favorites = self.favorites.clone();
+            let recent = self.recent.clone();
+            self.rebuild(&favorites, &recent);
+        }
+    }
+
     pub fn rebuild(&mut self, favorites: &[PathBuf], recent: &[PathBuf]) {
+        self.favorites = favorites.to_vec();
+        self.recent = recent.to_vec();
         let theme = palette();
         let p = theme.palette;
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut hotspots = Vec::new();
         let mut entries = Vec::new();
+        let hovered = self.hovered.as_deref();
         append_place_section(
             &mut text,
             &mut spans,
@@ -1612,6 +1632,7 @@ impl PlacesPanel {
             "Favorites",
             favorites,
             "(no favorites — run `fav` in a directory panel)",
+            hovered,
         );
         let drives = system_roots();
         append_place_section(
@@ -1623,6 +1644,7 @@ impl PlacesPanel {
             "Drives",
             &drives,
             "(no drives found)",
+            hovered,
         );
         append_place_section(
             &mut text,
@@ -1633,6 +1655,7 @@ impl PlacesPanel {
             "Recent",
             recent,
             "(no recent directories yet)",
+            hovered,
         );
         let view_row = self.buffer.view_row();
         self.buffer.set_text(&text);
@@ -2337,6 +2360,7 @@ pub struct SearchPanel {
     pub error: Option<String>,
     pub shared_results: Option<Arc<Mutex<Vec<String>>>>,
     pub selected: BTreeSet<PathBuf>,
+    hovered: Option<PathBuf>,
 }
 
 impl SearchPanel {
@@ -2358,6 +2382,7 @@ impl SearchPanel {
             error: None,
             shared_results: None,
             selected: BTreeSet::new(),
+            hovered: None,
         }
     }
 
@@ -2368,6 +2393,7 @@ impl SearchPanel {
         self.results.clear();
         self.result_filter.clear();
         self.selected.clear();
+        self.hovered = None;
         self.scanned = 0;
         self.total = 0;
         self.done = false;
@@ -2387,7 +2413,15 @@ impl SearchPanel {
         self.results.clear();
         self.result_filter.clear();
         self.selected.clear();
+        self.hovered = None;
         self.rebuild();
+    }
+
+    pub fn set_hovered_path(&mut self, path: Option<PathBuf>) {
+        if self.hovered != path {
+            self.hovered = path;
+            self.rebuild();
+        }
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -2452,8 +2486,9 @@ impl SearchPanel {
     }
 
     pub fn clear_selection(&mut self) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() || self.hovered.is_some() {
             self.selected.clear();
+            self.hovered = None;
             self.rebuild();
         }
     }
@@ -2565,6 +2600,8 @@ impl SearchPanel {
                 text.push('\n');
                 let style = if self.selected.contains(path) {
                     Style::new().fg(p.strong).bg(p.selection_row).bold()
+                } else if self.hovered.as_ref() == Some(path) {
+                    Style::new().fg(p.strong).bg(p.accent_bg).bold()
                 } else {
                     Style::new().fg(p.accent).underline()
                 };
@@ -2592,6 +2629,7 @@ pub struct FileSetPanel {
     pub cursor: usize,
     pub selected: BTreeSet<usize>,
     pub anchor: Option<usize>,
+    hovered: Option<usize>,
     pub buffer: LogicalBuffer,
 }
 
@@ -2615,6 +2653,7 @@ impl FileSetPanel {
             cursor: 0,
             selected: BTreeSet::new(),
             anchor: None,
+            hovered: None,
             buffer,
         };
         panel.add_paths(paths);
@@ -2650,6 +2689,7 @@ impl FileSetPanel {
         if added > 0 {
             self.selected.clear();
             self.anchor = None;
+            self.hovered = None;
             self.rebuild();
         }
         added
@@ -2663,7 +2703,16 @@ impl FileSetPanel {
         self.cursor = 0;
         self.selected.clear();
         self.anchor = None;
+        self.hovered = None;
         self.rebuild();
+    }
+
+    pub fn set_hovered_entry(&mut self, entry: Option<usize>) {
+        let entry = entry.filter(|index| *index < self.paths.len());
+        if self.hovered != entry {
+            self.hovered = entry;
+            self.rebuild();
+        }
     }
 
     pub fn selected_path(&self) -> Option<&PathBuf> {
@@ -2689,6 +2738,7 @@ impl FileSetPanel {
 
     pub fn select_all(&mut self) -> usize {
         self.selected = (0..self.paths.len()).collect();
+        self.hovered = None;
         if !self.paths.is_empty() {
             self.cursor = self.cursor.min(self.paths.len() - 1);
             self.anchor = Some(self.cursor);
@@ -2709,6 +2759,7 @@ impl FileSetPanel {
                 .filter(|index| !self.selected.contains(index))
                 .collect()
         };
+        self.hovered = None;
         if let Some(first) = self.selected.iter().next().copied() {
             self.cursor = first;
         } else if len > 0 {
@@ -2745,6 +2796,7 @@ impl FileSetPanel {
             }
         }
         self.selected = selected;
+        self.hovered = None;
         if let Some(first) = self.selected.iter().next().copied() {
             self.cursor = first;
             self.anchor = Some(first);
@@ -2815,7 +2867,11 @@ impl FileSetPanel {
             .collect();
         let before = self.paths.len();
         self.paths.retain(|path| allowed.contains(path));
-        if self.selected.is_empty() && self.anchor.is_none() && self.paths.len() == before {
+        if self.selected.is_empty()
+            && self.anchor.is_none()
+            && self.hovered.is_none()
+            && self.paths.len() == before
+        {
             return 0;
         }
         self.cursor = if self.paths.is_empty() {
@@ -2825,6 +2881,7 @@ impl FileSetPanel {
         };
         self.selected.clear();
         self.anchor = None;
+        self.hovered = None;
         self.rebuild();
         before.saturating_sub(self.paths.len())
     }
@@ -2844,6 +2901,7 @@ impl FileSetPanel {
         };
         self.selected.clear();
         self.anchor = None;
+        self.hovered = None;
         self.rebuild();
         before.saturating_sub(self.paths.len())
     }
@@ -2876,6 +2934,7 @@ impl FileSetPanel {
         };
         self.selected.clear();
         self.anchor = None;
+        self.hovered = None;
         self.rebuild();
         removed
     }
@@ -2955,12 +3014,12 @@ impl FileSetPanel {
                 text.push_str(&display);
                 let line_end = text.chars().count();
                 text.push('\n');
-                let style = if self.selected.contains(&index)
-                    || (index == self.cursor && self.selected.is_empty())
-                {
+                let style = if self.selected.contains(&index) {
                     Style::new().fg(p.strong).bg(p.selection_row).bold()
                 } else if index == self.cursor {
                     Style::new().fg(p.strong).bg(p.panel_alt).bold()
+                } else if self.hovered == Some(index) {
+                    Style::new().fg(p.strong).bg(p.accent_bg).bold()
                 } else if path.exists() {
                     Style::new().fg(p.accent).underline()
                 } else {

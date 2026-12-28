@@ -697,6 +697,32 @@ impl Workspace {
         true
     }
 
+    pub fn column_order(&self) -> Vec<ColumnId> {
+        self.columns.iter().map(|column| column.id).collect()
+    }
+
+    pub fn restore_column_order(&mut self, order: &[ColumnId]) -> bool {
+        if order.len() != self.columns.len() {
+            return false;
+        }
+        let mut restored = Vec::with_capacity(self.columns.len());
+        for id in order {
+            let Some(index) = self.columns.iter().position(|column| column.id == *id) else {
+                return false;
+            };
+            restored.push(self.columns.remove(index));
+        }
+        restored.append(&mut self.columns);
+        self.columns = restored;
+        true
+    }
+
+    pub fn restore_column_weights(&mut self, weights: &[f32]) {
+        for (column, weight) in self.columns.iter_mut().zip(weights.iter().copied()) {
+            column.weight = weight.max(0.05);
+        }
+    }
+
     pub fn move_column(&mut self, id: ColumnId, target_index: usize) -> bool {
         let Some(from) = self.column_index(id) else {
             return false;

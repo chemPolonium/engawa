@@ -107,6 +107,7 @@ pub struct LogicalBuffer {
     last_rect: Rect,
     last_total_lines: usize,
     drag_anchor: Option<usize>,
+    drag_origin: Option<(usize, Option<(usize, usize)>)>,
     last_activity_tick: u64,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
@@ -139,6 +140,7 @@ impl LogicalBuffer {
             last_rect: Rect::default(),
             last_total_lines: 0,
             drag_anchor: None,
+            drag_origin: None,
             last_activity_tick: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -171,6 +173,7 @@ impl LogicalBuffer {
             last_rect: Rect::default(),
             last_total_lines: 0,
             drag_anchor: None,
+            drag_origin: None,
             last_activity_tick: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -224,6 +227,8 @@ impl LogicalBuffer {
         self.composition.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.drag_anchor = None;
+        self.drag_origin = None;
         self.view_row = 0;
         self.view_col = 0;
         self.follow_pending = self.follow_tail;
@@ -919,10 +924,13 @@ impl LogicalBuffer {
             MouseKind::Down(MouseButton::Left) => {
                 let idx = self.char_index_at_point(mouse.x, mouse.y);
                 self.last_activity_tick = ticks;
+                let origin = (self.input.cursor(), self.input.selection());
                 if mouse.clicks >= 3 {
                     self.input.select_all();
                     self.drag_anchor = None;
+                    self.drag_origin = None;
                 } else if mouse.clicks >= 2 {
+                    self.drag_origin = Some(origin);
                     let text: Vec<char> = self.input.text().chars().collect();
                     let mut start = idx.min(text.len());
                     let mut end = start;
@@ -939,8 +947,10 @@ impl LogicalBuffer {
                     self.input.select_range(start, end);
                     self.drag_anchor = Some(start);
                 } else if mouse.shift {
+                    self.drag_origin = None;
                     self.input.select_range(self.input.cursor(), idx);
                 } else {
+                    self.drag_origin = Some(origin);
                     self.input.select_range(idx, idx);
                     self.drag_anchor = Some(idx);
                 }
@@ -956,13 +966,38 @@ impl LogicalBuffer {
                     false
                 }
             }
-            MouseKind::Up(MouseButton::Left) => self.drag_anchor.take().is_some(),
+            MouseKind::Up(MouseButton::Left) => {
+                self.drag_origin = None;
+                self.drag_anchor.take().is_some()
+            }
             _ => false,
         };
         if handled {
             self.scroll_to_cursor = true;
         }
         handled
+    }
+
+    pub fn is_text_dragging(&self) -> bool {
+        self.drag_anchor.is_some()
+    }
+
+    /// Cancel an active mouse selection drag and restore the caret/selection
+    /// that existed before the drag started.
+    pub fn cancel_text_drag(&mut self) -> bool {
+        if self.drag_anchor.take().is_none() {
+            self.drag_origin = None;
+            return false;
+        }
+        if let Some((cursor, selection)) = self.drag_origin.take() {
+            if let Some((start, end)) = selection {
+                self.input.select_range(start, end);
+            } else {
+                self.input.select_range(cursor, cursor);
+            }
+            self.scroll_to_cursor = true;
+        }
+        true
     }
 
     fn style_for_char(
@@ -1455,6 +1490,58 @@ impl LogicalBuffer {
 mod tests {
     use super::*;
     use canvat::{Buffer, Theme};
+
+    #[test]
+    fn cancel_text_drag_restores_previous_caret_and_completed_selection_survives() {
+        let mut buf = LogicalBuffer::editable(true);
+        buf.set_show_scrollbar(false);
+        buf.set_text("abcdef");
+        let palette = Theme::orange().palette;
+        let mut screen = Buffer::new(40, 4);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 4),
+            &palette,
+            Color::hex(0xFFFFFF),
+            true,
+            0,
+        );
+        let mouse = |x: u16, kind: MouseKind| MouseEvent {
+            x,
+            y: 0,
+            x_frac: 0,
+            y_frac: 0,
+            kind,
+            clicks: 0,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        let initial_cursor = buf.cursor();
+        let initial_selection = buf.selection();
+        assert!(buf.handle_mouse_edit(mouse(2, MouseKind::Down(MouseButton::Left)), 0));
+        assert!(buf.handle_mouse_edit(mouse(5, MouseKind::Drag(MouseButton::Left)), 0));
+        assert!(buf.is_text_dragging());
+        assert_eq!(buf.selection(), Some((2, 5)));
+        // Esc/cancel restores the caret/selection that existed before the drag.
+        assert!(buf.cancel_text_drag());
+        assert!(!buf.is_text_dragging());
+        assert_eq!(buf.selection(), initial_selection);
+        assert_eq!(buf.cursor(), initial_cursor);
+        assert!(!buf.cancel_text_drag());
+
+        // Finishing the drag normally keeps the selection and is not a cancel.
+        assert!(buf.handle_mouse_edit(mouse(1, MouseKind::Down(MouseButton::Left)), 0));
+        assert!(buf.handle_mouse_edit(mouse(4, MouseKind::Drag(MouseButton::Left)), 0));
+        assert!(buf.handle_mouse_edit(mouse(4, MouseKind::Up(MouseButton::Left)), 0));
+        assert!(!buf.is_text_dragging());
+        assert_eq!(buf.selection(), Some((1, 4)));
+        assert!(!buf.cancel_text_drag());
+        assert_eq!(buf.selection(), Some((1, 4)));
+    }
 
     #[test]
     fn composition_preedit_renders_inline_at_cursor() {
