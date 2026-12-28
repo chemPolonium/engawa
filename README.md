@@ -10,11 +10,11 @@ Engawa is also an Acme-inspired programmable file manager prototype written in R
 
 ## Screenshot & Demo
 
+![Engawa demo](demo/engawa-demo.webp)
+
 ![Engawa screenshot](demo/engawa-screenshot.png)
 
-<video src="demo/engawa-demo.mp4" controls width="100%"></video>
-
-[Watch the demo video (MP4)](demo/engawa-demo.mp4)
+[MP4 demo video](demo/engawa-demo.mp4) · [PNG screenshot](demo/engawa-screenshot.png)
 
 ## Running
 
@@ -67,7 +67,7 @@ cargo run --release
 - **Directory history and path editing**: each Dir panel keeps independent back/forward history (`Alt+Left/Right`); click blank space in the path row or press `Ctrl+L` to type a path and jump there.
 - **Keyboard shortcuts**: `F2` starts inline rename in a Dir panel; `F5` refreshes; `/` filters; `Space` quick-previews a text file (opens a Preview output panel); `Tab` / `Shift+Tab` cycles panel focus (left to the shell in terminals); `Ctrl+Space` toggles multi-selection in directories.
 - **Autosave**: after layout changes, the state file is written back with a 500ms debounce (Canvat still writes the final geometry on normal exit). Directory history, view/sort/dotfile state are persisted, so the most recent layout can recover after a crash.
-- **Headless control and demo video**: `src/headless.rs` provides `HeadlessSession` / `HeadlessContext`, injecting the same keyboard, mouse, drag, scroll, paste, and tick events as a real window without creating one, and exporting RGBA frames plus structured JSON state (focused panel, directory entry counts, status bar, etc.) for AI/automation scripts. Rendered frames automatically overlay a pointer ring, drag line, and key/mouse HUD. `cargo run --release --bin demo_video` drives the real application and calls `ffmpeg` to generate a high-resolution demo video and a clean screenshot; see [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4) and [`demo/engawa-screenshot.png`](demo/engawa-screenshot.png).
+- **Headless control and demo video**: `src/headless.rs` provides `HeadlessSession` / `HeadlessContext`, injecting the same keyboard, mouse, drag, scroll, paste, and tick events as a real window without creating one, and exporting RGBA frames plus structured JSON state (focused panel, directory entry counts, status bar, etc.) for AI/automation scripts. Rendered frames automatically overlay a pointer ring, drag line, and key/mouse HUD. `cargo run --release --bin demo_video` drives the real application and calls `ffmpeg` to generate a high-resolution demo video, an inline-playable animated WebP, and a clean screenshot; see [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4), [`demo/engawa-demo.webp`](demo/engawa-demo.webp), and [`demo/engawa-screenshot.png`](demo/engawa-screenshot.png).
 - **Bottom status bar**: shows status messages, active background task count, and shortcut hints.
 
 ### Shortcuts
@@ -216,13 +216,13 @@ Generate a demo video from the command line (`ffmpeg` must be in `PATH`):
 
 ```powershell
 cargo run --release --bin demo_video -- --out demo/engawa-demo.mp4 --fps 24
-# Optional: override pixel density / x264 quality, or choose the screenshot path
-cargo run --release --bin demo_video -- --font-height 32 --crf 13 --screenshot demo/engawa-screenshot.png
+# Optional: override pixel density / x264 quality, or choose output paths
+cargo run --release --bin demo_video -- --font-height 32 --crf 13 --screenshot demo/engawa-screenshot.png --webp demo/engawa-demo.webp
 # Render a single PPM frame as a headless rendering smoke check
 cargo run --release --bin demo_video -- --smoke --out demo/smoke.ppm
 ```
 
-The generated demo is [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4) (2240×1596, 24 FPS): it exercises directory hover/selection, `Space` quick preview, `F2` inline rename, switching between compact multi-column and detailed list views, adding a new column, opening a REPL, defining a Scheme command and invoking it from a panel command bar, dragging a panel to another column, dragging a file into an empty column to open an editor, and the pointer/drag-line/key HUD overlay. The demo workspace is created under the relative `target/engawa-demo` directory and removed afterwards, so frames and screenshots contain only demo files and no user-specific paths.
+The generated demo is [`demo/engawa-demo.mp4`](demo/engawa-demo.mp4) (2240×1596, 24 FPS), alongside an animated [`demo/engawa-demo.webp`](demo/engawa-demo.webp) (1600×1140, 15 FPS) that GitHub renders and autoplays inline as an image in the README. It exercises directory hover/selection, `Space` quick preview, `F2` inline rename, switching between compact multi-column and detailed list views, adding a new column, opening a REPL, defining a Scheme command and invoking it from a panel command bar, dragging a panel to another column, dragging a file into an empty column to open an editor, and the pointer/drag-line/key HUD overlay. The demo workspace is created under the relative `target/engawa-demo` directory and removed afterwards, so frames and screenshots contain only demo files and no user-specific paths.
 
 The script also writes a clean high-resolution screenshot (without the synthetic HUD/pointer overlay) to [`demo/engawa-screenshot.png`](demo/engawa-screenshot.png); both are shown in [Screenshot & Demo](#screenshot--demo).
 
