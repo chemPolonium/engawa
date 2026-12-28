@@ -9,6 +9,7 @@ pub mod headless;
 pub mod ipc;
 pub mod layout;
 pub mod panels;
+pub mod pattern;
 pub mod scheme;
 pub mod tasks;
 pub mod terminal;

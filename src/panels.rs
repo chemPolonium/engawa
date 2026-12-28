@@ -1428,9 +1428,71 @@ impl DirectoryPanel {
         self.rebuild_buffer();
     }
 
-    pub fn select_all(&mut self) {
+    pub fn select_all(&mut self) -> usize {
         self.selected = (0..self.entries.len()).collect();
+        if self.entries.is_empty() {
+            self.cursor = 0;
+            self.anchor = None;
+        } else {
+            self.cursor = self.cursor.min(self.entries.len() - 1);
+            self.anchor = Some(self.cursor);
+        }
         self.rebuild_buffer();
+        self.selected.len()
+    }
+
+    pub fn invert_selection(&mut self) -> usize {
+        let len = self.entries.len();
+        let next: BTreeSet<usize> = if self.selected.is_empty() {
+            (0..len).collect()
+        } else {
+            (0..len)
+                .filter(|index| !self.selected.contains(index))
+                .collect()
+        };
+        self.selected = next;
+        if let Some(first) = self.selected.iter().next().copied() {
+            self.cursor = first;
+        } else if len > 0 {
+            self.cursor = self.cursor.min(len - 1);
+        } else {
+            self.cursor = 0;
+        }
+        self.anchor = Some(self.cursor);
+        self.rebuild_buffer();
+        self.selected.len()
+    }
+
+    pub fn select_matching(&mut self, pattern: &str, regex: bool) -> Result<usize, String> {
+        let compiled = if regex {
+            Some(crate::pattern::Regex::new(pattern)?)
+        } else {
+            None
+        };
+        let mut selected = BTreeSet::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let matches = if let Some(regex) = &compiled {
+                regex.is_match(&entry.name)
+            } else {
+                crate::pattern::wildcard_match(pattern, &entry.name, true)
+            };
+            if matches {
+                selected.insert(index);
+            }
+        }
+        self.selected = selected;
+        if let Some(first) = self.selected.iter().next().copied() {
+            self.cursor = first;
+            self.anchor = Some(first);
+        } else if !self.entries.is_empty() {
+            self.cursor = self.cursor.min(self.entries.len() - 1);
+            self.anchor = None;
+        } else {
+            self.cursor = 0;
+            self.anchor = None;
+        }
+        self.rebuild_buffer();
+        Ok(self.selected.len())
     }
 
     pub fn clear_selection(&mut self) {
@@ -2274,6 +2336,7 @@ pub struct SearchPanel {
     pub done: bool,
     pub error: Option<String>,
     pub shared_results: Option<Arc<Mutex<Vec<String>>>>,
+    pub selected: BTreeSet<PathBuf>,
 }
 
 impl SearchPanel {
@@ -2294,6 +2357,7 @@ impl SearchPanel {
             done: false,
             error: None,
             shared_results: None,
+            selected: BTreeSet::new(),
         }
     }
 
@@ -2303,6 +2367,7 @@ impl SearchPanel {
         self.mode = SearchMode::Name;
         self.results.clear();
         self.result_filter.clear();
+        self.selected.clear();
         self.scanned = 0;
         self.total = 0;
         self.done = false;
@@ -2321,7 +2386,76 @@ impl SearchPanel {
         self.total = 0;
         self.results.clear();
         self.result_filter.clear();
+        self.selected.clear();
         self.rebuild();
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if self.selected.is_empty() {
+            self.visible_results()
+        } else {
+            self.results
+                .iter()
+                .filter(|path| self.selected.contains(*path))
+                .cloned()
+                .collect()
+        }
+    }
+
+    pub fn select_all(&mut self) -> usize {
+        self.selected = self.visible_results().into_iter().collect();
+        self.rebuild();
+        self.selected.len()
+    }
+
+    pub fn invert_selection(&mut self) -> usize {
+        let visible = self.visible_results();
+        let next: BTreeSet<PathBuf> = if self.selected.is_empty() {
+            visible.into_iter().collect()
+        } else {
+            visible
+                .into_iter()
+                .filter(|path| !self.selected.contains(path))
+                .collect()
+        };
+        self.selected = next;
+        self.rebuild();
+        self.selected.len()
+    }
+
+    pub fn select_matching(&mut self, pattern: &str, regex: bool) -> Result<usize, String> {
+        let compiled = if regex {
+            Some(crate::pattern::Regex::new(pattern)?)
+        } else {
+            None
+        };
+        let mut selected = BTreeSet::new();
+        for path in self.visible_results() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let display = path.display().to_string();
+            let matches = if let Some(regex) = &compiled {
+                regex.is_match(&name) || regex.is_match(&display)
+            } else {
+                crate::pattern::wildcard_match(pattern, &name, true)
+                    || crate::pattern::wildcard_match(pattern, &display, true)
+            };
+            if matches {
+                selected.insert(path);
+            }
+        }
+        self.selected = selected;
+        self.rebuild();
+        Ok(self.selected.len())
+    }
+
+    pub fn clear_selection(&mut self) {
+        if !self.selected.is_empty() {
+            self.selected.clear();
+            self.rebuild();
+        }
     }
 
     pub fn visible_results(&self) -> Vec<PathBuf> {
@@ -2370,6 +2504,8 @@ impl SearchPanel {
                 .unwrap_or_default();
             if results != self.results {
                 self.results = results;
+                self.selected
+                    .retain(|path| self.results.iter().any(|result| result == path));
                 changed = true;
             }
         }
@@ -2427,11 +2563,12 @@ impl SearchPanel {
                 text.push_str(&display);
                 let line_end = text.chars().count();
                 text.push('\n');
-                spans.push(BufferSpan::new(
-                    line_start,
-                    line_end,
-                    Style::new().fg(p.accent).underline(),
-                ));
+                let style = if self.selected.contains(path) {
+                    Style::new().fg(p.strong).bg(p.selection_row).bold()
+                } else {
+                    Style::new().fg(p.accent).underline()
+                };
+                spans.push(BufferSpan::new(line_start, line_end, style));
                 hotspots.push(BufferHotspot::new(
                     line_start,
                     line_end,
@@ -2453,6 +2590,8 @@ impl SearchPanel {
 pub struct FileSetPanel {
     pub paths: Vec<PathBuf>,
     pub cursor: usize,
+    pub selected: BTreeSet<usize>,
+    pub anchor: Option<usize>,
     pub buffer: LogicalBuffer,
 }
 
@@ -2474,6 +2613,8 @@ impl FileSetPanel {
         let mut panel = Self {
             paths: Vec::new(),
             cursor: 0,
+            selected: BTreeSet::new(),
+            anchor: None,
             buffer,
         };
         panel.add_paths(paths);
@@ -2507,17 +2648,21 @@ impl FileSetPanel {
             self.cursor = self.paths.len().saturating_sub(1);
         }
         if added > 0 {
+            self.selected.clear();
+            self.anchor = None;
             self.rebuild();
         }
         added
     }
 
     pub fn clear(&mut self) {
-        if self.paths.is_empty() && self.cursor == 0 {
+        if self.paths.is_empty() && self.cursor == 0 && self.selected.is_empty() {
             return;
         }
         self.paths.clear();
         self.cursor = 0;
+        self.selected.clear();
+        self.anchor = None;
         self.rebuild();
     }
 
@@ -2525,20 +2670,219 @@ impl FileSetPanel {
         self.paths.get(self.cursor)
     }
 
-    /// Remove only the selected entry from this set; disk files are untouched.
-    pub fn remove_selected(&mut self) -> Option<PathBuf> {
-        if self.paths.is_empty() {
-            return None;
+    /// Explicitly selected paths, or the cursor path when no multi-selection is
+    /// active. Used by `collect`, clipboard/reveal/open actions.
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if !self.selected.is_empty() {
+            self.selected
+                .iter()
+                .filter_map(|index| self.paths.get(*index).cloned())
+                .collect()
+        } else {
+            self.selected_path().cloned().into_iter().collect()
         }
-        let index = self.cursor.min(self.paths.len() - 1);
-        let removed = self.paths.remove(index);
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn select_all(&mut self) -> usize {
+        self.selected = (0..self.paths.len()).collect();
+        if !self.paths.is_empty() {
+            self.cursor = self.cursor.min(self.paths.len() - 1);
+            self.anchor = Some(self.cursor);
+        } else {
+            self.cursor = 0;
+            self.anchor = None;
+        }
+        self.rebuild();
+        self.selected.len()
+    }
+
+    pub fn invert_selection(&mut self) -> usize {
+        let len = self.paths.len();
+        self.selected = if self.selected.is_empty() {
+            (0..len).collect()
+        } else {
+            (0..len)
+                .filter(|index| !self.selected.contains(index))
+                .collect()
+        };
+        if let Some(first) = self.selected.iter().next().copied() {
+            self.cursor = first;
+        } else if len > 0 {
+            self.cursor = self.cursor.min(len - 1);
+        } else {
+            self.cursor = 0;
+        }
+        self.anchor = Some(self.cursor);
+        self.rebuild();
+        self.selected.len()
+    }
+
+    pub fn select_matching(&mut self, pattern: &str, regex: bool) -> Result<usize, String> {
+        let compiled = if regex {
+            Some(crate::pattern::Regex::new(pattern)?)
+        } else {
+            None
+        };
+        let mut selected = BTreeSet::new();
+        for (index, path) in self.paths.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let display = path.display().to_string();
+            let matches = if let Some(regex) = &compiled {
+                regex.is_match(&name) || regex.is_match(&display)
+            } else {
+                crate::pattern::wildcard_match(pattern, &name, true)
+                    || crate::pattern::wildcard_match(pattern, &display, true)
+            };
+            if matches {
+                selected.insert(index);
+            }
+        }
+        self.selected = selected;
+        if let Some(first) = self.selected.iter().next().copied() {
+            self.cursor = first;
+            self.anchor = Some(first);
+        } else if !self.paths.is_empty() {
+            self.cursor = self.cursor.min(self.paths.len() - 1);
+            self.anchor = None;
+        } else {
+            self.cursor = 0;
+            self.anchor = None;
+        }
+        self.rebuild();
+        Ok(self.selected.len())
+    }
+
+    pub fn click_row(&mut self, row: usize, ctrl: bool, shift: bool) {
+        if row >= self.paths.len() {
+            return;
+        }
+        if shift && let Some(anchor) = self.anchor {
+            let (lo, hi) = if anchor <= row {
+                (anchor, row)
+            } else {
+                (row, anchor)
+            };
+            if !ctrl {
+                self.selected.clear();
+            }
+            for index in lo..=hi {
+                self.selected.insert(index);
+            }
+            self.cursor = row;
+        } else if ctrl {
+            if !self.selected.remove(&row) {
+                self.selected.insert(row);
+            }
+            if self.selected.is_empty() {
+                self.selected.insert(row);
+            }
+            self.cursor = row;
+            self.anchor = Some(row);
+        } else {
+            self.selected.clear();
+            self.selected.insert(row);
+            self.cursor = row;
+            self.anchor = Some(row);
+        }
+        self.rebuild();
+    }
+
+    pub fn clear_selection(&mut self) {
+        if !self.selected.is_empty() || self.anchor.is_some() {
+            self.selected.clear();
+            self.anchor = None;
+            self.rebuild();
+        }
+    }
+
+    /// Union with another path collection: append new normalized unique paths.
+    pub fn union_paths(&mut self, other: &[PathBuf]) -> usize {
+        self.add_paths(other.iter().cloned())
+    }
+
+    /// Intersect in place with another path collection, returning removed count.
+    pub fn intersect_paths(&mut self, other: &[PathBuf]) -> usize {
+        let allowed: BTreeSet<PathBuf> = other
+            .iter()
+            .map(|path| normalize_file_set_path(path))
+            .collect();
+        let before = self.paths.len();
+        self.paths.retain(|path| allowed.contains(path));
+        if self.selected.is_empty() && self.anchor.is_none() && self.paths.len() == before {
+            return 0;
+        }
         self.cursor = if self.paths.is_empty() {
             0
         } else {
-            index.min(self.paths.len() - 1)
+            self.cursor.min(self.paths.len() - 1)
         };
+        self.selected.clear();
+        self.anchor = None;
         self.rebuild();
-        Some(removed)
+        before.saturating_sub(self.paths.len())
+    }
+
+    /// Exclude another path collection, returning removed count.
+    pub fn exclude_paths(&mut self, other: &[PathBuf]) -> usize {
+        let excluded: BTreeSet<PathBuf> = other
+            .iter()
+            .map(|path| normalize_file_set_path(path))
+            .collect();
+        let before = self.paths.len();
+        self.paths.retain(|path| !excluded.contains(path));
+        self.cursor = if self.paths.is_empty() {
+            0
+        } else {
+            self.cursor.min(self.paths.len() - 1)
+        };
+        self.selected.clear();
+        self.anchor = None;
+        self.rebuild();
+        before.saturating_sub(self.paths.len())
+    }
+
+    /// Remove selected entries (or the cursor entry when no multi-selection is
+    /// active) from this set; disk files are untouched.
+    pub fn remove_selected_entries(&mut self) -> Vec<PathBuf> {
+        if self.paths.is_empty() {
+            return Vec::new();
+        }
+        let indices: Vec<usize> = if self.selected.is_empty() {
+            vec![self.cursor.min(self.paths.len() - 1)]
+        } else {
+            self.selected
+                .iter()
+                .copied()
+                .filter(|index| *index < self.paths.len())
+                .collect()
+        };
+        let first = indices.first().copied().unwrap_or(0);
+        let mut removed = Vec::with_capacity(indices.len());
+        for index in indices.into_iter().rev() {
+            removed.push(self.paths.remove(index));
+        }
+        removed.reverse();
+        self.cursor = if self.paths.is_empty() {
+            0
+        } else {
+            first.min(self.paths.len() - 1)
+        };
+        self.selected.clear();
+        self.anchor = None;
+        self.rebuild();
+        removed
+    }
+
+    /// Remove only the selected entry from this set; disk files are untouched.
+    pub fn remove_selected(&mut self) -> Option<PathBuf> {
+        self.remove_selected_entries().into_iter().next()
     }
 
     pub fn move_cursor(&mut self, delta: i32) {
@@ -2611,8 +2955,12 @@ impl FileSetPanel {
                 text.push_str(&display);
                 let line_end = text.chars().count();
                 text.push('\n');
-                let style = if index == self.cursor {
+                let style = if self.selected.contains(&index)
+                    || (index == self.cursor && self.selected.is_empty())
+                {
                     Style::new().fg(p.strong).bg(p.selection_row).bold()
+                } else if index == self.cursor {
+                    Style::new().fg(p.strong).bg(p.panel_alt).bold()
                 } else if path.exists() {
                     Style::new().fg(p.accent).underline()
                 } else {
@@ -2631,6 +2979,11 @@ impl FileSetPanel {
             "1 file".to_string()
         } else {
             format!("{} files", self.paths.len())
+        };
+        let count = if self.selected.is_empty() {
+            count
+        } else {
+            format!("{count} · {} selected", self.selected.len())
         };
         let count_start = text.chars().count();
         text.push_str(&count);
@@ -3358,6 +3711,92 @@ mod tests {
         let empty = PlacesPanel::new(&[], &[]);
         assert!(empty.buffer.text().contains("no favorites"));
         assert!(empty.buffer.text().contains("no recent"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_unified_selection_supports_all_invert_glob_and_regex() {
+        let dir = temp_dir("dir-select");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let c = dir.join("c.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::write(&c, b"c").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        assert_eq!(panel.select_all(), 3);
+        assert_eq!(panel.selected.len(), 3);
+        assert_eq!(panel.invert_selection(), 0);
+        assert_eq!(panel.selected.len(), 0);
+        assert_eq!(panel.invert_selection(), 3);
+        panel.clear_selection();
+
+        assert_eq!(panel.select_matching("*.rs", false).unwrap(), 2);
+        assert_eq!(panel.selected_paths(), vec![a.clone(), b.clone()]);
+        assert_eq!(panel.select_matching(r"^c\.txt$", true).unwrap(), 1);
+        assert_eq!(panel.selected_paths(), vec![c]);
+        assert!(panel.select_matching(r"[", true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_set_selection_and_algebra_commands() {
+        let dir = temp_dir("fileset-select");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let c = dir.join("c.txt");
+        let d = dir.join("d.md");
+        for path in [&a, &b, &c, &d] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let mut set = FileSetPanel::from_paths([a.clone(), b.clone(), c.clone()]);
+        assert_eq!(set.select_all(), 3);
+        assert_eq!(set.invert_selection(), 0);
+        assert_eq!(set.invert_selection(), 3);
+        set.clear_selection();
+        assert_eq!(set.select_matching("*.rs", false).unwrap(), 2);
+        assert_eq!(set.selected_count(), 2);
+        assert_eq!(set.selected_paths(), vec![a.clone(), b.clone()]);
+        assert_eq!(set.select_matching(r"^c\.txt$", true).unwrap(), 1);
+        assert_eq!(set.selected_paths(), vec![c.clone()]);
+
+        let mut union = FileSetPanel::from_paths([a.clone(), b.clone()]);
+        assert_eq!(union.union_paths(&[b.clone(), c.clone(), d.clone()]), 2);
+        assert_eq!(union.paths, vec![a.clone(), b.clone(), c.clone(), d]);
+        assert_eq!(union.intersect_paths(std::slice::from_ref(&c)), 3);
+        assert_eq!(union.paths, vec![c.clone()]);
+        assert_eq!(union.exclude_paths(std::slice::from_ref(&c)), 1);
+        assert!(union.is_empty());
+
+        // Multi-selection removal removes all selected entries from the set.
+        let mut remove = FileSetPanel::from_paths([a.clone(), b.clone(), c.clone()]);
+        remove.click_row(0, false, false);
+        remove.click_row(1, true, false);
+        let removed = remove.remove_selected_entries();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(remove.paths, vec![c]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_panel_unified_selection_and_collect_paths() {
+        let dir = temp_dir("search-select");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let c = dir.join("c.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::write(&c, b"c").unwrap();
+        let mut search = SearchPanel::new(dir.clone());
+        search.results = vec![a.clone(), b.clone(), c.clone()];
+        search.done = true;
+        search.rebuild();
+        assert_eq!(search.select_matching("*.rs", false).unwrap(), 2);
+        assert_eq!(search.selected_paths(), vec![a.clone(), b.clone()]);
+        assert_eq!(search.invert_selection(), 1);
+        assert_eq!(search.selected_paths(), vec![c]);
+        assert_eq!(search.select_all(), 3);
+        assert_eq!(search.selected_paths().len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

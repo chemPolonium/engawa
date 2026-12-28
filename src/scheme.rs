@@ -7,7 +7,7 @@
 //! request bridge as the command bars, so user-defined commands and builtins
 //! share one public API.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -369,6 +369,52 @@ fn sync_term_title(engine: &Engine, slot: &Arc<Mutex<Result<Option<String>, Stri
     }
 }
 
+fn scheme_file_size(path: &str) -> Result<i64, String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("{path}: {err}"))?;
+    Ok(meta.len() as i64)
+}
+
+fn scheme_file_mtime(path: &str) -> Result<i64, String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("{path}: {err}"))?;
+    let modified = meta.modified().map_err(|err| format!("{path}: {err}"))?;
+    Ok(modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0))
+}
+
+fn scheme_file_extension(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn scheme_file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn scheme_file_exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+fn scheme_file_contains(path: &str, needle: &str) -> Result<bool, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.contains(needle))
+}
+
+fn scheme_file_matches(path: &str, pattern: &str) -> Result<bool, String> {
+    let regex = crate::pattern::Regex::new(pattern)?;
+    let bytes = std::fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(regex.is_match(&text))
+}
+
 fn register_builtins(
     engine: &mut Engine,
     bridge: Arc<Bridge>,
@@ -406,6 +452,13 @@ fn register_builtins(
     action!("grep");
     action!("fset");
     action!("collect");
+    action!("all");
+    action!("invert");
+    action!("select");
+    action!("select-regex");
+    action!("union");
+    action!("intersect");
+    action!("exclude");
     action!("add");
     action!("remove");
     action!("export");
@@ -703,6 +756,20 @@ fn register_builtins(
             },
         );
     }
+    engine.register_fn("file-size", |path: String| scheme_file_size(&path));
+    engine.register_fn("file-mtime", |path: String| scheme_file_mtime(&path));
+    engine.register_fn("file-modified", |path: String| scheme_file_mtime(&path));
+    engine.register_fn("file-extension", |path: String| {
+        scheme_file_extension(&path)
+    });
+    engine.register_fn("file-name", |path: String| scheme_file_name(&path));
+    engine.register_fn("file-exists?", |path: String| scheme_file_exists(&path));
+    engine.register_fn("file-contains?", |path: String, needle: String| {
+        scheme_file_contains(&path, &needle)
+    });
+    engine.register_fn("file-matches?", |path: String, pattern: String| {
+        scheme_file_matches(&path, &pattern)
+    });
 
     // Route REPL output into the UI instead of the process console.
     let format_value = |value: &SteelVal| -> String {
@@ -870,6 +937,13 @@ const BUILTIN_NAMES: &[&str] = &[
     "grep",
     "fset",
     "collect",
+    "all",
+    "invert",
+    "select",
+    "select-regex",
+    "union",
+    "intersect",
+    "exclude",
     "add",
     "remove",
     "export",
@@ -908,6 +982,14 @@ const BUILTIN_NAMES: &[&str] = &[
     "list-files",
     "file-set",
     "file-set-add",
+    "file-size",
+    "file-mtime",
+    "file-modified",
+    "file-extension",
+    "file-name",
+    "file-exists?",
+    "file-contains?",
+    "file-matches?",
     "task-cancel",
     "task-status",
     "selected-paths",

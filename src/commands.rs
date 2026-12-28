@@ -88,7 +88,6 @@ impl CommandMeta {
 const COLUMN: &[CommandContext] = &[CommandContext::Column];
 const DIRECTORY: &[CommandContext] = &[CommandContext::Directory];
 const TASKS: &[CommandContext] = &[CommandContext::Tasks];
-const SEARCH: &[CommandContext] = &[CommandContext::Search];
 const FILESET: &[CommandContext] = &[CommandContext::FileSet];
 const ANY_PANEL: &[CommandContext] = &[
     CommandContext::Column,
@@ -120,6 +119,12 @@ const DIR_SEARCH_SET: &[CommandContext] = &[
     CommandContext::Directory,
     CommandContext::Search,
     CommandContext::FileSet,
+];
+const SELECTION: &[CommandContext] = &[
+    CommandContext::Directory,
+    CommandContext::FileSet,
+    CommandContext::Search,
+    CommandContext::Global,
 ];
 const COLUMN_OR_GLOBAL: &[CommandContext] = &[CommandContext::Column, CommandContext::Global];
 
@@ -500,11 +505,67 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         asynchronous: false,
     },
     CommandMeta {
-        name: "collect",
-        summary: "Turn visible search results into a File Set",
-        contexts: SEARCH,
+        name: "all",
+        summary: "Select all entries in this directory, file set, or search",
+        contexts: SELECTION,
         needs_selection: false,
         destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "invert",
+        summary: "Invert the current selection",
+        contexts: SELECTION,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "select",
+        summary: "Select files matching a wildcard pattern",
+        contexts: SELECTION,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "select-regex",
+        summary: "Select files matching a regular expression",
+        contexts: SELECTION,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "collect",
+        summary: "Collect selected files or search results into a File Set",
+        contexts: SELECTION,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "union",
+        summary: "Union this File Set with another File Set or .fset paths",
+        contexts: FILESET,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "intersect",
+        summary: "Keep only paths shared with another File Set",
+        contexts: FILESET,
+        needs_selection: false,
+        destructive: true,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "exclude",
+        summary: "Remove another File Set's paths from this File Set",
+        contexts: FILESET,
+        needs_selection: false,
+        destructive: true,
         asynchronous: false,
     },
     CommandMeta {

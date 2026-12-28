@@ -274,6 +274,13 @@ enum Modal {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileSetOp {
+    Union,
+    Intersect,
+    Exclude,
+}
+
 #[derive(Clone)]
 enum PromptPurpose {
     CopyTo {
@@ -331,6 +338,15 @@ enum PromptPurpose {
     RunCommand {
         column: ColumnId,
         cwd: PathBuf,
+    },
+    SelectPattern {
+        panel: PanelId,
+        regex: bool,
+    },
+    FileSetCombine {
+        panel: PanelId,
+        op: FileSetOp,
+        base_dir: PathBuf,
     },
 }
 
@@ -1304,29 +1320,224 @@ impl EngawaApp {
             .ok_or_else(|| "context panel no longer exists".to_string())?;
         match &panel.content {
             PanelContent::Directory(dir) => Ok(dir.selected_paths()),
-            PanelContent::FileSet(file_set) => Ok(file_set.paths.clone()),
-            PanelContent::Search(search) => Ok(search.results.clone()),
+            PanelContent::FileSet(file_set) => {
+                if file_set.selected.is_empty() {
+                    Ok(file_set.paths.clone())
+                } else {
+                    Ok(file_set.selected_paths())
+                }
+            }
+            PanelContent::Search(search) => {
+                if search.selected.is_empty() {
+                    Ok(search.results.clone())
+                } else {
+                    Ok(search.selected_paths())
+                }
+            }
             _ => Err("selected paths require a directory, file set, or search panel".into()),
         }
     }
 
+    fn selection_panel_id(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        let pid = Self::context_panel_id(context)
+            .or(if matches!(context, InvocationContext::Global) {
+                self.workspace.focus_panel
+            } else {
+                None
+            })
+            .ok_or_else(|| "no active directory, file set, or search panel".to_string())?;
+        let Some(panel) = self.workspace.panel(pid) else {
+            return Err("panel no longer exists".into());
+        };
+        if matches!(
+            panel.content,
+            PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
+        ) {
+            Ok(pid)
+        } else {
+            Err("selection requires a directory, file set, or search panel".into())
+        }
+    }
+
+    fn apply_selection_all(&mut self, context: &InvocationContext) -> Result<usize, String> {
+        let pid = self.selection_panel_id(context)?;
+        let panel = self
+            .workspace
+            .panel_mut(pid)
+            .ok_or_else(|| "panel no longer exists".to_string())?;
+        match &mut panel.content {
+            PanelContent::Directory(dir) => Ok(dir.select_all()),
+            PanelContent::FileSet(file_set) => Ok(file_set.select_all()),
+            PanelContent::Search(search) => Ok(search.select_all()),
+            _ => Err("selection requires a directory, file set, or search panel".into()),
+        }
+    }
+
+    fn apply_selection_invert(&mut self, context: &InvocationContext) -> Result<usize, String> {
+        let pid = self.selection_panel_id(context)?;
+        let panel = self
+            .workspace
+            .panel_mut(pid)
+            .ok_or_else(|| "panel no longer exists".to_string())?;
+        match &mut panel.content {
+            PanelContent::Directory(dir) => Ok(dir.invert_selection()),
+            PanelContent::FileSet(file_set) => Ok(file_set.invert_selection()),
+            PanelContent::Search(search) => Ok(search.invert_selection()),
+            _ => Err("selection requires a directory, file set, or search panel".into()),
+        }
+    }
+
+    fn apply_select_pattern(
+        &mut self,
+        panel: PanelId,
+        pattern: &str,
+        regex: bool,
+    ) -> Result<usize, String> {
+        let Some(panel) = self.workspace.panel_mut(panel) else {
+            return Err("panel no longer exists".into());
+        };
+        match &mut panel.content {
+            PanelContent::Directory(dir) => dir.select_matching(pattern, regex),
+            PanelContent::FileSet(file_set) => file_set.select_matching(pattern, regex),
+            PanelContent::Search(search) => search.select_matching(pattern, regex),
+            _ => Err("selection requires a directory, file set, or search panel".into()),
+        }
+    }
+
+    fn find_other_fileset_paths(&self, current: PanelId) -> Option<Vec<PathBuf>> {
+        let mut empty_fallback = None;
+        for column in &self.workspace.columns {
+            for panel in &column.panels {
+                if panel.id == current {
+                    continue;
+                }
+                if let PanelContent::FileSet(file_set) = &panel.content {
+                    if !file_set.paths.is_empty() {
+                        return Some(file_set.paths.clone());
+                    }
+                    if empty_fallback.is_none() {
+                        empty_fallback = Some(Vec::new());
+                    }
+                }
+            }
+        }
+        empty_fallback
+    }
+
+    fn apply_fileset_op(
+        &mut self,
+        panel: PanelId,
+        op: FileSetOp,
+        other: &[PathBuf],
+    ) -> Result<String, String> {
+        let Some(panel) = self.workspace.panel_mut(panel) else {
+            return Err("file set panel no longer exists".into());
+        };
+        let PanelContent::FileSet(file_set) = &mut panel.content else {
+            return Err("command requires a file set panel".into());
+        };
+        let before = file_set.len();
+        let message = match op {
+            FileSetOp::Union => {
+                let added = file_set.union_paths(other);
+                format!("Union: added {added} path(s) ({} total)", file_set.len())
+            }
+            FileSetOp::Intersect => {
+                file_set.intersect_paths(other);
+                format!("Intersect: kept {} of {before} path(s)", file_set.len())
+            }
+            FileSetOp::Exclude => {
+                let removed = file_set.exclude_paths(other);
+                format!(
+                    "Exclude: removed {removed} path(s) ({} left)",
+                    file_set.len()
+                )
+            }
+        };
+        Ok(message)
+    }
+
+    fn start_fileset_op(
+        &mut self,
+        context: &InvocationContext,
+        op: FileSetOp,
+    ) -> Result<(), String> {
+        let pid = self.fileset_context_panel(context)?;
+        if let Some(other) = self.find_other_fileset_paths(pid) {
+            let message = self.apply_fileset_op(pid, op, &other)?;
+            self.set_status(message);
+            return Ok(());
+        }
+        let base_dir = self.fileset_base_dir(pid);
+        let title = match op {
+            FileSetOp::Union => "Union with path(s) or .fset file:",
+            FileSetOp::Intersect => "Intersect with path(s) or .fset file:",
+            FileSetOp::Exclude => "Exclude path(s) or .fset file:",
+        };
+        self.open_prompt(
+            title,
+            "",
+            PromptPurpose::FileSetCombine {
+                panel: pid,
+                op,
+                base_dir,
+            },
+        );
+        Ok(())
+    }
+
+    fn load_fileset_operand_paths(
+        &self,
+        value: &str,
+        base_dir: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let entries: Vec<&str> = value
+            .split(';')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        if entries.is_empty() {
+            return Err("no paths given".into());
+        }
+        let mut paths = Vec::new();
+        for entry in entries {
+            let candidate = resolve_path(entry, Some(base_dir));
+            let is_fset = candidate
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fset"));
+            if is_fset && candidate.is_file() {
+                let content = std::fs::read_to_string(&candidate)
+                    .map_err(|err| format!("read {}: {err}", candidate.display()))?;
+                let list_base = candidate.parent().unwrap_or(base_dir);
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    paths.push(resolve_path(line, Some(list_base)));
+                }
+            } else {
+                paths.push(candidate);
+            }
+        }
+        Ok(paths)
+    }
+
     fn selected_action_paths(&self, context: &InvocationContext) -> Result<Vec<PathBuf>, String> {
         if let Some(pid) = self.fileset_panel_for_action(context) {
-            if let Some(path) = self
+            let paths = self
                 .workspace
                 .panel(pid)
                 .and_then(|panel| match &panel.content {
-                    PanelContent::FileSet(file_set) => file_set.selected_path().cloned(),
+                    PanelContent::FileSet(file_set) => Some(file_set.selected_paths()),
                     _ => None,
                 })
-            {
-                return Ok(vec![path]);
-            }
-            let all = self.fileset_paths(pid);
-            if all.is_empty() {
+                .unwrap_or_default();
+            if paths.is_empty() {
                 return Err("file set is empty".into());
             }
-            return Ok(all);
+            return Ok(paths);
         }
         let pid = self.directory_context_panel(context)?;
         let paths = self
@@ -1368,32 +1579,6 @@ impl EngawaApp {
             return Ok(pid);
         }
         Err("command requires a tasks panel context".into())
-    }
-
-    fn search_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
-        if let Some(pid) = Self::context_panel_id(context) {
-            return match self.workspace.panel(pid) {
-                Some(crate::workspace::Panel {
-                    content: PanelContent::Search(_),
-                    ..
-                }) => Ok(pid),
-                Some(_) => Err("command requires a search panel context".into()),
-                None => Err("context panel no longer exists".into()),
-            };
-        }
-        if matches!(context, InvocationContext::Global)
-            && let Some(pid) = self.workspace.focus_panel
-            && matches!(
-                self.workspace.panel(pid),
-                Some(crate::workspace::Panel {
-                    content: PanelContent::Search(_),
-                    ..
-                })
-            )
-        {
-            return Ok(pid);
-        }
-        Err("command requires a search panel context".into())
     }
 
     fn find_in_editor(&mut self, panel: PanelId, needle: &str) -> Result<usize, String> {
@@ -1592,6 +1777,14 @@ impl EngawaApp {
                 | "dirfirst"
                 | "view"
                 | "filter"
+                | "all"
+                | "invert"
+                | "select"
+                | "select-regex"
+                | "collect"
+                | "union"
+                | "intersect"
+                | "exclude"
                 | "clear"
                 | "paste"
         ) && let Some(pid) = Self::context_panel_id(context)
@@ -1880,22 +2073,68 @@ impl EngawaApp {
                 self.workspace.add_help_panel(target, panel);
                 self.set_status(format!("Commands / {}", scope.label()));
             }
+            "all" => {
+                let count = self.apply_selection_all(context)?;
+                self.set_status(format!("Selected {count} item(s)"));
+            }
+            "invert" => {
+                let count = self.apply_selection_invert(context)?;
+                self.set_status(format!("Selected {count} item(s)"));
+            }
+            "select" | "select-regex" => {
+                let pid = self.selection_panel_id(context)?;
+                let regex = name == "select-regex";
+                let title = if regex {
+                    "Select files matching regular expression:"
+                } else {
+                    "Select files matching wildcard (e.g. *.rs):"
+                };
+                self.open_prompt(title, "", PromptPurpose::SelectPattern { panel: pid, regex });
+            }
+            "union" | "intersect" | "exclude" => {
+                let op = match name {
+                    "union" => FileSetOp::Union,
+                    "intersect" => FileSetOp::Intersect,
+                    _ => FileSetOp::Exclude,
+                };
+                self.start_fileset_op(context, op)?;
+            }
             "collect" => {
-                let pid = self.search_context_panel(context)?;
-                let results = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|panel| match &panel.content {
-                        PanelContent::Search(search) => Some(search.visible_results()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                if results.is_empty() {
-                    return Err("no search results to collect".into());
+                let pid = Self::context_panel_id(context).or(
+                    if matches!(context, InvocationContext::Global) {
+                        self.workspace.focus_panel
+                    } else {
+                        None
+                    },
+                );
+                let (paths, source) = if let Some(pid) = pid {
+                    match self.workspace.panel(pid).map(|panel| &panel.content) {
+                        Some(PanelContent::Directory(dir)) => {
+                            (dir.selected_paths(), "directory selection")
+                        }
+                        Some(PanelContent::FileSet(file_set)) => {
+                            (file_set.selected_paths(), "file set selection")
+                        }
+                        Some(PanelContent::Search(search)) => {
+                            (search.selected_paths(), "search results")
+                        }
+                        _ => {
+                            return Err(
+                                "collect requires a directory, file set, or search panel".into()
+                            );
+                        }
+                    }
+                } else {
+                    return Err("collect requires a directory, file set, or search panel".into());
+                };
+                if paths.is_empty() {
+                    return Err("no files selected to collect".into());
                 }
-                let count = results.len();
-                self.create_file_set_from_paths(context, results);
-                self.set_status(format!("Collected {count} result(s) into File Set"));
+                let count = paths.len();
+                self.create_file_set_from_paths(context, paths);
+                self.set_status(format!(
+                    "Collected {count} file(s) from {source} into File Set"
+                ));
             }
             "remove" => {
                 let pid = self.fileset_context_panel(context)?;
@@ -1903,13 +2142,26 @@ impl EngawaApp {
                     .workspace
                     .panel_mut(pid)
                     .and_then(|panel| match &mut panel.content {
-                        PanelContent::FileSet(file_set) => file_set.remove_selected(),
+                        PanelContent::FileSet(file_set) => {
+                            Some(file_set.remove_selected_entries())
+                        }
                         _ => None,
-                    });
-                let Some(path) = removed else {
+                    })
+                    .unwrap_or_default();
+                if removed.is_empty() {
                     return Err("file set is empty".into());
-                };
-                self.set_status(format!("Removed from File Set: {}", path.display()));
+                }
+                if removed.len() == 1 {
+                    self.set_status(format!(
+                        "Removed from File Set: {}",
+                        removed[0].display()
+                    ));
+                } else {
+                    self.set_status(format!(
+                        "Removed {} entries from File Set",
+                        removed.len()
+                    ));
+                }
             }
             "pause" => {
                 let pid = self.tasks_context_panel(context)?;
@@ -3189,36 +3441,7 @@ impl EngawaApp {
                 }
             }
             PromptPurpose::AddToFileSet { panel, base_dir } => (|| -> Result<(), String> {
-                let entries: Vec<&str> = value
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|entry| !entry.is_empty())
-                    .collect();
-                if entries.is_empty() {
-                    return Err("no paths given".into());
-                }
-                let mut paths = Vec::new();
-                for entry in entries {
-                    let candidate = resolve_path(entry, Some(&base_dir));
-                    let is_fset = candidate
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("fset"));
-                    if is_fset && candidate.is_file() {
-                        let content = std::fs::read_to_string(&candidate)
-                            .map_err(|err| format!("read {}: {err}", candidate.display()))?;
-                        let list_base = candidate.parent().unwrap_or(&base_dir);
-                        for line in content.lines() {
-                            let line = line.trim();
-                            if line.is_empty() || line.starts_with('#') {
-                                continue;
-                            }
-                            paths.push(resolve_path(line, Some(list_base)));
-                        }
-                    } else {
-                        paths.push(candidate);
-                    }
-                }
+                let paths = self.load_fileset_operand_paths(&value, &base_dir)?;
                 let added = self.add_paths_to_file_set(panel, paths)?;
                 if added == 0 {
                     self.set_status("File set already contains those paths");
@@ -3254,6 +3477,25 @@ impl EngawaApp {
                     paths.len(),
                     target.display()
                 ));
+                Ok(())
+            })(),
+            PromptPurpose::SelectPattern { panel, regex } => {
+                match self.apply_select_pattern(panel, &value, regex) {
+                    Ok(count) => {
+                        self.set_status(format!("Selected {count} item(s) matching {value:?}"));
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            PromptPurpose::FileSetCombine {
+                panel,
+                op,
+                base_dir,
+            } => (|| -> Result<(), String> {
+                let other = self.load_fileset_operand_paths(&value, &base_dir)?;
+                let message = self.apply_fileset_op(panel, op, &other)?;
+                self.set_status(message);
                 Ok(())
             })(),
             PromptPurpose::RunCommand { column, cwd } => {
@@ -6310,8 +6552,10 @@ impl EngawaApp {
                     if left_button {
                         match file_set.buffer.hotspot_at(m.x, m.y) {
                             Some(HotspotAction::FileSetEntry(index)) => {
-                                if let Some(path) = file_set.paths.get(index).cloned() {
-                                    file_set.set_cursor(index);
+                                if m.ctrl || m.shift {
+                                    file_set.click_row(index, m.ctrl, m.shift);
+                                } else if let Some(path) = file_set.paths.get(index).cloned() {
+                                    file_set.click_row(index, false, false);
                                     file_set_open = Some(path);
                                 }
                             }
@@ -6943,6 +7187,23 @@ impl EngawaApp {
                         PromptPurpose::RunCommand { .. } => {
                             "Enter command line (shells open terminal)  ·  Enter run  ·  Esc cancel"
                         }
+                        PromptPurpose::SelectPattern { regex: false, .. } => {
+                            "Enter wildcard (*, ?, [..])  ·  Enter select  ·  Esc cancel"
+                        }
+                        PromptPurpose::SelectPattern { regex: true, .. } => {
+                            "Enter regular expression (indexed text matches)  ·  Enter select  ·  Esc cancel"
+                        }
+                        PromptPurpose::FileSetCombine { op, .. } => match op {
+                            FileSetOp::Union => {
+                                "Enter path(s) or .fset file to merge (; separated)  ·  Enter apply  ·  Esc cancel"
+                            }
+                            FileSetOp::Intersect => {
+                                "Enter path(s) or .fset file to intersect with  ·  Enter apply  ·  Esc cancel"
+                            }
+                            FileSetOp::Exclude => {
+                                "Enter path(s) or .fset file to exclude  ·  Enter apply  ·  Esc cancel"
+                            }
+                        },
                     };
                     (title.clone(), hint, error.clone())
                 }
@@ -7641,7 +7902,8 @@ fn prompt_completion_context(
                 .unwrap_or_else(|| PathBuf::from("."));
             Some((base, false))
         }
-        PromptPurpose::AddToFileSet { base_dir, .. } => Some((base_dir.clone(), true)),
+        PromptPurpose::AddToFileSet { base_dir, .. }
+        | PromptPurpose::FileSetCombine { base_dir, .. } => Some((base_dir.clone(), true)),
         PromptPurpose::ExportFileSet { base_dir, .. } => Some((base_dir.clone(), false)),
         _ => None,
     }
@@ -9304,6 +9566,222 @@ mod tests {
             }
             _ => panic!("expected file set"),
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn unified_selection_commands_collect_from_directory_and_fileset() {
+        let base = temp_base("unified-select");
+        let a = base.join("a.rs");
+        let b = base.join("b.rs");
+        let c = base.join("c.txt");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        let dir_ctx = app.workspace.context_for_panel(pid).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("all", &dir_ctx).unwrap();
+        let selected_count =
+            |app: &EngawaApp, panel: PanelId| match &app.workspace.panel(panel).unwrap().content {
+                PanelContent::Directory(dir) => dir.selected.len(),
+                PanelContent::FileSet(set) => set.selected_count(),
+                _ => 0,
+            };
+        assert_eq!(selected_count(&app, pid), 3);
+        app.execute_action("invert", &dir_ctx).unwrap();
+        assert_eq!(selected_count(&app, pid), 0);
+        app.execute_action("invert", &dir_ctx).unwrap();
+        assert_eq!(selected_count(&app, pid), 3);
+
+        app.execute_action("select", &dir_ctx).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::SelectPattern { panel, regex: false },
+                ..
+            }) if panel == pid
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("*.rs");
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(pid).unwrap().content {
+            PanelContent::Directory(dir) => {
+                assert_eq!(dir.selected_paths(), vec![a.clone(), b.clone()]);
+            }
+            _ => panic!("expected directory"),
+        }
+
+        app.execute_action("collect", &dir_ctx).unwrap();
+        let file_set = app.workspace.focus_panel.expect("file set focused");
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![a.clone(), b.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        let set_ctx = app.workspace.context_for_panel(file_set).unwrap();
+        app.execute_action("select-regex", &set_ctx).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::SelectPattern { regex: true, .. },
+                ..
+            })
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(r"b\.rs$");
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.selected_paths(), vec![b.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        app.execute_action("collect", &set_ctx).unwrap();
+        let subset = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(subset).unwrap().content {
+            PanelContent::FileSet(set) => assert_eq!(set.paths, vec![b]),
+            _ => panic!("expected subset file set"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn fileset_union_intersect_exclude_direct_and_prompt_fallback() {
+        let base = temp_base("fileset-algebra");
+        let a = base.join("a.rs");
+        let b = base.join("b.rs");
+        let c = base.join("c.txt");
+        let d = base.join("d.md");
+        for path in [&a, &b, &c, &d] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let right = app.workspace.columns[1].id;
+        let fs1 = app
+            .workspace
+            .add_file_set_panel(Some(right), vec![a.clone(), b.clone()]);
+        let fs2 = app
+            .workspace
+            .add_file_set_panel(Some(right), vec![b.clone(), c.clone(), d.clone()]);
+        let ctx1 = app.workspace.context_for_panel(fs1).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("union", &ctx1).unwrap();
+        match &app.workspace.panel(fs1).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        app.execute_action("intersect", &ctx1).unwrap();
+        match &app.workspace.panel(fs1).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![b.clone(), c.clone(), d.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        app.execute_action("exclude", &ctx1).unwrap();
+        match &app.workspace.panel(fs1).unwrap().content {
+            PanelContent::FileSet(set) => assert!(set.is_empty()),
+            _ => panic!("expected file set"),
+        }
+
+        // With only one File Set left, the commands prompt for paths or a
+        // .fset file as the operand.
+        app.workspace.remove_panel(fs2);
+        if let Some(panel) = app.workspace.panel_mut(fs1) {
+            panel.content = PanelContent::FileSet(crate::panels::FileSetPanel::from_paths(vec![
+                a.clone(),
+                b.clone(),
+            ]));
+        }
+        let operand_file = base.join("operand.fset");
+        std::fs::write(&operand_file, format!("{}\n{}\n", c.display(), d.display())).unwrap();
+        app.execute_action("union", &ctx1).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::FileSetCombine {
+                    op: FileSetOp::Union,
+                    ..
+                },
+                ..
+            })
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(operand_file.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(fs1).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        app.execute_action("exclude", &ctx1).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(d.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(fs1).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![a, b, c]);
+            }
+            _ => panic!("expected file set"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scheme_file_predicates_generate_filtered_file_sets() {
+        let base = temp_base("scheme-file-predicates");
+        let small = base.join("small.txt");
+        let matching = base.join("big.rs");
+        let other = base.join("other.rs");
+        std::fs::write(&small, b"hello").unwrap();
+        std::fs::write(&matching, b"TODO fix bug in code").unwrap();
+        std::fs::write(&other, b"nothing to see").unwrap();
+        let mut app = EngawaApp::new_headless(&base);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.handle_event(&mut ctx, Event::Tick);
+        let root = base
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('"', "\\\"");
+        let code = format!(
+            r#"(file-set (filter (lambda (p) (and (string=? (file-extension p) "rs") (file-contains? p "TODO") (> (file-size p) 5) (> (file-mtime p) 0) (file-matches? p "TODO.*bug") (string=? (file-name p) "big.rs") (file-exists? p))) (list-files "{root}")))"#
+        );
+        assert!(app.scheme.eval(code, InvocationContext::Global));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            app.handle_event(&mut ctx, Event::Tick);
+            found = app
+                .workspace
+                .columns
+                .iter()
+                .flat_map(|column| column.panels.iter())
+                .any(|panel| match &panel.content {
+                    PanelContent::FileSet(set) => {
+                        set.paths == vec![crate::panels::normalize_file_set_path(&matching)]
+                    }
+                    _ => false,
+                });
+            if found {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(found, "scheme file predicate set failed: {}", app.status);
         std::fs::remove_dir_all(base).unwrap();
     }
 
