@@ -2360,6 +2360,9 @@ pub struct SearchPanel {
     pub error: Option<String>,
     pub shared_results: Option<Arc<Mutex<Vec<String>>>>,
     pub selected: BTreeSet<PathBuf>,
+    pub cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    result_start_row: usize,
     hovered: Option<PathBuf>,
 }
 
@@ -2382,6 +2385,9 @@ impl SearchPanel {
             error: None,
             shared_results: None,
             selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            result_start_row: 0,
             hovered: None,
         }
     }
@@ -2393,6 +2399,8 @@ impl SearchPanel {
         self.results.clear();
         self.result_filter.clear();
         self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
         self.hovered = None;
         self.scanned = 0;
         self.total = 0;
@@ -2413,6 +2421,8 @@ impl SearchPanel {
         self.results.clear();
         self.result_filter.clear();
         self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
         self.hovered = None;
         self.rebuild();
     }
@@ -2424,15 +2434,115 @@ impl SearchPanel {
         }
     }
 
-    pub fn selected_paths(&self) -> Vec<PathBuf> {
-        if self.selected.is_empty() {
-            self.visible_results()
+    pub fn cursor_path(&self) -> Option<PathBuf> {
+        let visible = self.visible_results();
+        self.cursor
+            .as_ref()
+            .filter(|path| visible.iter().any(|candidate| candidate == *path))
+            .cloned()
+            .or_else(|| visible.into_iter().next())
+    }
+
+    fn ensure_cursor_valid(&mut self) {
+        let visible = self.visible_results();
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|path| !visible.iter().any(|candidate| candidate == path))
+        {
+            self.cursor = visible.into_iter().next();
+        }
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|path| !self.results.contains(path))
+        {
+            self.anchor = None;
+        }
+    }
+
+    pub fn set_cursor_path(&mut self, path: Option<PathBuf>) {
+        let path = path.filter(|path| self.results.contains(path));
+        if self.cursor != path {
+            self.cursor = path;
+            self.rebuild();
+        }
+    }
+
+    pub fn move_cursor(&mut self, delta: i32) {
+        let visible = self.visible_results();
+        if visible.is_empty() {
+            self.cursor = None;
+            return;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| visible.iter().position(|path| path == cursor))
+            .unwrap_or(0) as i64;
+        let next = (current + i64::from(delta)).clamp(0, visible.len() as i64 - 1) as usize;
+        self.cursor = Some(visible[next].clone());
+        self.rebuild();
+        let height = self.buffer.last_content_height();
+        if height > 0 {
+            self.buffer
+                .ensure_logical_row_visible(self.result_start_row + next, height);
+        }
+    }
+
+    /// Handle a click on a search result. Plain click selects the result and
+    /// opens it; Ctrl toggles it in the multi-selection; Shift extends from the
+    /// anchored result.
+    pub fn click_path(&mut self, path: &Path, ctrl: bool, shift: bool) {
+        let visible = self.visible_results();
+        let Some(index) = visible.iter().position(|candidate| candidate == path) else {
+            return;
+        };
+        if shift
+            && let Some(anchor) = self.anchor.as_ref()
+            && let Some(anchor_index) = visible.iter().position(|candidate| candidate == anchor)
+        {
+            let (lo, hi) = if anchor_index <= index {
+                (anchor_index, index)
+            } else {
+                (index, anchor_index)
+            };
+            if !ctrl {
+                self.selected.clear();
+            }
+            for item in &visible[lo..=hi] {
+                self.selected.insert(item.clone());
+            }
+        } else if ctrl {
+            if !self.selected.remove(path) {
+                self.selected.insert(path.to_path_buf());
+            }
+            self.anchor = Some(path.to_path_buf());
         } else {
+            self.selected.clear();
+            self.selected.insert(path.to_path_buf());
+            self.anchor = Some(path.to_path_buf());
+        }
+        self.cursor = Some(path.to_path_buf());
+        self.rebuild();
+        let height = self.buffer.last_content_height();
+        if height > 0 {
+            self.buffer
+                .ensure_logical_row_visible(self.result_start_row + index, height);
+        }
+    }
+
+    /// Explicit selection, or the cursor result when no multi-selection is
+    /// active (never every result implicitly).
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if !self.selected.is_empty() {
             self.results
                 .iter()
                 .filter(|path| self.selected.contains(*path))
                 .cloned()
                 .collect()
+        } else {
+            self.cursor_path().into_iter().collect()
         }
     }
 
@@ -2486,8 +2596,9 @@ impl SearchPanel {
     }
 
     pub fn clear_selection(&mut self) {
-        if !self.selected.is_empty() || self.hovered.is_some() {
+        if !self.selected.is_empty() || self.hovered.is_some() || self.anchor.is_some() {
             self.selected.clear();
+            self.anchor = None;
             self.hovered = None;
             self.rebuild();
         }
@@ -2550,11 +2661,13 @@ impl SearchPanel {
     }
 
     pub fn rebuild(&mut self) {
+        self.ensure_cursor_valid();
         let p = palette().palette;
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut hotspots = Vec::new();
         if let Some(err) = &self.error {
+            self.result_start_row = 0;
             text.push_str(&format!("ERROR: {err}\n"));
             let end = text.chars().count().saturating_sub(1);
             spans.push(BufferSpan::new(0, end, Style::new().fg(p.error)));
@@ -2592,6 +2705,7 @@ impl SearchPanel {
                 self.result_filter
             ));
         } else {
+            self.result_start_row = text.matches('\n').count();
             for path in &visible {
                 let line_start = text.chars().count();
                 let display = path.display().to_string();
@@ -2600,6 +2714,8 @@ impl SearchPanel {
                 text.push('\n');
                 let style = if self.selected.contains(path) {
                     Style::new().fg(p.strong).bg(p.selection_row).bold()
+                } else if self.cursor.as_ref() == Some(path) {
+                    Style::new().fg(p.strong).bg(p.panel_alt).bold()
                 } else if self.hovered.as_ref() == Some(path) {
                     Style::new().fg(p.strong).bg(p.accent_bg).bold()
                 } else {
@@ -3850,6 +3966,19 @@ mod tests {
         search.results = vec![a.clone(), b.clone(), c.clone()];
         search.done = true;
         search.rebuild();
+        // With no explicit selection, the cursor item is the scope; never all
+        // visible results implicitly.
+        assert_eq!(search.cursor_path(), Some(a.clone()));
+        assert_eq!(search.selected_paths(), vec![a.clone()]);
+        search.set_cursor_path(Some(b.clone()));
+        assert_eq!(search.selected_paths(), vec![b.clone()]);
+        search.set_cursor_path(Some(a.clone()));
+        search.click_path(&b, false, false);
+        assert_eq!(search.selected_paths(), vec![b.clone()]);
+        search.click_path(&a, true, false);
+        assert_eq!(search.selected_paths(), vec![a.clone(), b.clone()]);
+        search.clear_selection();
+        assert_eq!(search.selected_paths(), vec![a.clone()]);
         assert_eq!(search.select_matching("*.rs", false).unwrap(), 2);
         assert_eq!(search.selected_paths(), vec![a.clone(), b.clone()]);
         assert_eq!(search.invert_selection(), 1);

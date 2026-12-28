@@ -114,7 +114,6 @@ const ALL: &[CommandContext] = &[
     CommandContext::Terminal,
     CommandContext::Help,
 ];
-const DIR_OR_SET: &[CommandContext] = &[CommandContext::Directory, CommandContext::FileSet];
 const DIR_SEARCH_SET: &[CommandContext] = &[
     CommandContext::Directory,
     CommandContext::Search,
@@ -254,40 +253,40 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "cp",
-        summary: "Copy selected files or File Set paths",
-        contexts: DIR_OR_SET,
+        summary: "Copy selected or cursor item(s) to a destination",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: true,
     },
     CommandMeta {
         name: "mv",
-        summary: "Move selected files or File Set paths",
-        contexts: DIR_OR_SET,
+        summary: "Move selected or cursor item(s) after confirmation",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: true,
     },
     CommandMeta {
         name: "ren",
-        summary: "Rename selection or batch-rename a File Set",
-        contexts: DIR_OR_SET,
+        summary: "Rename one item, or batch-rename multiple selected items",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
     },
     CommandMeta {
         name: "rm",
-        summary: "Delete to Recycle Bin (permanent off Windows)",
-        contexts: DIR_OR_SET,
+        summary: "Delete selected/cursor items to Recycle Bin after confirmation",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: true,
         asynchronous: true,
     },
     CommandMeta {
         name: "bren",
-        summary: "Batch rename with a template and preview",
-        contexts: &[CommandContext::Directory, CommandContext::FileSet],
+        summary: "Batch rename selected/cursor item(s) with a template and preview",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
@@ -302,8 +301,8 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "open",
-        summary: "Open the cursor entry or selected File Set path",
-        contexts: DIR_OR_SET,
+        summary: "Open selected or cursor item(s)",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
@@ -334,16 +333,16 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "hash",
-        summary: "Hash selected files or File Set paths",
-        contexts: DIR_OR_SET,
+        summary: "Hash selected or cursor item(s) in the background",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: true,
     },
     CommandMeta {
         name: "cmp",
-        summary: "Compare two selected files byte by byte",
-        contexts: DIRECTORY,
+        summary: "Compare exactly two selected files byte by byte",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: true,
@@ -390,24 +389,24 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "sysopen",
-        summary: "Open selections with the OS-associated application",
-        contexts: DIR_OR_SET,
+        summary: "Open selected/cursor item(s) with the OS-associated application",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
     },
     CommandMeta {
         name: "reveal",
-        summary: "Reveal selection in Explorer / the file manager",
-        contexts: DIR_OR_SET,
+        summary: "Reveal the single selected/cursor item in the file manager",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
     },
     CommandMeta {
         name: "copypath",
-        summary: "Copy selected paths to the system clipboard",
-        contexts: DIR_OR_SET,
+        summary: "Copy selected/cursor path(s) to the system clipboard",
+        contexts: DIR_SEARCH_SET,
         needs_selection: true,
         destructive: false,
         asynchronous: false,
@@ -442,7 +441,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "fset",
-        summary: "Create a File Set from selection or search results",
+        summary: "Create a File Set from selected or cursor item(s)",
         contexts: DIR_SEARCH_SET,
         needs_selection: false,
         destructive: false,
@@ -466,7 +465,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "export",
-        summary: "Export this File Set to a .fset file",
+        summary: "Export the entire File Set to a .fset file",
         contexts: FILESET,
         needs_selection: false,
         destructive: false,
@@ -498,7 +497,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "clear",
-        summary: "Clear filter, output, finished tasks, or search results",
+        summary: "Clear filter, output, tasks, search results, or entire File Set",
         contexts: ALL,
         needs_selection: false,
         destructive: false,
@@ -538,7 +537,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "collect",
-        summary: "Collect selected files or search results into a File Set",
+        summary: "Collect selected or cursor item(s) into a File Set",
         contexts: SELECTION,
         needs_selection: false,
         destructive: false,
@@ -864,12 +863,19 @@ mod tests {
             assert!(!meta.summary.is_empty());
             assert!(!meta.contexts.is_empty());
         }
-        let directory = COMMAND_CATALOG
+        let bren = COMMAND_CATALOG
             .iter()
             .find(|meta| meta.name == "bren")
             .unwrap();
-        assert!(directory.applies_to(CommandContext::Directory));
-        assert!(!directory.applies_to(CommandContext::Search));
+        assert!(bren.applies_to(CommandContext::Directory));
+        assert!(bren.applies_to(CommandContext::FileSet));
+        assert!(bren.applies_to(CommandContext::Search));
+        let wdir = COMMAND_CATALOG
+            .iter()
+            .find(|meta| meta.name == "wdir")
+            .unwrap();
+        assert!(wdir.applies_to(CommandContext::Directory));
+        assert!(!wdir.applies_to(CommandContext::Search));
         let pause = COMMAND_CATALOG
             .iter()
             .find(|meta| meta.name == "pause")

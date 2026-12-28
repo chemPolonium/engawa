@@ -289,6 +289,7 @@ enum PromptPurpose {
         sources: Vec<PathBuf>,
         move_op: bool,
         base_dir: PathBuf,
+        scope_label: String,
     },
     Rename {
         path: PathBuf,
@@ -357,6 +358,10 @@ enum ConfirmPurpose {
     Delete {
         paths: Vec<PathBuf>,
     },
+    ConfirmMove {
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+    },
     ResolveConflict {
         sources: Vec<PathBuf>,
         target: PathBuf,
@@ -377,6 +382,56 @@ enum ConfirmPurpose {
         panel: Option<PanelId>,
     },
     CloseApp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileScopeSource {
+    Directory,
+    FileSet,
+    Search,
+}
+
+impl FileScopeSource {
+    fn panel_name(self) -> &'static str {
+        match self {
+            FileScopeSource::Directory => "Directory",
+            FileScopeSource::FileSet => "File Set",
+            FileScopeSource::Search => "Search",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileScopeKind {
+    Selection,
+    Cursor,
+    WholeFileSet,
+}
+
+#[derive(Clone, Debug)]
+struct FileScope {
+    panel: PanelId,
+    source: FileScopeSource,
+    kind: FileScopeKind,
+    paths: Vec<PathBuf>,
+}
+
+impl FileScope {
+    fn describe(&self) -> String {
+        match self.kind {
+            FileScopeKind::Selection => format!(
+                "{} selected item(s) in {}",
+                self.paths.len(),
+                self.source.panel_name()
+            ),
+            FileScopeKind::Cursor => {
+                format!("1 cursor item in {}", self.source.panel_name())
+            }
+            FileScopeKind::WholeFileSet => {
+                format!("entire File Set ({} file(s))", self.paths.len())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1257,6 +1312,170 @@ impl EngawaApp {
         None
     }
 
+    fn file_scope_panel_for_context(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            let Some(panel) = self.workspace.panel(pid) else {
+                return Err("context panel no longer exists".into());
+            };
+            return if matches!(
+                panel.content,
+                PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
+            ) {
+                Ok(pid)
+            } else {
+                Err("command requires a directory, file set, or search panel".into())
+            };
+        }
+        if matches!(context, InvocationContext::Global) {
+            if let Some(pid) = self.workspace.focus_panel
+                && self.workspace.panel(pid).is_some_and(|panel| {
+                    matches!(
+                        panel.content,
+                        PanelContent::Directory(_)
+                            | PanelContent::FileSet(_)
+                            | PanelContent::Search(_)
+                    )
+                })
+            {
+                return Ok(pid);
+            }
+            if let Some(panel) = self
+                .workspace
+                .columns
+                .iter()
+                .flat_map(|column| column.panels.iter())
+                .find(|panel| matches!(panel.content, PanelContent::Directory(_)))
+            {
+                return Ok(panel.id);
+            }
+        }
+        Err("command requires a directory, file set, or search panel".into())
+    }
+
+    /// Resolve the unified file-operation scope for one panel:
+    /// explicit selection first, otherwise the cursor item. Never silently
+    /// falls back to every File Set path or every visible search result.
+    fn resolve_file_scope_for_panel(&self, pid: PanelId) -> Result<FileScope, String> {
+        let Some(panel) = self.workspace.panel(pid) else {
+            return Err("panel no longer exists".into());
+        };
+        match &panel.content {
+            PanelContent::Directory(dir) => {
+                if !dir.selected.is_empty() {
+                    let paths = dir.selected_paths();
+                    if !paths.is_empty() {
+                        return Ok(FileScope {
+                            panel: pid,
+                            source: FileScopeSource::Directory,
+                            kind: FileScopeKind::Selection,
+                            paths,
+                        });
+                    }
+                }
+                let paths: Vec<PathBuf> = dir.cursor_path().into_iter().collect();
+                if paths.is_empty() {
+                    Err("directory has no entries".into())
+                } else {
+                    Ok(FileScope {
+                        panel: pid,
+                        source: FileScopeSource::Directory,
+                        kind: FileScopeKind::Cursor,
+                        paths,
+                    })
+                }
+            }
+            PanelContent::FileSet(file_set) => {
+                if !file_set.selected.is_empty() {
+                    let paths = file_set.selected_paths();
+                    if !paths.is_empty() {
+                        return Ok(FileScope {
+                            panel: pid,
+                            source: FileScopeSource::FileSet,
+                            kind: FileScopeKind::Selection,
+                            paths,
+                        });
+                    }
+                }
+                let paths: Vec<PathBuf> = file_set.selected_path().cloned().into_iter().collect();
+                if paths.is_empty() {
+                    Err("file set is empty".into())
+                } else {
+                    Ok(FileScope {
+                        panel: pid,
+                        source: FileScopeSource::FileSet,
+                        kind: FileScopeKind::Cursor,
+                        paths,
+                    })
+                }
+            }
+            PanelContent::Search(search) => {
+                if !search.selected.is_empty() {
+                    let paths = search.selected_paths();
+                    if !paths.is_empty() {
+                        return Ok(FileScope {
+                            panel: pid,
+                            source: FileScopeSource::Search,
+                            kind: FileScopeKind::Selection,
+                            paths,
+                        });
+                    }
+                }
+                let paths: Vec<PathBuf> = search.cursor_path().into_iter().collect();
+                if paths.is_empty() {
+                    Err("no search result selected".into())
+                } else {
+                    Ok(FileScope {
+                        panel: pid,
+                        source: FileScopeSource::Search,
+                        kind: FileScopeKind::Cursor,
+                        paths,
+                    })
+                }
+            }
+            _ => Err("command requires a directory, file set, or search panel".into()),
+        }
+    }
+
+    fn resolve_file_scope(&self, context: &InvocationContext) -> Result<FileScope, String> {
+        let pid = self.file_scope_panel_for_context(context)?;
+        self.resolve_file_scope_for_panel(pid)
+    }
+
+    fn whole_fileset_scope(&self, pid: PanelId) -> FileScope {
+        FileScope {
+            panel: pid,
+            source: FileScopeSource::FileSet,
+            kind: FileScopeKind::WholeFileSet,
+            paths: self.fileset_paths(pid),
+        }
+    }
+
+    fn scope_base_dir(&self, scope: &FileScope) -> PathBuf {
+        match scope.source {
+            FileScopeSource::Directory => self
+                .workspace
+                .panel(scope.panel)
+                .and_then(|panel| match &panel.content {
+                    PanelContent::Directory(dir) => Some(dir.path.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| PathBuf::from(".")),
+            FileScopeSource::FileSet => scope
+                .paths
+                .first()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from(".")),
+            FileScopeSource::Search => self
+                .workspace
+                .panel(scope.panel)
+                .and_then(|panel| match &panel.content {
+                    PanelContent::Search(search) => Some(search.root.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| PathBuf::from(".")),
+        }
+    }
+
     fn fileset_paths(&self, pid: PanelId) -> Vec<PathBuf> {
         self.workspace
             .panel(pid)
@@ -1329,8 +1548,9 @@ impl EngawaApp {
 
     fn open_export_fileset_prompt(&mut self, pid: PanelId) -> Result<(), String> {
         let base_dir = self.fileset_base_dir(pid);
+        let scope = self.whole_fileset_scope(pid);
         self.open_prompt(
-            "Export file set to:",
+            &format!("Export {} to:", scope.describe()),
             "files.fset",
             PromptPurpose::ExportFileSet {
                 panel: pid,
@@ -1340,6 +1560,39 @@ impl EngawaApp {
         Ok(())
     }
 
+    fn open_batch_rename_prompt(&mut self, scope: &FileScope) {
+        let title = format!(
+            "Batch rename {} — {{n}} index, {{name}}, {{ext}}, {{old}}:",
+            scope.describe()
+        );
+        self.open_prompt(
+            &title,
+            "{name}_{n}{ext}",
+            PromptPurpose::BatchRename {
+                paths: scope.paths.clone(),
+            },
+        );
+    }
+
+    fn open_rename_prompt_for_scope(&mut self, scope: &FileScope) {
+        if scope.paths.len() > 1 {
+            self.open_batch_rename_prompt(scope);
+            return;
+        }
+        let Some(path) = scope.paths.first().cloned() else {
+            return;
+        };
+        let initial = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.open_prompt(
+            &format!("Rename {}:", scope.describe()),
+            &initial,
+            PromptPurpose::Rename { path },
+        );
+    }
+
     fn paths_for_selection_context(
         &self,
         context: &InvocationContext,
@@ -1347,28 +1600,9 @@ impl EngawaApp {
         let pid = Self::context_panel_id(context)
             .or(self.workspace.focus_panel)
             .ok_or_else(|| "no active panel".to_string())?;
-        let panel = self
-            .workspace
-            .panel(pid)
-            .ok_or_else(|| "context panel no longer exists".to_string())?;
-        match &panel.content {
-            PanelContent::Directory(dir) => Ok(dir.selected_paths()),
-            PanelContent::FileSet(file_set) => {
-                if file_set.selected.is_empty() {
-                    Ok(file_set.paths.clone())
-                } else {
-                    Ok(file_set.selected_paths())
-                }
-            }
-            PanelContent::Search(search) => {
-                if search.selected.is_empty() {
-                    Ok(search.results.clone())
-                } else {
-                    Ok(search.selected_paths())
-                }
-            }
-            _ => Err("selected paths require a directory, file set, or search panel".into()),
-        }
+        self.resolve_file_scope_for_panel(pid)
+            .map(|scope| scope.paths)
+            .map_err(|_| "selected paths require a directory, file set, or search panel".into())
     }
 
     fn selection_panel_id(&self, context: &InvocationContext) -> Result<PanelId, String> {
@@ -1473,16 +1707,22 @@ impl EngawaApp {
         let message = match op {
             FileSetOp::Union => {
                 let added = file_set.union_paths(other);
-                format!("Union: added {added} path(s) ({} total)", file_set.len())
+                format!(
+                    "Union entire File Set ({before} -> {} file(s)): added {added} path(s)",
+                    file_set.len()
+                )
             }
             FileSetOp::Intersect => {
                 file_set.intersect_paths(other);
-                format!("Intersect: kept {} of {before} path(s)", file_set.len())
+                format!(
+                    "Intersect entire File Set ({before} file(s)): kept {}",
+                    file_set.len()
+                )
             }
             FileSetOp::Exclude => {
                 let removed = file_set.exclude_paths(other);
                 format!(
-                    "Exclude: removed {removed} path(s) ({} left)",
+                    "Exclude from entire File Set ({before} file(s)): removed {removed}, {} left",
                     file_set.len()
                 )
             }
@@ -1502,13 +1742,18 @@ impl EngawaApp {
             return Ok(());
         }
         let base_dir = self.fileset_base_dir(pid);
+        let scope_label = self.whole_fileset_scope(pid).describe();
         let title = match op {
-            FileSetOp::Union => "Union with path(s) or .fset file:",
-            FileSetOp::Intersect => "Intersect with path(s) or .fset file:",
-            FileSetOp::Exclude => "Exclude path(s) or .fset file:",
+            FileSetOp::Union => {
+                format!("Union {scope_label} with path(s) or .fset file:")
+            }
+            FileSetOp::Intersect => {
+                format!("Intersect {scope_label} with path(s) or .fset file:")
+            }
+            FileSetOp::Exclude => format!("Exclude path(s) or .fset file from {scope_label}:"),
         };
         self.open_prompt(
-            title,
+            &title,
             "",
             PromptPurpose::FileSetCombine {
                 panel: pid,
@@ -1555,37 +1800,6 @@ impl EngawaApp {
             }
         }
         Ok(paths)
-    }
-
-    fn selected_action_paths(&self, context: &InvocationContext) -> Result<Vec<PathBuf>, String> {
-        if let Some(pid) = self.fileset_panel_for_action(context) {
-            let paths = self
-                .workspace
-                .panel(pid)
-                .and_then(|panel| match &panel.content {
-                    PanelContent::FileSet(file_set) => Some(file_set.selected_paths()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if paths.is_empty() {
-                return Err("file set is empty".into());
-            }
-            return Ok(paths);
-        }
-        let pid = self.directory_context_panel(context)?;
-        let paths = self
-            .workspace
-            .panel(pid)
-            .and_then(|panel| match &panel.content {
-                PanelContent::Directory(dir) => Some(dir.selected_paths()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        if paths.is_empty() {
-            Err("no item selected".into())
-        } else {
-            Ok(paths)
-        }
     }
 
     fn tasks_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
@@ -1865,53 +2079,50 @@ impl EngawaApp {
                 }
             }
             "open" => {
-                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
-                    let path = self
-                        .workspace
-                        .panel(fs_pid)
-                        .and_then(|panel| match &panel.content {
-                            PanelContent::FileSet(file_set) => file_set.selected_path().cloned(),
-                            _ => None,
-                        })
-                        .ok_or_else(|| "no file selected".to_string())?;
-                    let column = self.workspace.panel_column(fs_pid);
-                    self.open_path(&path, column, Some(fs_pid))?;
+                let scope = self.resolve_file_scope(context)?;
+                if scope.paths.len() == 1 {
+                    let path = scope.paths[0].clone();
+                    if scope.source == FileScopeSource::Directory {
+                        let cursor_matches = self
+                            .workspace
+                            .panel(scope.panel)
+                            .and_then(|panel| match &panel.content {
+                                PanelContent::Directory(dir) => dir.cursor_path(),
+                                _ => None,
+                            })
+                            .is_some_and(|cursor| cursor == path);
+                        if cursor_matches {
+                            self.open_directory_cursor(scope.panel)?;
+                            return Ok(());
+                        }
+                    }
+                    let column = self.workspace.panel_column(scope.panel);
+                    self.open_path(&path, column, Some(scope.panel))?;
                 } else {
-                    let pid = self.directory_context_panel(context)?;
-                    self.open_directory_cursor(pid)?;
+                    let column = self
+                        .workspace
+                        .panel_column(scope.panel)
+                        .or(self.workspace.active_column)
+                        .ok_or_else(|| "no target column".to_string())?;
+                    self.open_paths_in_column(column, scope.paths.clone());
+                    self.set_status(format!("Opened {} item(s) ({})", scope.paths.len(), scope.describe()));
                 }
             }
             "cp" | "mv" => {
                 let move_op = name == "mv";
-                let fileset_pid = self.fileset_panel_for_action(context);
-                let (sources, base, prompt_pid) = if let Some(pid) = fileset_pid {
-                    let sources = self.fileset_paths(pid);
-                    if sources.is_empty() {
-                        return Err("file set is empty".into());
-                    }
-                    (sources, self.fileset_base_dir(pid), pid)
-                } else {
-                    let pid = self.directory_context_panel(context)?;
-                    let (sources, base) = match self.workspace.panel(pid).map(|p| &p.content) {
-                        Some(PanelContent::Directory(dir)) => {
-                            (dir.selected_paths(), dir.path.clone())
-                        }
-                        _ => return Err("not a directory panel".into()),
-                    };
-                    if sources.is_empty() {
-                        return Err("no file selected".into());
-                    }
-                    (sources, base, pid)
-                };
+                let scope = self.resolve_file_scope(context)?;
+                let sources = scope.paths.clone();
+                let base = self.scope_base_dir(&scope);
                 let initial = self
                     .workspace
-                    .other_directory_path(prompt_pid)
+                    .other_directory_path(scope.panel)
                     .unwrap_or_else(|| base.clone());
                 let initial = initial.display().to_string();
+                let scope_label = scope.describe();
                 let title = if move_op {
-                    format!("Move {} item(s) to:", sources.len())
+                    format!("Move {scope_label} to:")
                 } else {
-                    format!("Copy {} item(s) to:", sources.len())
+                    format!("Copy {scope_label} to:")
                 };
                 self.open_prompt(
                     &title,
@@ -1920,87 +2131,34 @@ impl EngawaApp {
                         sources,
                         move_op,
                         base_dir: base,
+                        scope_label,
                     },
                 );
             }
             "rm" => {
-                let fileset_pid = self.fileset_panel_for_action(context);
-                let paths = if let Some(pid) = fileset_pid {
-                    self.fileset_paths(pid)
-                } else {
-                    let pid = self.directory_context_panel(context)?;
-                    self.workspace
-                        .panel(pid)
-                        .and_then(|p| match &p.content {
-                            PanelContent::Directory(d) => Some(d.selected_paths()),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                };
-                if paths.is_empty() {
-                    return Err(if fileset_pid.is_some() {
-                        "file set is empty"
-                    } else {
-                        "no file selected"
-                    }
-                    .into());
-                }
+                let scope = self.resolve_file_scope(context)?;
+                let scope_label = scope.describe();
+                let paths = scope.paths;
                 let (title, verb) = if cfg!(windows) {
-                    ("Confirm move to Recycle Bin", "Recycle")
+                    (
+                        format!("Move {} item(s) to Recycle Bin", paths.len()),
+                        "Recycle",
+                    )
                 } else {
-                    ("Confirm delete", "Delete")
+                    (format!("Delete {} item(s)", paths.len()), "Delete")
                 };
-                let message = format!(
-                    "{verb} {} item(s)?\n{}",
-                    paths.len(),
-                    paths
-                        .iter()
-                        .take(3)
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
+                let header = format!("{verb} {} item(s) ({scope_label})", paths.len());
+                let message = confirm_target_message(&[header], &paths);
                 self.modal = Some(Modal::Confirm {
-                    title: title.into(),
+                    title,
                     message,
                     purpose: ConfirmPurpose::Delete { paths },
                     allow_skip: false,
                 });
             }
             "ren" => {
-                if let Some(fs_pid) = self.fileset_panel_for_action(context) {
-                    let paths = self.fileset_paths(fs_pid);
-                    if paths.is_empty() {
-                        return Err("file set is empty".into());
-                    }
-                    self.open_prompt(
-                        "Batch rename ({n} index, {name}, {ext}, {old}):",
-                        "{name}_{n}{ext}",
-                        PromptPurpose::BatchRename { paths },
-                    );
-                } else {
-                    let pid = self.directory_context_panel(context)?;
-                    let (path, dir_path) = match self.workspace.panel(pid).map(|p| &p.content) {
-                        Some(PanelContent::Directory(dir)) => {
-                            let selected = dir.selection_or_cursor();
-                            if selected.len() != 1 {
-                                return Err("select exactly one item to rename".into());
-                            }
-                            let path = dir.entries.get(selected[0]).map(|e| e.path.clone());
-                            (path, dir.path.clone())
-                        }
-                        _ => return Err("not a directory panel".into()),
-                    };
-                    let Some(path) = path else {
-                        return Err("no item selected".into());
-                    };
-                    let _ = dir_path;
-                    let initial = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    self.open_prompt("Rename to:", &initial, PromptPurpose::Rename { path });
-                }
+                let scope = self.resolve_file_scope(context)?;
+                self.open_rename_prompt_for_scope(&scope);
             }
             "mkdir" => {
                 let pid = self.directory_context_panel(context)?;
@@ -2140,37 +2298,31 @@ impl EngawaApp {
                         None
                     },
                 );
-                let (paths, source) = if let Some(pid) = pid {
-                    match self.workspace.panel(pid).map(|panel| &panel.content) {
-                        Some(PanelContent::Directory(dir)) => {
-                            (dir.selected_paths(), "directory selection")
-                        }
-                        Some(PanelContent::FileSet(file_set)) => {
-                            (file_set.selected_paths(), "file set selection")
-                        }
-                        Some(PanelContent::Search(search)) => {
-                            (search.selected_paths(), "search results")
-                        }
-                        _ => {
-                            return Err(
-                                "collect requires a directory, file set, or search panel".into()
-                            );
-                        }
-                    }
-                } else {
+                let Some(pid) = pid else {
                     return Err("collect requires a directory, file set, or search panel".into());
                 };
-                if paths.is_empty() {
-                    return Err("no files selected to collect".into());
-                }
-                let count = paths.len();
-                self.create_file_set_from_paths(context, paths);
+                let scope = self
+                    .resolve_file_scope_for_panel(pid)
+                    .map_err(|_| "collect requires a directory, file set, or search panel".to_string())?;
+                let count = scope.paths.len();
+                let source = scope.describe();
+                self.create_file_set_from_paths(context, scope.paths);
                 self.set_status(format!(
                     "Collected {count} file(s) from {source} into File Set"
                 ));
             }
             "remove" => {
                 let pid = self.fileset_context_panel(context)?;
+                let (selected_before, before_len) = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::FileSet(file_set) => {
+                            Some((file_set.selected_count(), file_set.len()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((0, 0));
                 let removed = self
                     .workspace
                     .panel_mut(pid)
@@ -2184,14 +2336,20 @@ impl EngawaApp {
                 if removed.is_empty() {
                     return Err("file set is empty".into());
                 }
+                let remaining = before_len.saturating_sub(removed.len());
+                let kind = if selected_before > 0 {
+                    "selected"
+                } else {
+                    "cursor"
+                };
                 if removed.len() == 1 {
                     self.set_status(format!(
-                        "Removed from File Set: {}",
+                        "Removed {kind} entry from File Set: {} ({remaining} left)",
                         removed[0].display()
                     ));
                 } else {
                     self.set_status(format!(
-                        "Removed {} entries from File Set",
+                        "Removed {} {kind} entries from File Set ({remaining} left)",
                         removed.len()
                     ));
                 }
@@ -2255,19 +2413,23 @@ impl EngawaApp {
                         None
                     },
                 );
-                let paths = source_pid
-                    .and_then(|pid| self.workspace.panel(pid))
-                    .map(|panel| match &panel.content {
-                        PanelContent::Directory(dir) => dir.selected_paths(),
-                        PanelContent::Search(search) => search.results.clone(),
-                        PanelContent::FileSet(file_set) => file_set.paths.clone(),
-                        _ => Vec::new(),
-                    })
-                    .unwrap_or_default();
+                let mut source_label = None;
+                let mut paths = Vec::new();
+                if let Some(pid) = source_pid
+                    && let Ok(scope) = self.resolve_file_scope_for_panel(pid)
+                {
+                    source_label = Some(scope.describe());
+                    paths = scope.paths;
+                }
                 let count = paths.len();
                 let id = self.create_file_set_from_paths(context, paths);
                 self.workspace.focus_panel = Some(id);
-                self.set_status(format!("Opened file set with {count} file(s)"));
+                self.set_status(match source_label {
+                    Some(label) => {
+                        format!("Opened file set with {count} file(s) from {label}")
+                    }
+                    None => "Opened empty file set".into(),
+                });
             }
             "close" => {
                 let pid = if let Some(pid) = Self::context_panel_id(context) {
@@ -2561,10 +2723,11 @@ impl EngawaApp {
                 ));
             }
             "sysopen" => {
-                let paths = self.selected_action_paths(context)?;
+                let scope = self.resolve_file_scope(context)?;
+                let scope_label = scope.describe();
                 let mut opened = 0usize;
                 let mut first_error = None;
-                for path in &paths {
+                for path in &scope.paths {
                     match crate::fs_ops::open_with_system(path) {
                         Ok(()) => opened += 1,
                         Err(err) => {
@@ -2578,28 +2741,38 @@ impl EngawaApp {
                     return Err(err);
                 }
                 self.set_status(format!(
-                    "Opened {opened} item(s) with the system application"
+                    "Opened {opened} item(s) with the system application ({scope_label})"
                 ));
             }
             "reveal" => {
-                let paths = self.selected_action_paths(context)?;
-                let path = paths
-                    .first()
-                    .ok_or_else(|| "no item selected".to_string())?;
+                let scope = self.resolve_file_scope(context)?;
+                if scope.paths.len() != 1 {
+                    return Err(format!(
+                        "reveal requires exactly 1 item ({}); select one item first",
+                        scope.describe()
+                    ));
+                }
+                let path = &scope.paths[0];
                 crate::fs_ops::reveal_in_file_manager(path)?;
-                self.set_status(format!("Revealed in file manager: {}", path.display()));
+                self.set_status(format!(
+                    "Revealed {} in file manager ({})",
+                    path.display(),
+                    scope.describe()
+                ));
             }
             "copypath" => {
-                let paths = self.selected_action_paths(context)?;
-                let text = paths
+                let scope = self.resolve_file_scope(context)?;
+                let text = scope
+                    .paths
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>()
                     .join("\n");
+                let count = scope.paths.len();
                 self.pending_clipboard = Some(text);
                 self.set_status(format!(
-                    "Copied {} path(s) to the system clipboard",
-                    paths.len()
+                    "Copied {count} path(s) to the system clipboard ({})",
+                    scope.describe()
                 ));
             }
             "filter" => {
@@ -2661,25 +2834,25 @@ impl EngawaApp {
             }
             "clear" => {
                 let pid = Self::context_panel_id(context).or(self.workspace.focus_panel);
-                let mut message = "Cleared";
+                let mut message = String::from("Cleared");
                 if let Some(pid) = pid
                     && let Some(panel) = self.workspace.panel_mut(pid)
                 {
                     match &mut panel.content {
                         PanelContent::Directory(dir) => {
                             dir.clear_filter();
-                            message = "Filter cleared";
+                            message = "Filter cleared".into();
                         }
                         PanelContent::Repl(repl) => {
                             repl.clear_output();
-                            message = "REPL output cleared";
+                            message = "REPL output cleared".into();
                         }
                         PanelContent::Tasks(_) => {
                             let n = self.tasks.clear_finished();
                             message = if n == 0 {
-                                "No finished tasks to clear"
+                                "No finished tasks to clear".into()
                             } else {
-                                "Finished tasks cleared"
+                                "Finished tasks cleared".into()
                             };
                         }
                         PanelContent::Search(search) => {
@@ -2696,23 +2869,30 @@ impl EngawaApp {
                             search.error = None;
                             search.mode = SearchMode::Name;
                             search.pattern.clear();
+                            search.cursor = None;
+                            search.selected.clear();
                             search.rebuild();
-                            message = "Search results cleared";
+                            message = "Search results cleared".into();
                         }
                         PanelContent::FileSet(file_set) => {
+                            let count = file_set.len();
                             file_set.clear();
-                            message = "File set cleared";
+                            message = if count == 0 {
+                                "File set already empty".into()
+                            } else {
+                                format!("Cleared entire File Set ({count} file(s))")
+                            };
                         }
                         PanelContent::Help(help) => {
                             help.clear_filter();
-                            message = "Help filter cleared";
+                            message = "Help filter cleared".into();
                         }
                         PanelContent::Terminal(terminal) => {
                             terminal.clear();
-                            message = "Terminal cleared";
+                            message = "Terminal cleared".into();
                         }
                         PanelContent::Places(_) => {
-                            message = "Places are updated automatically";
+                            message = "Places are updated automatically".into();
                         }
                         PanelContent::Editor(_) | PanelContent::Output(_) => {
                             return Err("clear is not available in this panel".into());
@@ -2730,79 +2910,42 @@ impl EngawaApp {
                 }
             }
             "bren" => {
-                let paths = if let Some(pid) = self.fileset_panel_for_action(context) {
-                    self.fileset_paths(pid)
-                } else {
-                    let pid = self.directory_context_panel(context)?;
-                    self.workspace
-                        .panel(pid)
-                        .and_then(|p| match &p.content {
-                            PanelContent::Directory(d) => Some(d.selected_paths()),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                };
-                if paths.is_empty() {
-                    return Err("no files selected".into());
-                }
-                self.open_prompt(
-                    "Batch rename ({n} index, {name}, {ext}, {old}):",
-                    "{name}_{n}{ext}",
-                    PromptPurpose::BatchRename { paths },
-                );
+                let scope = self.resolve_file_scope(context)?;
+                self.open_batch_rename_prompt(&scope);
             }
             "hash" => {
-                let fileset_pid = self.fileset_panel_for_action(context);
-                let paths = if let Some(pid) = fileset_pid {
-                    self.fileset_paths(pid)
-                } else {
-                    let pid = self.directory_context_panel(context)?;
-                    self.workspace
-                        .panel(pid)
-                        .and_then(|p| match &p.content {
-                            PanelContent::Directory(d) => Some(d.selected_paths()),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                };
-                if paths.is_empty() {
-                    return Err(if fileset_pid.is_some() {
-                        "file set is empty"
-                    } else {
-                        "no files selected"
-                    }
-                    .into());
-                }
+                let scope = self.resolve_file_scope(context)?;
                 let mut started = 0;
-                for path in paths {
+                for path in scope.paths.iter().cloned() {
                     match self.tasks.spawn_hash(path) {
                         Ok(_) => started += 1,
                         Err(err) => self.set_error(err),
                     }
                 }
                 if started > 0 {
-                    self.set_status(format!("Started {started} hash task(s)"));
+                    self.set_status(format!(
+                        "Started {started} hash task(s) for {}",
+                        scope.describe()
+                    ));
                     self.workspace.update_task_panels(&self.tasks.snapshot());
                 }
             }
             "cmp" => {
-                let pid = self.directory_context_panel(context)?;
-                let paths = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|p| match &p.content {
-                        PanelContent::Directory(d) => Some(d.selected_paths()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                if paths.len() != 2 {
-                    return Err("select exactly two files to compare".into());
+                let scope = self.resolve_file_scope(context)?;
+                if scope.paths.len() != 2 {
+                    return Err(format!(
+                        "select exactly two files to compare ({})",
+                        scope.describe()
+                    ));
                 }
                 let id = self
                     .tasks
-                    .spawn_compare(paths[0].clone(), paths[1].clone())?;
+                    .spawn_compare(scope.paths[0].clone(), scope.paths[1].clone())?;
                 self.workspace.update_task_panels(&self.tasks.snapshot());
-                self.set_status(format!("Started compare task #{id}"));
+                self.set_status(format!(
+                    "Started compare task #{id} for {}",
+                    scope.describe()
+                ));
             }
             "paste" => {
                 let pid = self.directory_context_panel(context)?;
@@ -3291,9 +3434,10 @@ impl EngawaApp {
                 sources,
                 move_op,
                 base_dir,
+                scope_label,
             } => {
                 let target = resolve_path(&value, Some(&base_dir));
-                self.finish_copy_prompt(sources, target, move_op);
+                self.finish_copy_prompt_scoped(sources, target, move_op, &scope_label);
                 Ok(())
             }
             PromptPurpose::Rename { path } => {
@@ -3476,10 +3620,15 @@ impl EngawaApp {
             PromptPurpose::AddToFileSet { panel, base_dir } => (|| -> Result<(), String> {
                 let paths = self.load_fileset_operand_paths(&value, &base_dir)?;
                 let added = self.add_paths_to_file_set(panel, paths)?;
+                let total = self.fileset_paths(panel).len();
                 if added == 0 {
-                    self.set_status("File set already contains those paths");
+                    self.set_status(format!(
+                        "File set already contains those paths ({total} file(s) total)"
+                    ));
                 } else {
-                    self.set_status(format!("Added {added} path(s) to file set"));
+                    self.set_status(format!(
+                        "Added {added} path(s) to File Set ({total} file(s) total)"
+                    ));
                 }
                 Ok(())
             })(),
@@ -3506,7 +3655,7 @@ impl EngawaApp {
                 std::fs::write(&target, content)
                     .map_err(|err| format!("write {}: {err}", target.display()))?;
                 self.set_status(format!(
-                    "Exported {} path(s) to {}",
+                    "Exported entire File Set ({} file(s)) to {}",
                     paths.len(),
                     target.display()
                 ));
@@ -3571,25 +3720,58 @@ impl EngawaApp {
         }
     }
 
+    #[cfg(test)]
     fn finish_copy_prompt(&mut self, sources: Vec<PathBuf>, target: PathBuf, move_op: bool) {
+        let scope_label = format!("{} selected item(s)", sources.len());
+        self.finish_copy_prompt_scoped(sources, target, move_op, &scope_label);
+    }
+
+    fn finish_copy_prompt_scoped(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+        move_op: bool,
+        scope_label: &str,
+    ) {
+        if !self.check_transfer_destination(&sources, &target) {
+            return;
+        }
+        if move_op {
+            let header = format!("Move {} item(s) ({scope_label})", sources.len());
+            let target_line = format!("To: {}", target.display());
+            let message = confirm_target_message(&[header, target_line], &sources);
+            self.modal = Some(Modal::Confirm {
+                title: format!("Confirm move of {} item(s)", sources.len()),
+                message,
+                purpose: ConfirmPurpose::ConfirmMove { sources, target },
+                allow_skip: false,
+            });
+            return;
+        }
         self.request_transfer(sources, target, move_op);
     }
 
-    fn request_transfer(&mut self, sources: Vec<PathBuf>, target: PathBuf, move_op: bool) {
+    fn check_transfer_destination(&mut self, sources: &[PathBuf], target: &Path) -> bool {
         let target_is_dir = target.is_dir();
         if sources.len() > 1 && !target_is_dir {
             self.set_error("destination must be an existing directory for multiple items");
-            return;
+            return false;
         }
         if target_is_dir
             && !sources.is_empty()
-            && sources
-                .iter()
-                .all(|src| src.parent() == Some(target.as_path()))
+            && sources.iter().all(|src| src.parent() == Some(target))
         {
             self.set_status(format!("Items are already in {}", target.display()));
+            return false;
+        }
+        true
+    }
+
+    fn request_transfer(&mut self, sources: Vec<PathBuf>, target: PathBuf, move_op: bool) {
+        if !self.check_transfer_destination(&sources, &target) {
             return;
         }
+        let target_is_dir = target.is_dir();
         let conflict_indices: Vec<usize> = sources
             .iter()
             .enumerate()
@@ -3622,6 +3804,7 @@ impl EngawaApp {
         let ConfirmPurpose::ResolveConflict {
             sources,
             target,
+            move_op,
             conflict_indices,
             current,
             ..
@@ -3640,11 +3823,14 @@ impl EngawaApp {
         } else {
             target.clone()
         };
+        let op = if *move_op { "Move" } else { "Copy" };
         self.modal = Some(Modal::Confirm {
             title: format!("File conflict {}/{}", current + 1, conflict_indices.len()),
             message: format!(
-                "{} already exists.\nOverwrite this file, skip it, or cancel?",
-                dest.display()
+                "{}\n{op} source: {}\n{op} {} item(s) total — overwrite this file, skip it, or cancel?",
+                dest.display(),
+                source.display(),
+                sources.len()
             ),
             purpose,
             allow_skip: true,
@@ -3865,6 +4051,9 @@ impl EngawaApp {
             return;
         };
         match purpose {
+            ConfirmPurpose::ConfirmMove { sources, target } => {
+                self.request_transfer(sources, target, true);
+            }
             ConfirmPurpose::Delete { paths } => {
                 let mut started = 0;
                 for path in paths {
@@ -5137,18 +5326,12 @@ impl EngawaApp {
                     _ => {}
                 },
                 PanelContent::Search(search) => match key.key {
-                    Key::Up => {
-                        search.buffer.scroll_by(-3);
-                    }
-                    Key::Down => {
-                        search.buffer.scroll_by(3);
-                    }
-                    Key::PageUp => {
-                        search.buffer.scroll_by(-(content_height as i32));
-                    }
-                    Key::PageDown => {
-                        search.buffer.scroll_by(content_height as i32);
-                    }
+                    Key::Up => search.move_cursor(-1),
+                    Key::Down => search.move_cursor(1),
+                    Key::PageUp => search.move_cursor(-(content_height as i32)),
+                    Key::PageDown => search.move_cursor(content_height as i32),
+                    Key::Home => search.move_cursor(i32::MIN),
+                    Key::End => search.move_cursor(i32::MAX),
                     _ => {}
                 },
                 PanelContent::FileSet(file_set) => match key.key {
@@ -7008,7 +7191,13 @@ impl EngawaApp {
                     if left_button {
                         match search.buffer.hotspot_at(m.x, m.y) {
                             Some(HotspotAction::SearchResult(path)) => {
-                                search_open = Some(path);
+                                let path = PathBuf::from(path);
+                                if m.ctrl || m.shift {
+                                    search.click_path(&path, m.ctrl, m.shift);
+                                } else {
+                                    search.click_path(&path, false, false);
+                                    search_open = Some(path.display().to_string());
+                                }
                             }
                             Some(HotspotAction::IpcRegion { command }) => {
                                 ipc_region = Some(command);
@@ -7902,7 +8091,9 @@ impl EngawaApp {
                     *allow_skip,
                     matches!(
                         purpose,
-                        ConfirmPurpose::Delete { .. } | ConfirmPurpose::ResolveConflict { .. }
+                        ConfirmPurpose::Delete { .. }
+                            | ConfirmPurpose::ConfirmMove { .. }
+                            | ConfirmPurpose::ResolveConflict { .. }
                     ),
                 ),
                 _ => return,
@@ -7971,6 +8162,35 @@ impl EngawaApp {
             );
         }
     }
+}
+
+fn confirm_target_message(header_lines: &[String], paths: &[PathBuf]) -> String {
+    // Confirmation modals render at most four message rows.
+    const MAX_LINES: usize = 4;
+    let mut lines: Vec<String> = header_lines.iter().take(MAX_LINES).cloned().collect();
+    let slots = MAX_LINES.saturating_sub(lines.len());
+    if paths.is_empty() {
+        return lines.join("\n");
+    }
+    if slots == 0 {
+        if let Some(last) = lines.last_mut() {
+            last.push_str(&format!(" · {} item(s)", paths.len()));
+        }
+    } else if paths.len() <= slots {
+        lines.extend(paths.iter().map(|path| path.display().to_string()));
+    } else if slots >= 2 {
+        for path in paths.iter().take(slots - 1) {
+            lines.push(path.display().to_string());
+        }
+        lines.push(format!("… and {} more", paths.len() - (slots - 1)));
+    } else {
+        lines.push(format!(
+            "{} … and {} more",
+            paths[0].display(),
+            paths.len() - 1
+        ));
+    }
+    lines.join("\n")
 }
 
 fn fit_line(text: &str, width: usize) -> String {
@@ -9808,21 +10028,33 @@ mod tests {
             _ => panic!("expected file set panel"),
         }
 
-        // Search results convert into a new file set.
+        // Search results convert into a new file set: without an explicit
+        // selection only the cursor result is used; `all` widens the scope.
         let search = app.workspace.add_search_panel(Some(right), base.clone());
         if let Some(panel) = app.workspace.panel_mut(search)
             && let PanelContent::Search(search) = &mut panel.content
         {
             search.results = vec![file_a.clone(), file_b.clone()];
+            search.done = true;
+            search.rebuild();
         }
         let search_ctx = app.workspace.context_for_panel(search).unwrap();
         app.execute_action("fset", &search_ctx).unwrap();
         let from_search = app.workspace.focus_panel.unwrap();
         match &app.workspace.panel(from_search).unwrap().content {
             PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![file_a.clone()]);
+            }
+            _ => panic!("expected file set from search cursor"),
+        }
+        app.execute_action("all", &search_ctx).unwrap();
+        app.execute_action("fset", &search_ctx).unwrap();
+        let from_search = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(from_search).unwrap().content {
+            PanelContent::FileSet(set) => {
                 assert_eq!(set.paths, vec![file_a.clone(), file_b.clone()]);
             }
-            _ => panic!("expected file set from search results"),
+            _ => panic!("expected file set from selected search results"),
         }
 
         // The directory panel's current selection also converts to a set.
@@ -9890,7 +10122,9 @@ mod tests {
             _ => panic!("expected imported file set"),
         }
 
-        // Batch rename renames the files and remaps the set paths.
+        // Explicitly selecting the whole set makes `ren` batch-rename every
+        // member and remap the set paths.
+        app.execute_action("all", &context).unwrap();
         app.execute_action("ren", &context).unwrap();
         if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
             input.set_text("{name}_{n}{ext}");
@@ -9912,7 +10146,7 @@ mod tests {
     }
 
     #[test]
-    fn file_set_whole_set_commands_target_all_paths() {
+    fn file_operations_follow_unified_selection_and_cursor_scope() {
         let base = temp_base("fileset-commands");
         let alpha = base.join("alpha.txt");
         let beta = base.join("beta.txt");
@@ -9926,21 +10160,89 @@ mod tests {
         app.workspace.focus_panel = Some(file_set);
         let context = app.workspace.context_for_panel(file_set).unwrap();
 
+        // No explicit selection: the File Set cursor is the only target.
         app.execute_action("cp", &context).unwrap();
         match app.modal.take() {
             Some(Modal::Prompt {
+                title,
                 purpose:
                     PromptPurpose::CopyTo {
-                        sources, move_op, ..
+                        sources,
+                        move_op,
+                        scope_label,
+                        ..
                     },
                 ..
             }) => {
-                assert_eq!(sources, vec![alpha.clone(), beta.clone()]);
+                assert_eq!(sources, vec![alpha.clone()]);
                 assert!(!move_op);
+                assert!(scope_label.contains("1 cursor item in File Set"));
+                assert!(title.contains("1 cursor item in File Set"), "{title}");
             }
             _ => panic!("copy prompt missing"),
         }
 
+        app.execute_action("mv", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                title,
+                purpose:
+                    PromptPurpose::CopyTo {
+                        sources,
+                        move_op,
+                        scope_label,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(sources, vec![alpha.clone()]);
+                assert!(move_op);
+                assert!(scope_label.contains("1 cursor item in File Set"));
+                assert!(title.contains("1 cursor item in File Set"), "{title}");
+            }
+            _ => panic!("move prompt missing"),
+        }
+
+        app.execute_action("rm", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                title,
+                message,
+                purpose: ConfirmPurpose::Delete { paths },
+                ..
+            }) => {
+                assert_eq!(paths, vec![alpha.clone()]);
+                assert!(title.contains("1 item(s)"), "{title}");
+                assert!(message.contains("1 cursor item in File Set"), "{message}");
+                assert!(message.contains(&alpha.display().to_string()));
+                assert!(!message.contains(&beta.display().to_string()));
+            }
+            _ => panic!("delete confirmation missing"),
+        }
+
+        app.execute_action("hash", &context).unwrap();
+        assert_eq!(app.tasks.snapshot().len(), 1);
+
+        // An explicit selection widens the scope to the selected items only.
+        app.execute_action("all", &context).unwrap();
+        app.execute_action("cp", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                title,
+                purpose:
+                    PromptPurpose::CopyTo {
+                        sources,
+                        scope_label,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(sources, vec![alpha.clone(), beta.clone()]);
+                assert!(scope_label.contains("2 selected item(s) in File Set"));
+                assert!(title.contains("2 selected item(s) in File Set"));
+            }
+            _ => panic!("copy prompt missing"),
+        }
         app.execute_action("mv", &context).unwrap();
         match app.modal.take() {
             Some(Modal::Prompt {
@@ -9955,19 +10257,24 @@ mod tests {
             }
             _ => panic!("move prompt missing"),
         }
-
         app.execute_action("rm", &context).unwrap();
         match app.modal.take() {
             Some(Modal::Confirm {
+                message,
                 purpose: ConfirmPurpose::Delete { paths },
                 ..
-            }) => assert_eq!(paths, vec![alpha.clone(), beta.clone()]),
+            }) => {
+                assert_eq!(paths, vec![alpha.clone(), beta.clone()]);
+                assert!(message.contains("2 selected item(s) in File Set"));
+                assert!(message.contains(&alpha.display().to_string()));
+                assert!(message.contains(&beta.display().to_string()));
+            }
             _ => panic!("delete confirmation missing"),
         }
-
         app.execute_action("hash", &context).unwrap();
-        assert_eq!(app.tasks.snapshot().len(), 2);
+        assert_eq!(app.tasks.snapshot().len(), 3);
         app.execute_action("clear", &context).unwrap();
+        assert!(app.status.contains("Cleared entire File Set (2 file(s))"));
         match &app.workspace.panel(file_set).unwrap().content {
             PanelContent::FileSet(set) => assert!(set.is_empty()),
             _ => panic!("expected file set"),
@@ -11305,6 +11612,403 @@ mod tests {
         app.execute_action("colleft", &InvocationContext::Column { column: first.0 })
             .unwrap();
         assert_eq!(app.workspace.columns[0].id, first);
+    }
+
+    #[test]
+    fn move_confirmation_lists_scope_count_sources_and_destination() {
+        let base = temp_base("move-confirm");
+        let source_dir = base.join("src");
+        let dest_dir = base.join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let first = source_dir.join("one.txt");
+        let second = source_dir.join("two.txt");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let source_panel = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        app.workspace
+            .add_directory_panel(Some(right), dest_dir.clone());
+        app.workspace.focus_panel = Some(source_panel);
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(source_panel)
+            .map(|panel| &mut panel.content)
+        {
+            let one = dir
+                .entries
+                .iter()
+                .position(|e| e.name == "one.txt")
+                .unwrap();
+            let two = dir
+                .entries
+                .iter()
+                .position(|e| e.name == "two.txt")
+                .unwrap();
+            dir.click_row(one, false, false);
+            dir.click_row(two, true, false);
+        }
+        let context = app.workspace.context_for_panel(source_panel).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.execute_action("mv", &context).unwrap();
+        match app.modal.as_ref() {
+            Some(Modal::Prompt {
+                title,
+                purpose:
+                    PromptPurpose::CopyTo {
+                        sources,
+                        move_op,
+                        scope_label,
+                        ..
+                    },
+                ..
+            }) => {
+                assert!(move_op);
+                assert_eq!(sources.len(), 2);
+                assert_eq!(scope_label, "2 selected item(s) in Directory");
+                assert!(
+                    title.contains("Move 2 selected item(s) in Directory"),
+                    "{title}"
+                );
+            }
+            _ => panic!("move prompt missing"),
+        }
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(dest_dir.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        match app.modal.as_ref() {
+            Some(Modal::Confirm {
+                title,
+                message,
+                purpose: ConfirmPurpose::ConfirmMove { sources, target },
+                allow_skip,
+            }) => {
+                assert!(!allow_skip);
+                assert_eq!(sources.len(), 2);
+                assert!(sources.contains(&first) && sources.contains(&second));
+                assert_eq!(target, &dest_dir);
+                assert!(title.contains("Confirm move of 2 item(s)"), "{title}");
+                assert!(
+                    message.contains("2 selected item(s) in Directory"),
+                    "{message}"
+                );
+                assert!(message.contains(&dest_dir.display().to_string()));
+                assert!(message.contains(&first.display().to_string()));
+                assert!(message.contains(&second.display().to_string()));
+            }
+            _ => panic!("expected move confirmation"),
+        }
+        // Cancelling the confirmation moves nothing.
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.modal.is_none());
+        assert!(first.exists() && second.exists());
+
+        // Confirming performs the move for exactly the listed files.
+        app.execute_action("mv", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(dest_dir.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        let mut screen = Buffer::new(100, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let (mrect, _, _) = modal_confirm_rects(100, 30);
+        let title: String = (mrect.x..mrect.right())
+            .map(|x| screen.cell(x, mrect.y + 1).ch)
+            .collect();
+        assert!(title.contains("DANGER"), "{title:?}");
+        assert!(title.contains("Confirm move"), "{title:?}");
+        // Re-open the confirmation cleanly before submitting it.
+        app.modal = None;
+        app.execute_action("mv", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(dest_dir.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        app.submit_confirm(&mut ctx, false);
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 2, "one move task per source file");
+        for task in &tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done);
+        }
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(std::fs::read(dest_dir.join("one.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dest_dir.join("two.txt")).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn search_file_scope_uses_cursor_then_explicit_selection() {
+        let base = temp_base("search-scope");
+        let first = base.join("first.txt");
+        let second = base.join("second.txt");
+        std::fs::write(&first, b"1").unwrap();
+        std::fs::write(&second, b"2").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(PanelContent::Search(search)) = app
+            .workspace
+            .panel_mut(search)
+            .map(|panel| &mut panel.content)
+        {
+            search.results = vec![first.clone(), second.clone()];
+            search.done = true;
+            search.rebuild();
+            assert_eq!(search.cursor_path(), Some(first.clone()));
+            assert_eq!(search.selected_paths(), vec![first.clone()]);
+        }
+        app.workspace.focus_panel = Some(search);
+        let context = app.workspace.context_for_panel(search).unwrap();
+
+        // No selection: `rm` targets only the cursor result, never all results.
+        app.execute_action("rm", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                title,
+                message,
+                purpose: ConfirmPurpose::Delete { paths },
+                ..
+            }) => {
+                assert_eq!(paths, vec![first.clone()]);
+                assert!(title.contains("1 item(s)"), "{title}");
+                assert!(message.contains("1 cursor item in Search"), "{message}");
+                assert!(message.contains(&first.display().to_string()));
+                assert!(!message.contains("second.txt"), "{message}");
+            }
+            _ => panic!("expected search cursor delete confirmation"),
+        }
+
+        // `collect` also uses the cursor result when nothing is selected.
+        app.execute_action("collect", &context).unwrap();
+        let collected = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(collected).unwrap().content {
+            PanelContent::FileSet(set) => assert_eq!(set.paths, vec![first.clone()]),
+            _ => panic!("expected file set"),
+        }
+
+        // Explicitly selecting all results widens operations to that selection.
+        app.execute_action("all", &context).unwrap();
+        app.execute_action("rm", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                message,
+                purpose: ConfirmPurpose::Delete { paths },
+                ..
+            }) => {
+                assert_eq!(paths, vec![first.clone(), second.clone()]);
+                assert!(
+                    message.contains("2 selected item(s) in Search"),
+                    "{message}"
+                );
+                assert!(message.contains(&first.display().to_string()));
+                assert!(message.contains(&second.display().to_string()));
+            }
+            _ => panic!("expected search selection delete confirmation"),
+        }
+        app.execute_action("fset", &context).unwrap();
+        let from_selection = app.workspace.focus_panel.unwrap();
+        match &app.workspace.panel(from_selection).unwrap().content {
+            PanelContent::FileSet(set) => {
+                assert_eq!(set.paths, vec![first.clone(), second.clone()]);
+            }
+            _ => panic!("expected file set from search selection"),
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn fileset_rename_follows_cursor_selection_and_batch_scope() {
+        let base = temp_base("fileset-rename-scope");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"a").unwrap();
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app
+            .workspace
+            .add_file_set_panel(None, vec![alpha.clone(), beta.clone()]);
+        app.workspace.focus_panel = Some(file_set);
+        let context = app.workspace.context_for_panel(file_set).unwrap();
+
+        app.execute_action("ren", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                title,
+                purpose: PromptPurpose::Rename { path },
+                ..
+            }) => {
+                assert_eq!(path, alpha);
+                assert!(title.contains("1 cursor item in File Set"), "{title}");
+            }
+            _ => panic!("expected cursor rename prompt"),
+        }
+
+        if let Some(PanelContent::FileSet(set)) = app
+            .workspace
+            .panel_mut(file_set)
+            .map(|panel| &mut panel.content)
+        {
+            set.set_cursor(1);
+        }
+        app.execute_action("ren", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::Rename { path },
+                ..
+            }) => assert_eq!(path, beta),
+            _ => panic!("expected second cursor rename prompt"),
+        }
+
+        app.execute_action("all", &context).unwrap();
+        app.execute_action("ren", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                title,
+                purpose: PromptPurpose::BatchRename { paths },
+                ..
+            }) => {
+                assert_eq!(paths, vec![alpha, beta]);
+                assert!(title.contains("2 selected item(s) in File Set"), "{title}");
+            }
+            _ => panic!("expected batch rename prompt for explicit selection"),
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn whole_fileset_operations_report_scope_and_count() {
+        let base = temp_base("fileset-whole-scope");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"a").unwrap();
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app.workspace.add_file_set_panel(None, vec![alpha, beta]);
+        app.workspace.focus_panel = Some(file_set);
+        let context = app.workspace.context_for_panel(file_set).unwrap();
+
+        app.execute_action("export", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Prompt {
+                title,
+                purpose: PromptPurpose::ExportFileSet { .. },
+                ..
+            }) => assert!(
+                title.contains("entire File Set (2 file(s))"),
+                "export title: {title}"
+            ),
+            _ => panic!("expected export prompt"),
+        }
+        for op in ["union", "intersect", "exclude"] {
+            app.execute_action(op, &context).unwrap();
+            match app.modal.take() {
+                Some(Modal::Prompt {
+                    title,
+                    purpose: PromptPurpose::FileSetCombine { .. },
+                    ..
+                }) => assert!(
+                    title.contains("entire File Set (2 file(s))"),
+                    "{op} title: {title}"
+                ),
+                _ => panic!("expected {op} prompt"),
+            }
+        }
+        app.execute_action("clear", &context).unwrap();
+        assert!(
+            app.status.contains("Cleared entire File Set (2 file(s))"),
+            "{}",
+            app.status
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn confirmation_target_lists_keep_scope_count_and_remainder() {
+        let paths: Vec<PathBuf> = (0..5)
+            .map(|index| PathBuf::from(format!("item-{index}.txt")))
+            .collect();
+        let delete = confirm_target_message(
+            &["Delete 5 item(s) (entire File Set (5 file(s)))".into()],
+            &paths,
+        );
+        let lines: Vec<&str> = delete.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("entire File Set (5 file(s))"));
+        assert_eq!(lines[1], "item-0.txt");
+        assert_eq!(lines[2], "item-1.txt");
+        assert_eq!(lines[3], "… and 3 more");
+
+        let move_message = confirm_target_message(
+            &[
+                "Move 4 item(s) (4 selected item(s) in Directory)".into(),
+                "To: C:\\dest".into(),
+            ],
+            &paths[..4],
+        );
+        let lines: Vec<&str> = move_message.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("4 selected item(s) in Directory"));
+        assert_eq!(lines[1], "To: C:\\dest");
+        assert_eq!(lines[2], "item-0.txt");
+        assert_eq!(lines[3], "… and 3 more");
+    }
+
+    #[test]
+    fn selected_paths_helper_matches_unified_scope() {
+        let base = temp_base("selected-paths-scope");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"a").unwrap();
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app
+            .workspace
+            .add_file_set_panel(None, vec![alpha.clone(), beta.clone()]);
+        app.workspace.focus_panel = Some(file_set);
+        let set_ctx = app.workspace.context_for_panel(file_set).unwrap();
+        assert_eq!(
+            app.paths_for_selection_context(&set_ctx).unwrap(),
+            vec![alpha.clone()]
+        );
+        app.execute_action("all", &set_ctx).unwrap();
+        assert_eq!(
+            app.paths_for_selection_context(&set_ctx).unwrap(),
+            vec![alpha.clone(), beta.clone()]
+        );
+
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(PanelContent::Search(search)) = app
+            .workspace
+            .panel_mut(search)
+            .map(|panel| &mut panel.content)
+        {
+            search.results = vec![alpha.clone(), beta.clone()];
+            search.done = true;
+            search.rebuild();
+        }
+        let search_ctx = app.workspace.context_for_panel(search).unwrap();
+        assert_eq!(
+            app.paths_for_selection_context(&search_ctx).unwrap(),
+            vec![alpha.clone()]
+        );
+        app.execute_action("all", &search_ctx).unwrap();
+        assert_eq!(
+            app.paths_for_selection_context(&search_ctx).unwrap(),
+            vec![alpha, beta]
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 
     fn test_mouse(x: u16, y: u16, kind: MouseKind) -> MouseEvent {
