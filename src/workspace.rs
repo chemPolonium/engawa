@@ -86,7 +86,7 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "up cp mv rm ren bren mkdir touch ls paste view",
+            "directory" => "up cp mv rm ren bren mkdir touch ls paste view close",
             "editor" => "save close",
             "repl" => "stop clear close",
             "tasks" => "clear close",
@@ -896,10 +896,19 @@ impl Workspace {
                         .and_then(|s| s.parse::<u16>().ok())
                         .unwrap_or(20)
                         .max(4);
-                    let command_text = fields
+                    let mut command_text = fields
                         .get(3)
                         .and_then(|s| hex_decode(s))
                         .unwrap_or_default();
+                    if kind == "directory"
+                        && matches!(
+                            command_text.as_str(),
+                            "up cp mv rm ren bren mkdir touch ls paste"
+                                | "up cp mv rm ren bren mkdir touch ls paste view"
+                        )
+                    {
+                        command_text = Panel::default_command_text("directory").to_string();
+                    }
                     let first = fields
                         .get(4)
                         .and_then(|s| hex_decode(s))

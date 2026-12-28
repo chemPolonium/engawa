@@ -124,7 +124,7 @@ cargo run --release
 
 - 全局：`col run hash cmp`
 - 列：`dir edit repl tasks find term colleft colright close`
-- 目录面板：`up cp mv rm ren bren mkdir touch ls paste view`
+- 目录面板：`up cp mv rm ren bren mkdir touch ls paste view close`
 - 编辑器面板：`save close`
 - REPL 面板：`stop clear close`
 - 任务面板：`clear close`
