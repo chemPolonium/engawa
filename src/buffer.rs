@@ -44,6 +44,7 @@ pub enum HotspotAction {
     TaskAction { id: u64, action: TaskHotspot },
     SearchResult(String),
     FileSetEntry(usize),
+    HelpEntry(usize),
     IpcRegion { command: String },
 }
 

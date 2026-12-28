@@ -405,10 +405,15 @@ fn register_builtins(
     action!("find");
     action!("grep");
     action!("fset");
+    action!("collect");
     action!("add");
+    action!("remove");
     action!("export");
     action!("undo");
     action!("log");
+    action!("help");
+    action!("pause");
+    action!("cancel");
     action!("hidden");
     action!("sort");
     action!("view");
@@ -858,10 +863,15 @@ const BUILTIN_NAMES: &[&str] = &[
     "find",
     "grep",
     "fset",
+    "collect",
     "add",
+    "remove",
     "export",
     "undo",
     "log",
+    "help",
+    "pause",
+    "cancel",
     "hidden",
     "sort",
     "view",

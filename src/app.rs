@@ -16,7 +16,7 @@ use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{
-    EditorPanel, SearchMode, SortKey, apply_batch_rename, build_batch_rename_pairs,
+    EditorPanel, HelpPanel, SearchMode, SortKey, apply_batch_rename, build_batch_rename_pairs,
 };
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
@@ -284,6 +284,15 @@ enum PromptPurpose {
         panel: PanelId,
     },
     ContentSearchPattern {
+        panel: PanelId,
+    },
+    SearchFilter {
+        panel: PanelId,
+    },
+    HelpFilter {
+        panel: PanelId,
+    },
+    EditorFind {
         panel: PanelId,
     },
     BatchRename {
@@ -1255,6 +1264,96 @@ impl EngawaApp {
         }
     }
 
+    fn tasks_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(crate::workspace::Panel {
+                    content: PanelContent::Tasks(_),
+                    ..
+                }) => Ok(pid),
+                Some(_) => Err("command requires a tasks panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && matches!(
+                self.workspace.panel(pid),
+                Some(crate::workspace::Panel {
+                    content: PanelContent::Tasks(_),
+                    ..
+                })
+            )
+        {
+            return Ok(pid);
+        }
+        Err("command requires a tasks panel context".into())
+    }
+
+    fn search_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(crate::workspace::Panel {
+                    content: PanelContent::Search(_),
+                    ..
+                }) => Ok(pid),
+                Some(_) => Err("command requires a search panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && matches!(
+                self.workspace.panel(pid),
+                Some(crate::workspace::Panel {
+                    content: PanelContent::Search(_),
+                    ..
+                })
+            )
+        {
+            return Ok(pid);
+        }
+        Err("command requires a search panel context".into())
+    }
+
+    fn find_in_editor(&mut self, panel: PanelId, needle: &str) -> Result<usize, String> {
+        let Some(panel_ref) = self.workspace.panel_mut(panel) else {
+            return Err("editor panel no longer exists".into());
+        };
+        let PanelContent::Editor(editor) = &mut panel_ref.content else {
+            return Err("find requires an editor panel".into());
+        };
+        let text = editor.buffer.text().to_string();
+        let hay: Vec<char> = text
+            .chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect();
+        let needle_chars: Vec<char> = needle
+            .chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect();
+        if needle_chars.is_empty() {
+            return Err("search text cannot be empty".into());
+        }
+        if needle_chars.len() > hay.len() {
+            return Err(format!("not found: {needle}"));
+        }
+        let cursor = editor.buffer.cursor().min(hay.len());
+        let find_from = |start: usize| -> Option<usize> {
+            let last = hay.len().saturating_sub(needle_chars.len());
+            (start..=last).find(|&index| hay[index..index + needle_chars.len()] == needle_chars[..])
+        };
+        let position = find_from(cursor).or_else(|| if cursor > 0 { find_from(0) } else { None });
+        let Some(position) = position else {
+            return Err(format!("not found: {needle}"));
+        };
+        editor
+            .buffer
+            .select_range(position, position + needle_chars.len());
+        let line = text.chars().take(position).filter(|ch| *ch == '\n').count() + 1;
+        Ok(line)
+    }
+
     fn editor_context_panel(&self, context: &InvocationContext) -> Result<PanelId, String> {
         if let Some(pid) = Self::context_panel_id(context) {
             match self.workspace.panel(pid) {
@@ -1683,6 +1782,103 @@ impl EngawaApp {
             "log" => {
                 self.open_operation_log();
             }
+            "help" => {
+                let scope = context.command_context();
+                let builtins: BTreeSet<String> =
+                    crate::scheme::builtin_names().into_iter().collect();
+                let user_commands: Vec<String> = self
+                    .defined
+                    .iter()
+                    .filter(|name| !builtins.contains(*name))
+                    .cloned()
+                    .collect();
+                let target = self.target_column_for_context(context);
+                let panel = HelpPanel::new(scope, context.clone(), user_commands);
+                self.workspace.add_help_panel(target, panel);
+                self.set_status(format!("Commands / {}", scope.label()));
+            }
+            "collect" => {
+                let pid = self.search_context_panel(context)?;
+                let results = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::Search(search) => Some(search.visible_results()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if results.is_empty() {
+                    return Err("no search results to collect".into());
+                }
+                let count = results.len();
+                self.create_file_set_from_paths(context, results);
+                self.set_status(format!("Collected {count} result(s) into File Set"));
+            }
+            "remove" => {
+                let pid = self.fileset_context_panel(context)?;
+                let removed = self
+                    .workspace
+                    .panel_mut(pid)
+                    .and_then(|panel| match &mut panel.content {
+                        PanelContent::FileSet(file_set) => file_set.remove_selected(),
+                        _ => None,
+                    });
+                let Some(path) = removed else {
+                    return Err("file set is empty".into());
+                };
+                self.set_status(format!("Removed from File Set: {}", path.display()));
+            }
+            "pause" => {
+                let pid = self.tasks_context_panel(context)?;
+                let task_id = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::Tasks(tasks) => tasks.selected_task_id(),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "no task selected".to_string())?;
+                let Some(task) = self.tasks.get(task_id) else {
+                    return Err("selected task no longer exists".into());
+                };
+                match task.status {
+                    TaskStatus::Paused => {
+                        if self.tasks.set_paused(task_id, false) {
+                            self.set_status(format!("Resumed task #{task_id}"));
+                        }
+                    }
+                    TaskStatus::Running => {
+                        if self.tasks.set_paused(task_id, true) {
+                            self.set_status(format!("Paused task #{task_id}"));
+                        }
+                    }
+                    _ => {
+                        return Err("selected task is not running or paused".into());
+                    }
+                }
+                self.workspace.update_task_panels(&self.tasks.snapshot());
+            }
+            "cancel" => {
+                let pid = self.tasks_context_panel(context)?;
+                let task_id = self
+                    .workspace
+                    .panel(pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::Tasks(tasks) => tasks.selected_task_id(),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "no task selected".to_string())?;
+                if !self.tasks.cancel(task_id) {
+                    return Err("selected task cannot be cancelled".into());
+                }
+                let st = self.tasks.get(task_id).map(|task| task.status);
+                self.set_status(if st == Some(TaskStatus::Cancelled) {
+                    format!("Cancelled task #{task_id}")
+                } else {
+                    format!("Cancelling task #{task_id}")
+                });
+                self.workspace.update_task_panels(&self.tasks.snapshot());
+            }
             "fset" => {
                 let source_pid = Self::context_panel_id(context).or(
                     if matches!(context, InvocationContext::Global) {
@@ -1773,8 +1969,40 @@ impl EngawaApp {
                 self.set_status("Opened task panel");
             }
             "find" => {
-                // On a search panel `find` asks for the pattern; elsewhere it
-                // opens a new search panel rooted at the current directory.
+                // In an editor `find` searches the buffer; in a Help panel it
+                // filters commands; in a search panel it starts a name search;
+                // elsewhere it opens a new search panel.
+                if let Some(pid) = Self::context_panel_id(context) {
+                    let kind = self.workspace.panel(pid).map(|panel| match &panel.content {
+                        PanelContent::Editor(_) => 1,
+                        PanelContent::Help(_) => 2,
+                        _ => 0,
+                    });
+                    if kind == Some(1) {
+                        self.open_prompt(
+                            "Find in buffer:",
+                            "",
+                            PromptPurpose::EditorFind { panel: pid },
+                        );
+                        return Ok(());
+                    }
+                    if kind == Some(2) {
+                        let initial = self
+                            .workspace
+                            .panel(pid)
+                            .and_then(|panel| match &panel.content {
+                                PanelContent::Help(help) => Some(help.filter.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        self.open_prompt(
+                            "Filter commands contains:",
+                            &initial,
+                            PromptPurpose::HelpFilter { panel: pid },
+                        );
+                        return Ok(());
+                    }
+                }
                 let search_pid = Self::context_panel_id(context)
                     .filter(|pid| {
                         matches!(
@@ -1918,6 +2146,47 @@ impl EngawaApp {
                 self.set_status(format!("Directory view: {label}"));
             }
             "filter" => {
+                if let Some(pid) = Self::context_panel_id(context) {
+                    let kind = self.workspace.panel(pid).map(|panel| match &panel.content {
+                        PanelContent::Search(_) => 1,
+                        PanelContent::Help(_) => 2,
+                        _ => 0,
+                    });
+                    if kind == Some(1) {
+                        let initial = self
+                            .workspace
+                            .panel(pid)
+                            .and_then(|panel| match &panel.content {
+                                PanelContent::Search(search) => {
+                                    Some(search.result_filter.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        self.open_prompt(
+                            "Filter results contains:",
+                            &initial,
+                            PromptPurpose::SearchFilter { panel: pid },
+                        );
+                        return Ok(());
+                    }
+                    if kind == Some(2) {
+                        let initial = self
+                            .workspace
+                            .panel(pid)
+                            .and_then(|panel| match &panel.content {
+                                PanelContent::Help(help) => Some(help.filter.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        self.open_prompt(
+                            "Filter commands contains:",
+                            &initial,
+                            PromptPurpose::HelpFilter { panel: pid },
+                        );
+                        return Ok(());
+                    }
+                }
                 let pid = self.directory_context_panel(context)?;
                 let initial = self
                     .workspace
@@ -1965,6 +2234,7 @@ impl EngawaApp {
                             search.task_id = None;
                             search.shared_results = None;
                             search.results.clear();
+                            search.result_filter.clear();
                             search.done = false;
                             search.error = None;
                             search.mode = SearchMode::Name;
@@ -1975,6 +2245,10 @@ impl EngawaApp {
                         PanelContent::FileSet(file_set) => {
                             file_set.clear();
                             message = "File set cleared";
+                        }
+                        PanelContent::Help(help) => {
+                            help.clear_filter();
+                            message = "Help filter cleared";
                         }
                         PanelContent::Terminal(terminal) => {
                             terminal.clear();
@@ -2689,6 +2963,53 @@ impl EngawaApp {
                 self.start_content_search(panel, value);
                 Ok(())
             }
+            PromptPurpose::SearchFilter { panel } => {
+                let message = if let Some(panel) = self.workspace.panel_mut(panel)
+                    && let PanelContent::Search(search) = &mut panel.content
+                {
+                    search.result_filter = value;
+                    search.rebuild();
+                    let visible = search.visible_results().len();
+                    Some(format!(
+                        "Showing {visible} of {} search result(s)",
+                        search.results.len()
+                    ))
+                } else {
+                    None
+                };
+                match message {
+                    Some(message) => {
+                        self.set_status(message);
+                        Ok(())
+                    }
+                    None => Err("search panel no longer exists".into()),
+                }
+            }
+            PromptPurpose::HelpFilter { panel } => {
+                let message = if let Some(panel) = self.workspace.panel_mut(panel)
+                    && let PanelContent::Help(help) = &mut panel.content
+                {
+                    help.filter = value;
+                    help.rebuild();
+                    Some(format!("Command filter: {}", help.filter))
+                } else {
+                    None
+                };
+                match message {
+                    Some(message) => {
+                        self.set_status(message);
+                        Ok(())
+                    }
+                    None => Err("help panel no longer exists".into()),
+                }
+            }
+            PromptPurpose::EditorFind { panel } => match self.find_in_editor(panel, &value) {
+                Ok(line) => {
+                    self.set_status(format!("Found at line {line}: {value}"));
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
             PromptPurpose::BatchRename { paths } => {
                 match build_batch_rename_pairs(&paths, &value) {
                     Ok(pairs) => {
@@ -4010,6 +4331,7 @@ impl EngawaApp {
         let mut status_update: Option<String> = None;
         let mut open_dir = false;
         let mut open_path_from_panel: Option<PathBuf> = None;
+        let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut submit_repl = false;
         let mut parent_dir = false;
         let mut rename_cursor = false;
@@ -4119,17 +4441,14 @@ impl EngawaApp {
                     }
                 },
                 PanelContent::Tasks(tasks) => match key.key {
-                    Key::Up => {
-                        tasks.buffer.scroll_by(-3);
-                    }
-                    Key::Down => {
-                        tasks.buffer.scroll_by(3);
-                    }
-                    Key::PageUp => {
-                        tasks.buffer.scroll_by(-(content_height as i32));
-                    }
-                    Key::PageDown => {
-                        tasks.buffer.scroll_by(content_height as i32);
+                    Key::Up => tasks.move_selection(-1),
+                    Key::Down => tasks.move_selection(1),
+                    Key::PageUp => tasks.move_selection(-(content_height as i32)),
+                    Key::PageDown => tasks.move_selection(content_height as i32),
+                    Key::Home => tasks.set_selection(0),
+                    Key::End => {
+                        let max = tasks.task_ids.len().saturating_sub(1);
+                        tasks.set_selection(max);
                     }
                     _ => {}
                 },
@@ -4162,6 +4481,41 @@ impl EngawaApp {
                         if let Some(path) = file_set.selected_path().cloned() {
                             open_path_from_panel = Some(path);
                         }
+                    }
+                    _ => {}
+                },
+                PanelContent::Help(help) => match key.key {
+                    Key::Up if !key.ctrl && !key.alt => help.move_selection(-1),
+                    Key::Down if !key.ctrl && !key.alt => help.move_selection(1),
+                    Key::PageUp if !key.ctrl && !key.alt => {
+                        help.move_selection(-(content_height as i32))
+                    }
+                    Key::PageDown if !key.ctrl && !key.alt => {
+                        help.move_selection(content_height as i32)
+                    }
+                    Key::Home if !key.ctrl && !key.alt => help.set_selection(0),
+                    Key::End if !key.ctrl && !key.alt => {
+                        let max = help.entries.len().saturating_sub(1);
+                        help.set_selection(max);
+                    }
+                    Key::Enter if !key.ctrl && !key.alt => {
+                        if let Some(name) = help.selected_name() {
+                            help_execute = Some((name, help.target_context.clone()));
+                        }
+                    }
+                    Key::Backspace if !key.ctrl && !key.alt => {
+                        help.pop_filter();
+                        status_update = Some(format!("Help filter: {}", help.filter));
+                    }
+                    Key::Esc if !key.ctrl && !key.alt => {
+                        if !help.filter.is_empty() {
+                            help.clear_filter();
+                            status_update = Some("Help filter cleared".into());
+                        }
+                    }
+                    Key::Char(ch) if !key.ctrl && !key.alt => {
+                        help.push_filter_char(ch);
+                        status_update = Some(format!("Help filter: {}", help.filter));
                     }
                     _ => {}
                 },
@@ -4226,6 +4580,11 @@ impl EngawaApp {
         }
         if preview_cursor {
             self.preview_cursor_entry(pid);
+        }
+        if let Some((name, target_context)) = help_execute
+            && let Err(err) = self.execute_action(&name, &target_context)
+        {
+            self.set_error(err);
         }
         if parent_dir {
             let moved = if let Some(panel) = self.workspace.panel_mut(pid)
@@ -4627,6 +4986,24 @@ impl EngawaApp {
                             .collect();
                         self.workspace.add_file_set_panel(column, paths)
                     }
+                    "help" => {
+                        let context = if let Some(column) = column {
+                            InvocationContext::Column { column: column.0 }
+                        } else {
+                            InvocationContext::Global
+                        };
+                        let scope = context.command_context();
+                        let builtins: BTreeSet<String> =
+                            crate::scheme::builtin_names().into_iter().collect();
+                        let user_commands: Vec<String> = self
+                            .defined
+                            .iter()
+                            .filter(|name| !builtins.contains(*name))
+                            .cloned()
+                            .collect();
+                        let panel = HelpPanel::new(scope, context, user_commands);
+                        self.workspace.add_help_panel(column, panel)
+                    }
                     "output" => self.workspace.add_output_panel(
                         column,
                         title.unwrap_or_else(|| "output".into()),
@@ -4751,6 +5128,7 @@ impl EngawaApp {
             PanelContent::Tasks(tasks) => Some(&tasks.buffer),
             PanelContent::Search(search) => Some(&search.buffer),
             PanelContent::FileSet(file_set) => Some(&file_set.buffer),
+            PanelContent::Help(help) => Some(&help.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -4765,6 +5143,7 @@ impl EngawaApp {
             PanelContent::Tasks(tasks) => Some(&mut tasks.buffer),
             PanelContent::Search(search) => Some(&mut search.buffer),
             PanelContent::FileSet(file_set) => Some(&mut file_set.buffer),
+            PanelContent::Help(help) => Some(&mut help.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -5023,6 +5402,7 @@ impl EngawaApp {
                 PanelContent::Tasks(tasks) => tasks.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Search(search) => search.buffer.hotspot_at(m.x, m.y),
                 PanelContent::FileSet(file_set) => file_set.buffer.hotspot_at(m.x, m.y),
+                PanelContent::Help(help) => help.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
@@ -5033,6 +5413,7 @@ impl EngawaApp {
                         | HotspotAction::DirectoryRow(_)
                         | HotspotAction::SearchResult(_)
                         | HotspotAction::FileSetEntry(_)
+                        | HotspotAction::HelpEntry(_)
                         | HotspotAction::IpcRegion { .. }
                         | HotspotAction::Command { .. }
                         | HotspotAction::TaskAction { .. }
@@ -5104,6 +5485,9 @@ impl EngawaApp {
                 }
                 PanelContent::FileSet(file_set) => {
                     file_set.buffer.scroll_by(delta);
+                }
+                PanelContent::Help(help) => {
+                    help.buffer.scroll_by(delta);
                 }
                 PanelContent::Output(output) => {
                     output.buffer.scroll_by(delta);
@@ -5452,6 +5836,7 @@ impl EngawaApp {
         let mut edit_path_panel: Option<PanelId> = None;
         let mut search_open: Option<String> = None;
         let mut file_set_open: Option<PathBuf> = None;
+        let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
         let mut handle_repl_input = false;
@@ -5532,6 +5917,9 @@ impl EngawaApp {
                 }
                 PanelContent::Tasks(tasks) => {
                     if left_button {
+                        if let Some(row) = tasks.buffer.row_at(m.x, m.y) {
+                            tasks.set_selection_by_row(row);
+                        }
                         match tasks.buffer.hotspot_at(m.x, m.y) {
                             Some(HotspotAction::TaskAction { id, action }) => {
                                 task_action = Some((id, action));
@@ -5563,6 +5951,24 @@ impl EngawaApp {
                                 if let Some(path) = file_set.paths.get(index).cloned() {
                                     file_set.set_cursor(index);
                                     file_set_open = Some(path);
+                                }
+                            }
+                            Some(HotspotAction::IpcRegion { command }) => {
+                                ipc_region = Some(command);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                PanelContent::Help(help) => {
+                    if left_button {
+                        match help.buffer.hotspot_at(m.x, m.y) {
+                            Some(HotspotAction::HelpEntry(index)) => {
+                                help.set_selection(index);
+                                if m.clicks >= 2
+                                    && let Some(name) = help.selected_name()
+                                {
+                                    help_execute = Some((name, help.target_context.clone()));
                                 }
                             }
                             Some(HotspotAction::IpcRegion { command }) => {
@@ -5637,6 +6043,11 @@ impl EngawaApp {
             if let Err(err) = self.open_path(&path, column, Some(pid)) {
                 self.set_error(err);
             }
+        }
+        if let Some((name, target_context)) = help_execute
+            && let Err(err) = self.execute_action(&name, &target_context)
+        {
+            self.set_error(err);
         }
         if let Some((id, action)) = task_action {
             match action {
@@ -6128,6 +6539,15 @@ impl EngawaApp {
                         }
                         PromptPurpose::ContentSearchPattern { .. } => {
                             "Enter content pattern  ·  Enter grep  ·  Esc cancel"
+                        }
+                        PromptPurpose::SearchFilter { .. } => {
+                            "Enter result filter  ·  Enter apply  ·  Esc cancel"
+                        }
+                        PromptPurpose::HelpFilter { .. } => {
+                            "Enter command filter  ·  Enter apply  ·  Esc cancel"
+                        }
+                        PromptPurpose::EditorFind { .. } => {
+                            "Enter text to find  ·  Enter select match  ·  Esc cancel"
                         }
                         PromptPurpose::AddToFileSet { .. } => {
                             "Enter path(s) or .fset file  ·  Enter add  ·  Esc cancel"
@@ -6778,6 +7198,8 @@ impl EngawaApp {
                 let entries = match &panel.content {
                     PanelContent::Directory(dir) => dir.entries.len(),
                     PanelContent::FileSet(file_set) => file_set.len(),
+                    PanelContent::Search(search) => search.visible_results().len(),
+                    PanelContent::Help(help) => help.entries.len(),
                     _ => 0,
                 };
                 out.push_str(&format!(
@@ -7080,6 +7502,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::Help(help) => {
+                        help.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::Output(output) => {
                         output.buffer.render(
                             view,
@@ -7287,7 +7719,7 @@ mod tests {
         app.draw(&mut view);
         let row0: String = (0..40).map(|x| screen.cell(x, 0).ch).collect();
         assert!(
-            row0.contains("col run hash cmp"),
+            row0.contains("col tasks help"),
             "global command bar: {row0:?}"
         );
         let grip_count = app
@@ -7305,9 +7737,6 @@ mod tests {
     #[test]
     fn default_command_bars_contain_only_defined_short_names() {
         let mut app = EngawaApp::new();
-        app.workspace
-            .global_command
-            .set_text("col run hash cmp undo log");
         let mut bars: Vec<String> = vec![app.workspace.global_command.text().to_string()];
         for col in &mut app.workspace.columns {
             bars.push(col.command.text().to_string());
@@ -7323,17 +7752,19 @@ mod tests {
             "tasks",
             "search",
             "fileset",
+            "help",
             "output",
             "terminal",
         ] {
             let mut buf = LogicalBuffer::editable(true);
             let default = match kind {
-                "directory" => "up cp mv rm ren bren wdir mkdir touch ls paste view fset close",
-                "editor" => "save close",
+                "directory" => "view find mkdir cp mv ren rm close",
+                "editor" => "save find close",
                 "repl" => "stop clear close",
-                "tasks" => "clear close",
-                "search" => "find grep fset clear close",
-                "fileset" => "add cp mv rm ren export hash clear close",
+                "tasks" => "pause cancel clear close",
+                "search" => "find filter collect close",
+                "fileset" => "add remove cp mv ren close",
+                "help" => "filter clear close",
                 "terminal" => "clear close",
                 _ => "close",
             };
@@ -8097,6 +8528,214 @@ mod tests {
             _ => panic!("expected operation log output panel"),
         }
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn help_panel_lists_context_commands_filters_and_executes() {
+        let base = temp_base("help");
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        let dir_context = app.workspace.context_for_panel(dir_panel).unwrap();
+        app.execute_action("help", &dir_context).unwrap();
+        let help_panel = app.workspace.focus_panel.expect("help panel focused");
+        match &app.workspace.panel(help_panel).unwrap().content {
+            PanelContent::Help(help) => {
+                assert_eq!(help.scope, crate::commands::CommandContext::Directory);
+                let text = help.buffer.text();
+                assert!(text.contains("bren"), "{text}");
+                assert!(text.contains("wdir"), "{text}");
+                assert!(!text.contains("pause"), "{text}");
+            }
+            _ => panic!("expected help panel"),
+        }
+        let help_context = app
+            .workspace
+            .context_for_panel(help_panel)
+            .expect("help context");
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.execute_action("filter", &help_context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("mkdir");
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(help_panel).unwrap().content {
+            PanelContent::Help(help) => {
+                assert_eq!(help.entries.len(), 1);
+                assert_eq!(help.selected_name().as_deref(), Some("mkdir"));
+            }
+            _ => panic!("expected help panel"),
+        }
+        // Enter executes the selected command in the original Dir context.
+        app.handle_key(
+            &mut ctx,
+            KeyEvent {
+                key: Key::Enter,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::Mkdir { dir, .. },
+                ..
+            }) if dir == base
+        ));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn editor_find_selects_match_and_reports_missing_text() {
+        let base = temp_base("editor-find");
+        let path = base.join("doc.txt");
+        std::fs::write(&path, "alpha beta alpha").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let editor = app.workspace.add_editor_panel(None, path).unwrap();
+        let context = app.workspace.context_for_panel(editor).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.execute_action("find", &context).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::EditorFind { panel },
+                ..
+            }) if panel == editor
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("beta");
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                assert_eq!(editor.buffer.selection(), Some((6, 10)));
+            }
+            _ => panic!("expected editor"),
+        }
+        app.execute_action("find", &context).unwrap();
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("missing");
+        }
+        app.submit_prompt(&mut ctx);
+        assert!(app.status.contains("not found"), "{}", app.status);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::EditorFind { .. },
+                error: Some(_),
+                ..
+            })
+        ));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn search_filter_limits_visible_results_and_collect_creates_file_set() {
+        let base = temp_base("collect");
+        let keep = base.join("keep-me.txt");
+        let drop = base.join("drop-me.txt");
+        std::fs::write(&keep, b"k").unwrap();
+        std::fs::write(&drop, b"d").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(panel) = app.workspace.panel_mut(search)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.results = vec![keep.clone(), drop.clone()];
+            search.done = true;
+            search.rebuild();
+        }
+        let context = app.workspace.context_for_panel(search).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.execute_action("filter", &context).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::SearchFilter { .. },
+                ..
+            })
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text("keep");
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(search).unwrap().content {
+            PanelContent::Search(search) => {
+                assert_eq!(search.result_filter, "keep");
+                assert_eq!(search.visible_results(), vec![keep.clone()]);
+            }
+            _ => panic!("expected search panel"),
+        }
+        app.execute_action("collect", &context).unwrap();
+        let file_set = app.workspace.focus_panel.expect("file set focused");
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(file_set) => {
+                assert_eq!(file_set.paths, vec![keep.clone()]);
+            }
+            _ => panic!("expected file set"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn file_set_remove_removes_only_from_collection() {
+        let base = temp_base("fileset-remove");
+        let file = base.join("keep-on-disk.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let file_set = app.workspace.add_file_set_panel(None, vec![file.clone()]);
+        app.workspace.focus_panel = Some(file_set);
+        let context = app.workspace.context_for_panel(file_set).unwrap();
+        app.execute_action("remove", &context).unwrap();
+        assert!(file.exists());
+        match &app.workspace.panel(file_set).unwrap().content {
+            PanelContent::FileSet(file_set) => assert!(file_set.is_empty()),
+            _ => panic!("expected file set"),
+        }
+        assert!(app.execute_action("remove", &context).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tasks_pause_and_cancel_commands_act_on_selected_task() {
+        let mut app = EngawaApp::new();
+        let tasks_panel = app.workspace.add_tasks_panel(None);
+        app.workspace.focus_panel = Some(tasks_panel);
+        let task_id = app
+            .tasks
+            .spawn_process("ping -n 8 127.0.0.1 > nul".into(), None)
+            .unwrap();
+        app.workspace.update_task_panels(&app.tasks.snapshot());
+        let context = app.workspace.context_for_panel(tasks_panel).unwrap();
+        // Ensure the task is running before pausing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.tasks.get(task_id).map(|t| t.status) != Some(TaskStatus::Running)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.execute_action("pause", &context).unwrap();
+        assert_eq!(app.tasks.get(task_id).unwrap().status, TaskStatus::Paused);
+        app.execute_action("pause", &context).unwrap();
+        assert_eq!(app.tasks.get(task_id).unwrap().status, TaskStatus::Running);
+        app.execute_action("cancel", &context).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if app
+                .tasks
+                .get(task_id)
+                .is_some_and(|task| task.status.finished())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.tasks.get(task_id).unwrap().status.finished());
     }
 
     #[test]

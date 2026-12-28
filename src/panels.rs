@@ -12,6 +12,7 @@ use canvat::{RepaintHandle, Style, Theme, text_width};
 use crate::buffer::{
     BufferHotspot, BufferSpan, Decoration, HotspotAction, LogicalBuffer, TaskHotspot,
 };
+use crate::commands::{COMMAND_CATALOG, CommandContext, InvocationContext};
 use crate::fs_ops::{self, DirEntry, format_size};
 use crate::tasks::{TaskKind, TaskRecord, TaskStatus, TaskUnit};
 
@@ -1219,6 +1220,10 @@ impl ReplPanel {
 
 pub struct TasksPanel {
     pub buffer: LogicalBuffer,
+    pub task_ids: Vec<u64>,
+    pub selected: usize,
+    line_task_rows: Vec<usize>,
+    task_first_rows: Vec<usize>,
 }
 
 impl Default for TasksPanel {
@@ -1232,18 +1237,71 @@ impl TasksPanel {
         let mut buffer = LogicalBuffer::readonly();
         buffer.set_show_scrollbar(true);
         buffer.set_wrap(true);
-        let mut panel = Self { buffer };
+        let mut panel = Self {
+            buffer,
+            task_ids: Vec::new(),
+            selected: 0,
+            line_task_rows: Vec::new(),
+            task_first_rows: Vec::new(),
+        };
         panel.update(&[]);
         panel
     }
 
+    pub fn selected_task_id(&self) -> Option<u64> {
+        self.task_ids.get(self.selected).copied()
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.task_ids.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max = self.task_ids.len().saturating_sub(1) as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, max) as usize;
+        self.update_selection_row();
+    }
+
+    pub fn set_selection(&mut self, index: usize) {
+        if self.task_ids.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(self.task_ids.len() - 1);
+        }
+        self.update_selection_row();
+    }
+
+    pub fn set_selection_by_row(&mut self, row: usize) {
+        if let Some(&task_index) = self.line_task_rows.get(row) {
+            self.set_selection(task_index);
+        }
+    }
+
+    fn update_selection_row(&mut self) {
+        let row = self.task_first_rows.get(self.selected).copied();
+        self.buffer.set_cursor_row(row);
+        if let Some(row) = row {
+            let height = self.buffer.last_content_height();
+            if height > 0 {
+                self.buffer.ensure_logical_row_visible(row, height);
+            }
+        }
+    }
+
     pub fn update(&mut self, tasks: &[TaskRecord]) {
+        let previous_id = self.selected_task_id();
         let theme = palette();
         let p = theme.palette;
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut hotspots = Vec::new();
         let mut decorations = Vec::new();
+        let mut line_task_rows = Vec::new();
+        let mut task_first_rows = Vec::new();
+        self.task_ids = tasks.iter().map(|task| task.id).collect();
+        self.selected = previous_id
+            .and_then(|id| self.task_ids.iter().position(|candidate| *candidate == id))
+            .unwrap_or(0);
         if tasks.is_empty() {
             text.push_str("(no background tasks)");
             spans.push(BufferSpan::new(
@@ -1257,14 +1315,19 @@ impl TasksPanel {
             self.buffer.set_hotspots(hotspots);
             self.buffer.set_decorations(decorations);
             self.buffer.set_view_row(prev_view_row);
+            self.buffer.set_cursor_row(None);
+            self.line_task_rows.clear();
+            self.task_first_rows.clear();
             return;
         }
         // Reserve a fixed column for the vector progress bar; the lane width
         // is clipped to the panel when the panel is narrower.
         let bar_col: u16 = 56;
         let bar_width: u16 = 16;
-        for record in tasks {
+        for (task_index, record) in tasks.iter().enumerate() {
             let row = text.lines().count();
+            task_first_rows.push(row);
+            line_task_rows.push(task_index);
             let status_text = format!("[{:<10}]", record.status.label());
             let progress =
                 if record.status == TaskStatus::Failed || record.kind == TaskKind::Process {
@@ -1398,6 +1461,10 @@ impl TasksPanel {
                     ratio: record.ratio(),
                 });
             }
+            let lines_added = text.lines().count().saturating_sub(row);
+            for _ in 1..lines_added {
+                line_task_rows.push(task_index);
+            }
         }
         let prev_view_row = self.buffer.view_row();
         self.buffer.set_text(&text);
@@ -1405,6 +1472,9 @@ impl TasksPanel {
         self.buffer.set_hotspots(hotspots);
         self.buffer.set_decorations(decorations);
         self.buffer.set_view_row(prev_view_row);
+        self.line_task_rows = line_task_rows;
+        self.task_first_rows = task_first_rows;
+        self.update_selection_row();
     }
 }
 
@@ -1421,6 +1491,210 @@ impl OutputPanel {
         let clean = crate::terminal::sanitize_terminal_text(&text);
         buffer.set_text(&clean);
         Self { title, buffer }
+    }
+}
+
+pub struct HelpItem {
+    pub name: String,
+    pub summary: String,
+    pub needs_selection: bool,
+    pub destructive: bool,
+    pub asynchronous: bool,
+}
+
+/// Shared searchable command discovery panel. It lists contextual metadata
+/// catalog entries plus user-defined Scheme procedures and executes the
+/// selected command in the context from which Help was opened.
+pub struct HelpPanel {
+    pub scope: CommandContext,
+    pub target_context: InvocationContext,
+    pub filter: String,
+    pub entries: Vec<HelpItem>,
+    pub selected: usize,
+    pub user_commands: Vec<String>,
+    pub buffer: LogicalBuffer,
+}
+
+impl HelpPanel {
+    pub fn new(
+        scope: CommandContext,
+        target_context: InvocationContext,
+        user_commands: Vec<String>,
+    ) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
+        buffer.set_show_scrollbar(true);
+        let mut panel = Self {
+            scope,
+            target_context,
+            filter: String::new(),
+            entries: Vec::new(),
+            selected: 0,
+            user_commands,
+            buffer,
+        };
+        panel.rebuild();
+        panel
+    }
+
+    pub fn selected_name(&self) -> Option<String> {
+        self.entries
+            .get(self.selected)
+            .map(|item| item.name.clone())
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max = self.entries.len().saturating_sub(1) as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, max) as usize;
+        self.rebuild();
+    }
+
+    pub fn set_selection(&mut self, index: usize) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(self.entries.len() - 1);
+        }
+        self.rebuild();
+    }
+
+    pub fn push_filter_char(&mut self, ch: char) {
+        self.filter.push(ch);
+        self.rebuild();
+    }
+
+    pub fn pop_filter(&mut self) {
+        if self.filter.pop().is_some() {
+            self.rebuild();
+        }
+    }
+
+    pub fn clear_filter(&mut self) {
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.rebuild();
+        }
+    }
+
+    pub fn rebuild(&mut self) {
+        let theme = palette();
+        let p = theme.palette;
+        let needle = self.filter.to_lowercase();
+        let mut entries = Vec::new();
+        for meta in COMMAND_CATALOG
+            .iter()
+            .filter(|meta| meta.applies_to(self.scope))
+        {
+            if needle.is_empty()
+                || meta.name.to_lowercase().contains(&needle)
+                || meta.summary.to_lowercase().contains(&needle)
+            {
+                entries.push(HelpItem {
+                    name: meta.name.to_string(),
+                    summary: meta.summary.to_string(),
+                    needs_selection: meta.needs_selection,
+                    destructive: meta.destructive,
+                    asynchronous: meta.asynchronous,
+                });
+            }
+        }
+        for name in &self.user_commands {
+            if !entries.iter().any(|item| item.name == *name)
+                && (needle.is_empty()
+                    || name.to_lowercase().contains(&needle)
+                    || "user-defined scheme command".contains(&needle))
+            {
+                entries.push(HelpItem {
+                    name: name.clone(),
+                    summary: "user-defined Scheme command".into(),
+                    needs_selection: false,
+                    destructive: false,
+                    asynchronous: false,
+                });
+            }
+        }
+        self.entries = entries;
+        if self.entries.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.entries.len() - 1);
+        }
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut hotspots = Vec::new();
+        if self.entries.is_empty() {
+            let message = if self.filter.is_empty() {
+                "(no contextual commands)"
+            } else {
+                "(no matching commands)"
+            };
+            let start = text.chars().count();
+            text.push_str(message);
+            let end = text.chars().count();
+            text.push('\n');
+            spans.push(BufferSpan::new(
+                start,
+                end,
+                Style::new().fg(p.muted).italic(),
+            ));
+        } else {
+            for (index, item) in self.entries.iter().enumerate() {
+                let line_start = text.chars().count();
+                let name_start = line_start;
+                text.push_str(&item.name);
+                let name_end = text.chars().count();
+                text.push_str(&format!(
+                    "{:<width$}",
+                    "",
+                    width = 12usize.saturating_sub(item.name.chars().count())
+                ));
+                text.push_str(&item.summary);
+                let mut flags = String::new();
+                if item.needs_selection {
+                    flags.push_str(" [selection]");
+                }
+                if item.destructive {
+                    flags.push_str(" [destructive]");
+                }
+                if item.asynchronous {
+                    flags.push_str(" [async]");
+                }
+                text.push_str(&flags);
+                let line_end = text.chars().count();
+                text.push('\n');
+                spans.push(BufferSpan::new(
+                    name_start,
+                    name_end,
+                    Style::new().fg(p.accent).bold(),
+                ));
+                if index == self.selected {
+                    spans.push(BufferSpan::new(
+                        line_start,
+                        line_end,
+                        Style::new().fg(p.strong).bg(p.selection_row).bold(),
+                    ));
+                }
+                hotspots.push(BufferHotspot::new(
+                    line_start,
+                    line_end,
+                    HotspotAction::HelpEntry(index),
+                ));
+            }
+        }
+        let prev_view_row = self.buffer.view_row();
+        self.buffer.set_text(&text);
+        self.buffer.set_spans(spans);
+        self.buffer.set_hotspots(hotspots);
+        self.buffer.set_view_row(prev_view_row);
+        let height = self.buffer.last_content_height();
+        if height > 0 && !self.entries.is_empty() {
+            self.buffer
+                .ensure_logical_row_visible(self.selected, height);
+        }
     }
 }
 
@@ -1447,6 +1721,7 @@ pub struct SearchPanel {
     pub mode: SearchMode,
     pub buffer: LogicalBuffer,
     pub results: Vec<PathBuf>,
+    pub result_filter: String,
     pub scanned: u64,
     pub total: u64,
     pub task_id: Option<u64>,
@@ -1466,6 +1741,7 @@ impl SearchPanel {
             mode: SearchMode::Name,
             buffer,
             results: Vec::new(),
+            result_filter: String::new(),
             scanned: 0,
             total: 0,
             task_id: None,
@@ -1480,6 +1756,7 @@ impl SearchPanel {
         self.pattern = pattern;
         self.mode = SearchMode::Name;
         self.results.clear();
+        self.result_filter.clear();
         self.scanned = 0;
         self.total = 0;
         self.done = false;
@@ -1497,7 +1774,19 @@ impl SearchPanel {
         self.scanned = 0;
         self.total = 0;
         self.results.clear();
+        self.result_filter.clear();
         self.rebuild();
+    }
+
+    pub fn visible_results(&self) -> Vec<PathBuf> {
+        let filter = self.result_filter.to_lowercase();
+        self.results
+            .iter()
+            .filter(|path| {
+                filter.is_empty() || path.display().to_string().to_lowercase().contains(&filter)
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn sync_from_task(&mut self, record: &TaskRecord) {
@@ -1567,6 +1856,10 @@ impl SearchPanel {
                 &self.pattern
             }
         ));
+        if !self.result_filter.is_empty() {
+            text.push_str(&format!("filter: {}\n", self.result_filter));
+        }
+        let visible = self.visible_results();
         if self.pattern.is_empty() {
             text.push_str("Use `find` for name search or `grep` for content search.\n");
         } else if !self.done {
@@ -1576,8 +1869,13 @@ impl SearchPanel {
             ));
         } else if self.results.is_empty() {
             text.push_str("(no matches)\n");
+        } else if visible.is_empty() {
+            text.push_str(&format!(
+                "(no matches for filter: {})\n",
+                self.result_filter
+            ));
         } else {
-            for path in &self.results {
+            for path in &visible {
                 let line_start = text.chars().count();
                 let display = path.display().to_string();
                 text.push_str(&display);
@@ -1679,6 +1977,22 @@ impl FileSetPanel {
 
     pub fn selected_path(&self) -> Option<&PathBuf> {
         self.paths.get(self.cursor)
+    }
+
+    /// Remove only the selected entry from this set; disk files are untouched.
+    pub fn remove_selected(&mut self) -> Option<PathBuf> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        let index = self.cursor.min(self.paths.len() - 1);
+        let removed = self.paths.remove(index);
+        self.cursor = if self.paths.is_empty() {
+            0
+        } else {
+            index.min(self.paths.len() - 1)
+        };
+        self.rebuild();
+        Some(removed)
     }
 
     pub fn move_cursor(&mut self, delta: i32) {
@@ -2435,6 +2749,64 @@ mod tests {
                 action: TaskHotspot::Cancel
             })
         );
+    }
+
+    #[test]
+    fn help_panel_filters_by_context_and_query() {
+        let mut help = HelpPanel::new(
+            CommandContext::Directory,
+            InvocationContext::Panel {
+                column: 1,
+                panel: 2,
+                kind: "directory".into(),
+                path: None,
+            },
+            vec!["my-script".into()],
+        );
+        let text = help.buffer.text().to_string();
+        assert!(text.contains("bren"), "{text}");
+        assert!(text.contains("wdir"), "{text}");
+        assert!(text.contains("my-script"), "{text}");
+        assert!(!text.contains("pause"), "{text}");
+        for ch in "bren".chars() {
+            help.push_filter_char(ch);
+        }
+        assert_eq!(help.selected_name().as_deref(), Some("bren"));
+        assert!(
+            help.buffer.text().contains("Batch rename"),
+            "{}",
+            help.buffer.text()
+        );
+        help.pop_filter();
+        assert!(help.selected_name().is_some());
+        help.clear_filter();
+        assert!(help.entries.len() >= 5);
+    }
+
+    #[test]
+    fn tasks_panel_selection_tracks_ids_across_updates() {
+        let control = TaskControl::new();
+        let make = |id: u64| TaskRecord {
+            id,
+            kind: TaskKind::Copy,
+            label: format!("task {id}"),
+            status: TaskStatus::Running,
+            done: 0,
+            total: 10,
+            unit: TaskUnit::Items,
+            message: None,
+            control: control.clone(),
+        };
+        let mut panel = TasksPanel::new();
+        panel.update(&[make(1), make(2)]);
+        assert_eq!(panel.selected_task_id(), Some(1));
+        panel.move_selection(1);
+        assert_eq!(panel.selected_task_id(), Some(2));
+        panel.update(&[make(2), make(1)]);
+        assert_eq!(panel.selected_task_id(), Some(2));
+        assert_eq!(panel.selected, 0);
+        panel.set_selection(1);
+        assert_eq!(panel.selected_task_id(), Some(1));
     }
 
     #[test]

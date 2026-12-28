@@ -16,7 +16,8 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{
-    DirectoryPanel, EditorPanel, FileSetPanel, OutputPanel, ReplPanel, SearchPanel, TasksPanel,
+    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, ReplPanel, SearchPanel,
+    TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -28,6 +29,7 @@ pub enum PanelContent {
     Tasks(TasksPanel),
     Search(SearchPanel),
     FileSet(FileSetPanel),
+    Help(HelpPanel),
     Output(OutputPanel),
     Terminal(TerminalPanel),
 }
@@ -41,6 +43,7 @@ impl PanelContent {
             PanelContent::Tasks(_) => "tasks",
             PanelContent::Search(_) => "search",
             PanelContent::FileSet(_) => "fileset",
+            PanelContent::Help(_) => "help",
             PanelContent::Output(_) => "output",
             PanelContent::Terminal(_) => "terminal",
         }
@@ -74,6 +77,7 @@ impl Panel {
             PanelContent::Tasks(_) => "Tasks".into(),
             PanelContent::Search(s) => format!("Search {}", s.root.display()),
             PanelContent::FileSet(_) => "+Files".into(),
+            PanelContent::Help(help) => format!("Commands / {}", help.scope.label()),
             PanelContent::Output(output) => format!("Out {}", output.title),
             PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
         }
@@ -91,12 +95,13 @@ impl Panel {
 
     fn default_command_text(kind: &str) -> &'static str {
         match kind {
-            "directory" => "up cp mv rm ren bren wdir mkdir touch ls paste view fset close",
-            "editor" => "save close",
+            "directory" => "view find mkdir cp mv ren rm close",
+            "editor" => "save find close",
             "repl" => "stop clear close",
-            "tasks" => "clear close",
-            "search" => "find grep fset clear close",
-            "fileset" => "add cp mv rm ren export hash clear close",
+            "tasks" => "pause cancel clear close",
+            "search" => "find filter collect close",
+            "fileset" => "add remove cp mv ren close",
+            "help" => "filter clear close",
             "output" => "close",
             "terminal" => "clear close",
             _ => "close",
@@ -116,7 +121,7 @@ impl Column {
         let mut command = LogicalBuffer::editable(true);
         command.set_show_scrollbar(false);
         command.set_wrap(true);
-        command.set_text("dir fset edit repl tasks find term colleft colright close");
+        command.set_text("dir edit term repl close");
         Self {
             id,
             weight: 1.0,
@@ -216,7 +221,7 @@ impl Workspace {
     fn build(start_dir: PathBuf, deferred: bool) -> Self {
         let mut global_command = LogicalBuffer::editable(true);
         global_command.set_show_scrollbar(false);
-        global_command.set_text("col run hash cmp undo log");
+        global_command.set_text("col tasks help");
         let mut workspace = Self {
             global_command,
             columns: Vec::new(),
@@ -446,6 +451,10 @@ impl Workspace {
             column,
             PanelContent::FileSet(FileSetPanel::from_paths(paths)),
         )
+    }
+
+    pub fn add_help_panel(&mut self, column: Option<ColumnId>, panel: HelpPanel) -> PanelId {
+        self.add_panel(column, PanelContent::Help(panel))
     }
 
     pub fn remap_file_set_paths(&mut self, pairs: &[(PathBuf, PathBuf)]) {
@@ -928,6 +937,15 @@ impl Workspace {
                         .get(2)
                         .and_then(|s| hex_decode(s))
                         .unwrap_or_default();
+                    let command_text = if matches!(
+                        command_text.as_str(),
+                        "dir edit repl tasks find term colleft colright close"
+                            | "dir fset edit repl tasks find term colleft colright close"
+                    ) {
+                        "dir edit term repl close".to_string()
+                    } else {
+                        command_text
+                    };
                     let mut command = LogicalBuffer::editable(true);
                     command.set_show_scrollbar(false);
                     command.set_wrap(true);
@@ -954,17 +972,26 @@ impl Workspace {
                         .get(3)
                         .and_then(|s| hex_decode(s))
                         .unwrap_or_default();
-                    if kind == "directory"
-                        && matches!(
+                    let old_default = match kind {
+                        "directory" => matches!(
                             command_text.as_str(),
                             "up cp mv rm ren bren mkdir touch ls paste"
                                 | "up cp mv rm ren bren mkdir touch ls paste view"
                                 | "up cp mv rm ren bren mkdir touch ls paste view close"
                                 | "up cp mv rm ren bren mkdir touch ls paste view fset close"
                                 | "up cp mv rm ren bren wdir mkdir touch ls paste view fset close"
-                        )
-                    {
-                        command_text = Panel::default_command_text("directory").to_string();
+                        ),
+                        "editor" => command_text == "save close",
+                        "tasks" => command_text == "clear close",
+                        "search" => matches!(
+                            command_text.as_str(),
+                            "find close" | "find fset clear close" | "find grep fset clear close"
+                        ),
+                        "fileset" => command_text == "add cp mv rm ren export hash clear close",
+                        _ => false,
+                    };
+                    if old_default {
+                        command_text = Panel::default_command_text(kind).to_string();
                     }
                     let first = fields
                         .get(4)
@@ -1059,6 +1086,14 @@ impl Workspace {
             return false;
         }
         if let Some(text) = global_text {
+            let text = if matches!(
+                text.as_str(),
+                "col run hash cmp" | "col run hash cmp undo log"
+            ) {
+                "col tasks help".to_string()
+            } else {
+                text
+            };
             self.global_command.set_text(text);
         }
         self.columns = columns;
@@ -1330,10 +1365,7 @@ mod tests {
         let panel = workspace.panel(panel_id).unwrap();
         assert_eq!(panel.title(), "+Files");
         assert_eq!(panel.kind_name(), "fileset");
-        assert_eq!(
-            panel.command.text(),
-            "add cp mv rm ren export hash clear close"
-        );
+        assert_eq!(panel.command.text(), "add remove cp mv ren close");
         let serialized = workspace.serialize_persistence();
         let mut restored = Workspace::new(&other);
         assert!(restored.restore_persistence(&serialized));

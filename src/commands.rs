@@ -15,6 +15,476 @@ pub enum CommandLevel {
     Panel,
 }
 
+/// Contexts used by the command metadata and the shared Help panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommandContext {
+    Global,
+    Column,
+    Directory,
+    Editor,
+    Repl,
+    Tasks,
+    Search,
+    FileSet,
+    Output,
+    Terminal,
+    Help,
+}
+
+impl CommandContext {
+    pub fn label(self) -> &'static str {
+        match self {
+            CommandContext::Global => "Global",
+            CommandContext::Column => "Column",
+            CommandContext::Directory => "Directory",
+            CommandContext::Editor => "Editor",
+            CommandContext::Repl => "REPL",
+            CommandContext::Tasks => "Tasks",
+            CommandContext::Search => "Search",
+            CommandContext::FileSet => "File Set",
+            CommandContext::Output => "Output",
+            CommandContext::Terminal => "Terminal",
+            CommandContext::Help => "Help",
+        }
+    }
+
+    pub fn from_panel_kind(kind: &str) -> Self {
+        match kind {
+            "global" => CommandContext::Global,
+            "column" => CommandContext::Column,
+            "directory" => CommandContext::Directory,
+            "editor" => CommandContext::Editor,
+            "repl" => CommandContext::Repl,
+            "tasks" => CommandContext::Tasks,
+            "search" => CommandContext::Search,
+            "fileset" => CommandContext::FileSet,
+            "output" => CommandContext::Output,
+            "terminal" => CommandContext::Terminal,
+            "help" => CommandContext::Help,
+            _ => CommandContext::Output,
+        }
+    }
+}
+
+/// Optional metadata for a built-in command. It drives the Help panel and can
+/// later annotate completion/unavailable-command states without forcing user
+/// defined Scheme procedures to register anything.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandMeta {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub contexts: &'static [CommandContext],
+    pub needs_selection: bool,
+    pub destructive: bool,
+    pub asynchronous: bool,
+}
+
+impl CommandMeta {
+    pub fn applies_to(&self, context: CommandContext) -> bool {
+        self.contexts.contains(&context)
+    }
+}
+
+const COLUMN: &[CommandContext] = &[CommandContext::Column];
+const DIRECTORY: &[CommandContext] = &[CommandContext::Directory];
+const TASKS: &[CommandContext] = &[CommandContext::Tasks];
+const SEARCH: &[CommandContext] = &[CommandContext::Search];
+const FILESET: &[CommandContext] = &[CommandContext::FileSet];
+const ANY_PANEL: &[CommandContext] = &[
+    CommandContext::Column,
+    CommandContext::Directory,
+    CommandContext::Editor,
+    CommandContext::Repl,
+    CommandContext::Tasks,
+    CommandContext::Search,
+    CommandContext::FileSet,
+    CommandContext::Output,
+    CommandContext::Terminal,
+    CommandContext::Help,
+];
+const ALL: &[CommandContext] = &[
+    CommandContext::Global,
+    CommandContext::Column,
+    CommandContext::Directory,
+    CommandContext::Editor,
+    CommandContext::Repl,
+    CommandContext::Tasks,
+    CommandContext::Search,
+    CommandContext::FileSet,
+    CommandContext::Output,
+    CommandContext::Terminal,
+    CommandContext::Help,
+];
+const DIR_OR_SET: &[CommandContext] = &[CommandContext::Directory, CommandContext::FileSet];
+const DIR_SEARCH_SET: &[CommandContext] = &[
+    CommandContext::Directory,
+    CommandContext::Search,
+    CommandContext::FileSet,
+];
+const COLUMN_OR_GLOBAL: &[CommandContext] = &[CommandContext::Column, CommandContext::Global];
+
+/// Built-in contextual commands displayed by the shared Help panel. Low-level
+/// Scheme APIs remain available through fuzzy completion and are intentionally
+/// omitted here.
+pub const COMMAND_CATALOG: &[CommandMeta] = &[
+    CommandMeta {
+        name: "col",
+        summary: "Create a new column",
+        contexts: COLUMN_OR_GLOBAL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "tasks",
+        summary: "Open the global task panel",
+        contexts: &[CommandContext::Global, CommandContext::Column],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "help",
+        summary: "List commands for the current context",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "log",
+        summary: "Open the session operation log",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "undo",
+        summary: "Safely undo the latest reversible rename",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "dir",
+        summary: "Open a directory panel",
+        contexts: COLUMN_OR_GLOBAL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "edit",
+        summary: "Open an untitled text buffer",
+        contexts: COLUMN_OR_GLOBAL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "term",
+        summary: "Open a terminal panel",
+        contexts: COLUMN_OR_GLOBAL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "repl",
+        summary: "Open a Scheme REPL panel",
+        contexts: COLUMN_OR_GLOBAL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "close",
+        summary: "Close this panel or column",
+        contexts: ANY_PANEL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "view",
+        summary: "Toggle compact columns / detailed list",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "find",
+        summary: "Find in this directory, search panel, or editor",
+        contexts: &[
+            CommandContext::Directory,
+            CommandContext::Search,
+            CommandContext::Editor,
+        ],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "grep",
+        summary: "Search file contents with ripgrep",
+        contexts: &[
+            CommandContext::Directory,
+            CommandContext::Search,
+            CommandContext::Global,
+        ],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "mkdir",
+        summary: "Create a directory",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "cp",
+        summary: "Copy selected files or File Set paths",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "mv",
+        summary: "Move selected files or File Set paths",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "ren",
+        summary: "Rename selection or batch-rename a File Set",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "rm",
+        summary: "Delete to Recycle Bin (permanent off Windows)",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: true,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "bren",
+        summary: "Batch rename with a template and preview",
+        contexts: &[CommandContext::Directory, CommandContext::FileSet],
+        needs_selection: true,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "wdir",
+        summary: "Edit the directory listing as a rename buffer",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "open",
+        summary: "Open the cursor entry or selected File Set path",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "ls",
+        summary: "Refresh this directory listing",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "touch",
+        summary: "Create an empty file and open an editor",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "paste",
+        summary: "Paste the internal file clipboard here",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "hash",
+        summary: "Hash selected files or File Set paths",
+        contexts: DIR_OR_SET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "cmp",
+        summary: "Compare two selected files byte by byte",
+        contexts: DIRECTORY,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "hidden",
+        summary: "Toggle hidden dotfiles",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "sort",
+        summary: "Cycle sort order (name / size / time)",
+        contexts: DIRECTORY,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "run",
+        summary: "Run a shell command in the background",
+        contexts: &[
+            CommandContext::Directory,
+            CommandContext::Column,
+            CommandContext::Global,
+        ],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "colleft",
+        summary: "Move this column left",
+        contexts: COLUMN,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "colright",
+        summary: "Move this column right",
+        contexts: COLUMN,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "fset",
+        summary: "Create a File Set from selection or search results",
+        contexts: DIR_SEARCH_SET,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "add",
+        summary: "Add paths or a .fset file to this File Set",
+        contexts: FILESET,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "remove",
+        summary: "Remove the selected entry from this File Set only",
+        contexts: FILESET,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "export",
+        summary: "Export this File Set to a .fset file",
+        contexts: FILESET,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "save",
+        summary: "Save editor, commit WDired, or export File Set",
+        contexts: &[
+            CommandContext::Editor,
+            CommandContext::Directory,
+            CommandContext::FileSet,
+        ],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "filter",
+        summary: "Filter directory entries, search results, or help",
+        contexts: &[
+            CommandContext::Directory,
+            CommandContext::Search,
+            CommandContext::Help,
+        ],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "clear",
+        summary: "Clear filter, output, finished tasks, or search results",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "collect",
+        summary: "Turn visible search results into a File Set",
+        contexts: SEARCH,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "stop",
+        summary: "Interrupt a running Scheme evaluation",
+        contexts: &[CommandContext::Repl, CommandContext::Global],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "pause",
+        summary: "Pause or resume the selected task",
+        contexts: TASKS,
+        needs_selection: true,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "cancel",
+        summary: "Cancel the selected task",
+        contexts: TASKS,
+        needs_selection: true,
+        destructive: true,
+        asynchronous: true,
+    },
+];
+
 /// Explicit execution context passed to every command invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvocationContext {
@@ -73,6 +543,15 @@ impl InvocationContext {
         match self {
             InvocationContext::Panel { path, .. } => path.as_deref(),
             _ => None,
+        }
+    }
+
+    pub fn command_context(&self) -> CommandContext {
+        match self {
+            InvocationContext::Global => CommandContext::Global,
+            InvocationContext::Column { .. } => CommandContext::Column,
+            InvocationContext::Repl { .. } => CommandContext::Repl,
+            InvocationContext::Panel { kind, .. } => CommandContext::from_panel_kind(kind),
         }
     }
 
@@ -265,6 +744,35 @@ mod tests {
         assert_eq!(analysis.token_at_char(0).unwrap().name, "复制");
         assert_eq!(analysis.token_at_char(3).unwrap().name, "copy");
         assert!(analysis.token_at_char(2).is_none());
+    }
+
+    #[test]
+    fn command_metadata_is_unique_and_contextual() {
+        let mut names = BTreeSet::new();
+        for meta in COMMAND_CATALOG {
+            assert!(names.insert(meta.name), "duplicate metadata: {}", meta.name);
+            assert!(is_command_name(meta.name));
+            assert!(!meta.summary.is_empty());
+            assert!(!meta.contexts.is_empty());
+        }
+        let directory = COMMAND_CATALOG
+            .iter()
+            .find(|meta| meta.name == "bren")
+            .unwrap();
+        assert!(directory.applies_to(CommandContext::Directory));
+        assert!(!directory.applies_to(CommandContext::Search));
+        let pause = COMMAND_CATALOG
+            .iter()
+            .find(|meta| meta.name == "pause")
+            .unwrap();
+        assert!(pause.applies_to(CommandContext::Tasks));
+        assert!(pause.needs_selection);
+        let remove = COMMAND_CATALOG
+            .iter()
+            .find(|meta| meta.name == "remove")
+            .unwrap();
+        assert!(remove.applies_to(CommandContext::FileSet));
+        assert!(!remove.destructive);
     }
 
     #[test]

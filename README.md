@@ -42,16 +42,18 @@ cargo run --release
   - Edit mode includes the same fuzzy completion popup as the REPL (`Ctrl+Space` opens it explicitly; `Tab`/`Enter` accepts; `Up`/`Down` selects).
   - Pressing `Enter` in edit mode also finishes editing and switches back to use mode.
   - Invocations always carry an explicit execution context (global / column / panel / REPL); Scheme can query it with `(context)`, producing strings such as `panel:<column>:<panel>:<kind>:<path>`.
+- **Command presets and `help` discovery**: command bars are user-editable shortcut sets, not exhaustive feature lists. Defaults are intentionally minimal (see [Default Command Bars](#default-command-bars)); every built-in and user-defined Scheme procedure stays callable through edit-mode fuzzy completion, and the `help` command opens a searchable `Commands / <context>` character-buffer panel. Type to filter commands; `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter` or double-click runs the selected command in the context Help was opened from; clicking selects a row. Built-in command metadata (`src/commands.rs`) records summary, applicable contexts, whether a selection is needed, destructiveness, and async status, which Help displays as `[selection]`, `[destructive]`, and `[async]` tags. User-defined `(define ...)` procedures appear automatically as `user-defined Scheme command`. Help has its own default bar `filter clear close`; direct typing filters immediately and `Esc` clears the filter.
 - **Automatic text wrapping**: column menus, panel titles/command bars, directory paths and file lists, the editor, REPL input/output, task, search, and output panels all wrap to the available width. When REPL input wraps, the input area grows upward automatically.
 - **Directory view**: directory panels default to a detail-free multi-column mode similar to Linux `ls`, displaying only file names. Each column width is computed from the longest name in that column, and the layout tries the maximum number of columns that fit, so one long name only widens its own column. Ordering is row-major (keeping the Anvil style: Up/Down move by whole rows, Left/Right move by cells). Use the `view` command to switch between the multi-column mode and a detailed list with type/size/modification time. Dotfiles starting with `.` are shown by default; `hidden` toggles them. View mode, sort order, and the dotfile toggle persist with the layout. Directory contents are read on a background thread and show `(loading...)` while loading, so the UI is not blocked. Hover highlighting, Shift range selection, alphanumeric type-ahead jump, and Enter/double-click opening are all supported in multi-column mode.
 - **Automatic filesystem refresh**: directory panels remember their directory metadata timestamp and are polled about every 750 ms in the background loop; when an external create/delete/rename changes the timestamp, the panel reloads automatically. Polling pauses while a panel is loading or in WDired edit mode so in-progress edits are never clobbered.
-- **Name and content search**: the Search panel has two modes. `find` searches file names recursively by substring; `grep` searches file contents case-insensitively using `rg --files-with-matches` when ripgrep is available, with a built-in substring scan fallback when `rg` is not found. Both produce clickable matching file paths (no line snippets yet), can be cancelled/paused through the task panel, and convert to a File Set with `fset`.
+- **Name and content search**: the Search panel has two modes. `find` searches file names recursively by substring; `grep` searches file contents case-insensitively using `rg --files-with-matches --ignore-case` when ripgrep is available, with a built-in substring scan fallback when `rg` is not found. Both produce clickable matching file paths (no line snippets yet), can be cancelled/paused through the task panel, and convert to a File Set with `fset` or `collect` (the latter collects only currently visible/filtered search results). `filter` narrows the displayed results by substring. The default Search bar is `find filter collect close`; `grep` and `fset` remain available via completion/Help or by adding them to the bar. In an Editor panel, `find` searches the editor buffer itself and selects the next match (wrapping around) instead of opening a search panel.
 - **WDired editable file list**: in a directory panel, `wdir` turns the file list itself into an editable multiline buffer (one file name per line) without touching the filesystem. The panel header shows `WDired <path> · N file(s) · Enter/Ctrl+S commit · Esc cancel`. Edit file names or extensions in place (with normal text editing, selection, undo, copy/paste, IME, and mouse support). `Enter` / `Ctrl+S` / `wdir` builds an exact one-to-one rename plan, validates line count, empty/invalid names, duplicate targets and existing-destination conflicts, then opens the batch-rename confirmation preview; `Esc` discards the edit and restores browsing. Swaps and rename chains are applied with the same conflict-safe two-phase rename as `bren`, and File Set paths are remapped on success.
-- **File Set (`+Files`)**: a special character-buffer panel listing arbitrary paths from any location (not limited to one parent directory). Its default command bar is `add cp mv rm ren export hash clear close`.
+- **File Set (`+Files`)**: a special character-buffer panel listing arbitrary paths from any location (not limited to one parent directory). Its default command bar is `add remove cp mv ren close`.
   - Drag selected files from any directory panel and drop them anywhere on a File Set panel to add them without copying or moving; duplicate paths are ignored. Dropping OS files onto a focused File Set panel also adds them.
   - Click a path, or move with `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` and press `Enter`, to open the file or navigate to the directory.
-  - `fset` creates a new File Set: from a Dir panel it uses the current selection, from a Search panel it converts all current results, and from a column/global context it opens an empty set. `add` accepts `;`-separated paths or loads a previously exported `.fset` file. `export` writes the paths one per line; `save` also exports in a File Set context.
-  - `cp`, `mv`, `rm`, `ren`, and `hash` act on the whole set. `ren` uses the same batch-rename template as `bren` and remaps the set paths after a successful rename. Paths and panel state persist with the layout; missing paths are shown in the error color.
+  - `remove` only removes the selected entry from the set; it never touches disk. `rm` (available via Help/completion or added to the command bar) is the destructive disk operation that moves files to the Recycle Bin on Windows.
+  - `fset` creates a new File Set: from a Dir panel it uses the current selection, from a Search panel it converts all current results, and from a column/global context it opens an empty set. `collect` creates a set from visible/filtered search results. `add` accepts `;`-separated paths or loads a previously exported `.fset` file. `export` writes the paths one per line; `save` also exports in a File Set context.
+  - `cp`, `mv`, `rm`, `ren`, and `hash` act on the whole set when invoked; `export`, `hash`, `clear`, `rm`, `fset`, and `wdir`-style advanced actions stay callable even when not in the minimal default bar. `ren` uses the same batch-rename template as `bren` and remaps the set paths after a successful rename. Paths and panel state persist with the layout; missing paths are shown in the error color.
 - **Recycle Bin delete**: on Windows, confirmed `rm`/File Set delete operations move items to the OS Recycle Bin via `SHFileOperationW` with `FOF_ALLOWUNDO` instead of permanently unlinking them; other platforms fall back to the regular delete task. The low-level Scheme `fs-delete` helper remains a permanent programmatic recursive delete.
 - **Per-file conflict resolution**: when one or more copy/move destinations already exist, a modal walks through each conflict individually (`File conflict 1/N`) with Overwrite / Skip / Cancel choices instead of forcing one overwrite-all or skip-all decision; non-conflicting sources are transferred after all conflicts are resolved. Cancel aborts the pending transfer before any task starts.
 - **Operation log and safe undo**: completed background tasks and rename operations are appended to a session operation log. `log` opens an Output panel listing entries (`[undoable]` / `[undone]`). Single `ren`, inline `F2`, batch `bren`, and WDired commits record reversible rename plans; `undo` reverses the latest reversible rename only after checking that its sources still exist and old destinations will not overwrite unrelated files, then refreshes directories and remaps File Sets. Copy/move/delete tasks are logged but not automatically undone.
@@ -124,18 +126,21 @@ cargo run --release
 
 ### Default Command Bars
 
-Command names are kept short to fit narrow columns. Defaults:
+Command names are kept short to fit narrow columns. The default bars are minimal presets; all other commands remain callable through completion, the `help` panel, or by editing a command bar:
 
-- Global: `col run hash cmp undo log`
-- Column: `dir fset edit repl tasks find term colleft colright close`
-- Directory panel: `up cp mv rm ren bren wdir mkdir touch ls paste view fset close`
-- File Set panel: `add cp mv rm ren export hash clear close`
-- Editor panel: `save close`
+- Global: `col tasks help`
+- Column: `dir edit term repl close`
+- Directory panel: `view find mkdir cp mv ren rm close`
+- File Set panel: `add remove cp mv ren close`
+- Editor panel: `save find close`
 - REPL panel: `stop clear close`
-- Tasks panel: `clear close`
-- Search panel: `find grep fset clear close`
+- Tasks panel: `pause cancel clear close`
+- Search panel: `find filter collect close`
+- Help panel: `filter clear close`
 - Output panel: `close`
 - Terminal panel: `clear close`
+
+Optional commands such as `up ls touch paste sort filter hidden bren wdir hash cmp run colleft colright fset grep add export clear undo log`, and the destructive `rm` in File Set contexts, are intentionally not shown in every default bar; type them in edit mode (`Ctrl+Space` completion) or find them in `help`.
 
 All built-in commands can be edited into any command bar (the only syntax restriction is space-separated function names, case-insensitive):
 
@@ -143,7 +148,7 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | --- | --- |
 | `ls` | Refresh the current directory panel |
 | `up` | Go to the parent directory |
-| `open` | Open the directory or file under the cursor |
+| `open` | Open the directory or file under the cursor / selected File Set path |
 | `cp` / `mv` | Copy/move the selection or all File Set paths to a destination path entered at the prompt; defaults to another directory panel's path |
 | `rm` | Move the selection or all File Set paths to the Recycle Bin on Windows (permanent delete elsewhere) after confirmation |
 | `ren` | Rename one selected directory entry, or batch-rename all File Set paths using a template |
@@ -154,19 +159,23 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `hidden` | Toggle visibility of dotfiles starting with `.` (shown by default) |
 | `sort` | Cycle sorting by name / size / time |
 | `view` | Toggle between the detail-free multi-column directory view and the detailed list |
-| `filter` | Filter the directory panel by name substring |
-| `find` | Prompt for a file-name pattern in a search panel; in other contexts open a new search panel |
+| `filter` | Filter directory entries, existing Search results, or Help commands by substring |
+| `find` | In a Directory opens a name search panel; in Search prompts a name pattern; in Editor searches/selects the next buffer match; in Help filters the command list |
 | `grep` | Prompt for a content pattern; searches file contents with ripgrep (or the built-in fallback) and opens a Search panel if needed |
 | `fset` | Create a File Set panel from the current directory selection or search results; elsewhere open an empty File Set |
+| `collect` | Create a File Set from the currently visible/filtered Search results |
 | `add` | Add `;`-separated paths or load a `.fset` file into the current File Set |
+| `remove` | Remove the selected entry from the current File Set without touching disk |
 | `export` | Export the current File Set paths to a `.fset` text file |
 | `undo` | Safely reverse the latest reversible rename operation |
 | `log` | Open an Output panel with the current session's operation log |
-| `clear` | Clear directory filter, REPL output, finished tasks, search results, or a File Set |
+| `help` | Open a searchable command discovery panel for the current context |
+| `pause` | Pause or resume the selected task in a Tasks panel |
+| `cancel` | Cancel the selected task in a Tasks panel |
+| `clear` | Clear directory filter, REPL output, finished tasks, search results/filter, File Set, terminal, or Help filter |
 | `close` | Close the panel; in a column command bar, close the whole column (confirm if unsaved changes) |
 | `col` | Add a column |
-| `dir` / `repl` / `tasks` | Add the corresponding panel to the current column |
-| `edit` | Immediately open a new blank untitled editor buffer in the current column (no path prompt) |
+| `dir` / `edit` / `term` / `repl` / `tasks` | Create the corresponding panel (or column, for `col`) in the current column |
 | `stop` | Interrupt a running Scheme evaluation (also `Ctrl+C` in the REPL) |
 | `bren` | Batch rename: enter a `{n}` / `{name}` / `{ext}` / `{old}` template, preview first, then confirm |
 | `hash` | Submit background FNV-1a 64 hash tasks for selected files or File Set paths |
@@ -176,7 +185,7 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `colleft` / `colright` | Move the current column one position left/right |
 | `term` | Open a terminal protocol panel in the current column (Windows ConPTY; runs the command in Scheme variable `term-command` with title from `term-title`) |
 
-`cp`/`mv` default to another directory panel's path when one exists. Existing destination files open a per-file conflict flow (`Overwrite` or `Skip` for each conflict, `Cancel` aborts the whole pending transfer before tasks start). `rm` shows a confirmation dialog first and moves items to the Recycle Bin on Windows; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. WDired (`wdir`) edits the directory list itself as a multiline buffer and only builds the rename plan on commit (`Enter` / `Ctrl+S` / `wdir`); validation catches changed line counts, empty names, path separators, duplicate targets, and existing-destination conflicts before the preview confirmation, while `Esc` discards the edit. A File Set can gather paths from multiple directories, convert search results with `fset`, export/import a `.fset` text list, and run `cp`/`mv`/`rm`/`ren`/`hash` over all members; its paths are persisted with the workspace layout and remapped after batch rename. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
+`help` opens a `Commands / <context>` buffer with typing-to-filter, `Up`/`Down` selection, and `Enter`/double-click execution in the originating context; it shows metadata tags and user-defined Scheme procedures alongside contextual built-ins. `pause` toggles pause/resume on the selected Tasks-panel task (`Up`/`Down`/`Home`/`End` or click selects a task; `cancel` stops it). `collect` creates a File Set from filtered search results, while `remove` only removes an entry from a File Set. `cp`/`mv` default to another directory panel's path when one exists. Existing destination files open a per-file conflict flow (`Overwrite` or `Skip` for each conflict, `Cancel` aborts the whole pending transfer before tasks start). `rm` shows a confirmation dialog first and moves items to the Recycle Bin on Windows; `ren` / `mkdir` / `touch` show prompts and refresh the directory. Batch rename completes safely in two phases (supporting name swaps) and previews the first few changes before applying. WDired (`wdir`) edits the directory list itself as a multiline buffer and only builds the rename plan on commit (`Enter` / `Ctrl+S` / `wdir`); validation catches changed line counts, empty names, path separators, duplicate targets, and existing-destination conflicts before the preview confirmation, while `Esc` discards the edit. A File Set can gather paths from multiple directories, convert search results with `fset`, export/import a `.fset` text list, and run `cp`/`mv`/`rm`/`ren`/`hash` over all members; its paths are persisted with the workspace layout and remapped after batch rename. `hash` / `cmp` / `run` results appear in the task panel and status bar; `run` opens an output panel on completion and strips ANSI escape sequences from the output. When `run` receives an interactive shell (such as `pwsh` / `powershell` / `cmd` / `bash`), it opens a terminal panel instead, avoiding stdin/stdout redirection issues with shell profile/ReadLine initialization and avoiding an extra console window. Search result rows are clickable to open files or directories.
 
 ## Shared Scheme Kernel
 
@@ -188,7 +197,7 @@ Zero-argument built-ins that act on the current invocation context (using the sa
 
 ```
 ls up open cp mv rm ren bren wdir mkdir touch save close
-col dir edit repl tasks find grep fset add export undo log hidden sort view filter clear stop
+col dir edit repl tasks find grep fset collect add remove export undo log help pause cancel hidden sort view filter clear stop
 hash cmp paste run term colleft colright
 ```
 
@@ -273,8 +282,8 @@ The script also writes a clean high-resolution screenshot (without the synthetic
 | `src/layout.rs` | Pure geometry: column/panel rectangles, title prefixes, command bars, top-right drag squares, divider hit zones, proportional sizing |
 | `src/workspace.rs` | Workspace model: columns, panels, focus, explicit contexts, add/remove/move/resize, layout snapshot restore |
 | `src/buffer.rs` | Unified logical character buffer: wraps Canvat `TextInputState` editing core and overlays semantic style spans, executable hotspots, row selection, vector decorations, and custom rendering |
-| `src/commands.rs` | Command-bar lexical tokenization (function names only), defined/undefined annotations, invocation context descriptions |
-| `src/panels.rs` | Directory, editor, REPL, task, search (name/content modes), File Set, and output panel state and logical-buffer content generation; WDired edit buffers and batch rename planning/rollback; directory watch timestamps |
+| `src/commands.rs` | Command-bar lexical tokenization (function names only), defined/undefined annotations, invocation context descriptions, contextual command metadata catalog |
+| `src/panels.rs` | Directory, editor, REPL, task (selectable), search (name/content/filter modes), File Set, Help, and output panel state and logical-buffer content generation; WDired edit buffers and batch rename planning/rollback; directory watch timestamps |
 | `src/fs_ops.rs` | Synchronous filesystem primitives: conflict checks, chunked copy progress, cancel/pause, recursive copy/delete, Recycle Bin move, hash, compare, recursive name/content search, directory/file listing |
 | `src/tasks.rs` | Background task queue: max 2 concurrent tasks with queuing, copy/move/delete/recycle/hash/compare/search/content-search/process tasks, progress, cancel, pause/resume |
 | `src/ipc.rs` | Transport-agnostic IPC/plugin request, response, and event types |
@@ -311,11 +320,12 @@ Tests run headlessly and off-screen: layout/command/buffer/task/filesystem/searc
 - Search results are file paths only (no line numbers/snippets); name search matches substrings, content search uses ripgrep with `--ignore-case` when available and falls back to a case-insensitive substring scan of text-like files up to 16 MiB. Both run in the task queue and can be cancelled/paused.
 - Recycle Bin support is Windows-only; other platforms use permanent delete. Automatic directory refresh is timestamp-polling based (about 750 ms) rather than OS change notifications, so external changes may take up to a second to appear and edits to existing file contents are not watched.
 - The task queue runs at most 2 active tasks by default and queues the rest; pausing an external process pauses polling but still depends on its own output to finish.
-- Editor undo uses lightweight snapshots; syntax highlighting, search/replace UI, and encoding conversion are not implemented.
+- Editor undo uses lightweight snapshots; `find` selects the next case-insensitive text match and wraps around, but interactive replace UI, syntax highlighting, and encoding conversion are not implemented.
 - REPL completion currently uses global bindings, built-ins, and macros from the shared environment and does not resolve unevaluated local `let` / `lambda` lexical variables; REPL input is still single-line.
 - New untitled buffers persist their text with the layout, but multiple untitled panels share the same title; saving does not overwrite an existing path.
 - The IPC/plugin boundary is currently in-process request/response types and an event queue, with no named-pipe/local-socket transport or dynamic host loading.
-- Search panel results and task list state do not persist with the workspace layout; output panel text and File Set panel paths are saved with the layout, and very large external command output can make the state file large.
+- Search panel results and task list state do not persist with the workspace layout; Help panels are session-only and are dropped on restore; output panel text and File Set panel paths are saved with the layout, and very large external command output can make the state file large.
+- Help lists contextual built-in metadata and user-defined Scheme procedures, but command metadata is optional and there is no hover-tooltip/disabled-command enforcement yet; command bars still contain only space-separated names, not argument expressions.
 - File Sets are flat path lists with no glob syntax inside `add` (use Scheme `(list-files ...)` plus `filter` for predicates); copy/move/delete tasks change the filesystem asynchronously and do not automatically prune entries that become missing (missing paths are shown in the error color), while batch rename does remap set paths.
 - WDired currently edits file names and extensions in place within the same directory; changing permissions or moving entries to another path is not implemented yet, and the editable line count is fixed (add/remove files with normal directory commands instead).
 - Directories are read in one background pass; very large directories show `(loading...)` until the first load completes and cannot browse partial contents during that time.
