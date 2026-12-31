@@ -161,6 +161,22 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         asynchronous: false,
     },
     CommandMeta {
+        name: "more",
+        summary: "Open the quick command selector",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "locate",
+        summary: "Quickly locate and open a file or directory",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
         name: "preview",
         summary: "Open or focus the persistent Preview panel",
         contexts: ALL,

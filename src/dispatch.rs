@@ -16,6 +16,7 @@ pub enum ActionSource {
     Scheme,
     Ipc,
     Headless,
+    Picker,
     Internal,
 }
 
@@ -28,6 +29,7 @@ impl ActionSource {
             ActionSource::Scheme => "Scheme",
             ActionSource::Ipc => "IPC",
             ActionSource::Headless => "headless",
+            ActionSource::Picker => "quick picker",
             ActionSource::Internal => "internal",
         }
     }

@@ -13,6 +13,7 @@ pub mod keymap;
 pub mod layout;
 pub mod panels;
 pub mod pattern;
+pub mod quick_pick;
 pub mod scheme;
 pub mod tasks;
 pub mod terminal;

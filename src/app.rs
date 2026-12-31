@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use canvat::{
@@ -15,6 +16,7 @@ use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, Tas
 use crate::commands::{InvocationContext, analyze_command_bar, is_command_name};
 use crate::dispatch::{
     ActionRequest, ActionSource, CommandAvailability, check_context_availability, command_summary,
+    metadata_for,
 };
 use crate::file_view::{FileView, FileViewKind, FileViewOpenTarget};
 use crate::fs_ops::{SearchHit, SearchOptions};
@@ -24,6 +26,7 @@ use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{
     EditorPanel, HelpPanel, SearchMode, apply_batch_rename, build_batch_rename_pairs,
 };
+use crate::quick_pick::{LOCATE_PATH_LIMIT, LocateEntry, locate_label, spawn_locate_scan};
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
@@ -248,6 +251,168 @@ enum ModalKeyAction {
     SubmitConfirmSkip,
     SubmitConfirmOverwriteAll,
     SubmitConfirmSkipAll,
+    SubmitQuickPick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickPickKind {
+    Command,
+    Locate,
+}
+
+#[derive(Clone, Debug)]
+enum QuickPickValue {
+    Command(String),
+    Path(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+struct QuickPickItem {
+    label: String,
+    detail: String,
+    value: QuickPickValue,
+    unavailable: Option<String>,
+}
+
+struct QuickPickState {
+    kind: QuickPickKind,
+    title: String,
+    input: LogicalBuffer,
+    context: InvocationContext,
+    items: Vec<QuickPickItem>,
+    filtered: Vec<usize>,
+    selected: usize,
+    loading: bool,
+    capped: bool,
+    error: Option<String>,
+    receiver: Option<Receiver<Vec<LocateEntry>>>,
+    root: Option<PathBuf>,
+}
+
+impl QuickPickState {
+    fn refresh_filtered(&mut self, reset_selection: bool) {
+        let query = self.input.text().trim().to_string();
+        if query.is_empty() {
+            self.filtered = (0..self.items.len()).collect();
+        } else {
+            let needle_lower = query.to_lowercase();
+            let mut scored: Vec<(i32, usize)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    if let Some((score, _)) = fuzzy_match_indices(&item.label, &query) {
+                        Some((score, index))
+                    } else if item.detail.to_lowercase().contains(&needle_lower) {
+                        Some((10_000, index))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+            self.filtered = scored.into_iter().map(|(_, index)| index).collect();
+        }
+        if reset_selection || self.filtered.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+        }
+        self.error = None;
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max = self.filtered.len().saturating_sub(1) as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, max) as usize;
+    }
+
+    fn set_selection(&mut self, index: usize) {
+        if self.filtered.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(self.filtered.len() - 1);
+        }
+    }
+
+    fn selected_item(&self) -> Option<&QuickPickItem> {
+        let index = *self.filtered.get(self.selected)?;
+        self.items.get(index)
+    }
+
+    fn visible_start(&self, rows: usize) -> usize {
+        if rows == 0 || self.filtered.len() <= rows {
+            return 0;
+        }
+        let max_start = self.filtered.len() - rows;
+        self.selected.saturating_sub(rows / 2).min(max_start)
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let previous_label = self.selected_item().map(|item| item.label.clone());
+        let mut changed = false;
+        let mut disconnected = false;
+        if let Some(receiver) = &self.receiver {
+            loop {
+                match receiver.try_recv() {
+                    Ok(batch) => {
+                        for entry in batch {
+                            if self.items.len() >= LOCATE_PATH_LIMIT {
+                                self.capped = true;
+                                continue;
+                            }
+                            let mut label = locate_label(&root, &entry.path);
+                            if entry.is_dir {
+                                label.push('/');
+                            }
+                            self.items.push(QuickPickItem {
+                                label,
+                                detail: if entry.is_dir {
+                                    "directory".into()
+                                } else {
+                                    "file".into()
+                                },
+                                value: QuickPickValue::Path(entry.path),
+                                unavailable: None,
+                            });
+                            changed = true;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.receiver = None;
+            self.loading = false;
+            if self.items.len() >= LOCATE_PATH_LIMIT {
+                self.capped = true;
+            }
+        }
+        if changed {
+            // Preserve the highlighted row when the scan streams more results.
+            self.refresh_filtered(false);
+            if let Some(label) = previous_label
+                && let Some(position) = self.filtered.iter().position(|index| {
+                    self.items
+                        .get(*index)
+                        .is_some_and(|item| item.label == label)
+                })
+            {
+                self.selected = position;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +450,7 @@ enum Modal {
         purpose: ConfirmPurpose,
         allow_skip: bool,
     },
+    QuickPick(Box<QuickPickState>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1140,6 +1306,7 @@ impl EngawaApp {
         }
         self.workspace.poll_directory_loads();
         self.workspace.sync_preview_panels();
+        self.poll_quick_pick_scan();
         self.flush_pending_clipboards(ctx);
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
@@ -2732,6 +2899,14 @@ impl EngawaApp {
                 self.workspace.sync_preview_panels();
                 self.set_status("Preview: Follow mode");
             }
+            "more" => {
+                self.open_command_picker(context.clone());
+                self.set_status("Quick command selector");
+            }
+            "locate" => {
+                self.open_locate_picker(context.clone());
+                self.set_status("Quick file locator");
+            }
             "help" => {
                 let scope = context.command_context();
                 let builtins: BTreeSet<String> =
@@ -3596,6 +3771,202 @@ impl EngawaApp {
             purpose,
             error: None,
         });
+    }
+
+    fn build_quick_command_items(&self, context: &InvocationContext) -> Vec<QuickPickItem> {
+        let mut items: Vec<QuickPickItem> = self
+            .defined
+            .iter()
+            .filter(|name| is_command_name(name))
+            .map(|name| {
+                let mut detail = metadata_for(name)
+                    .map(|meta| meta.summary.to_string())
+                    .unwrap_or_else(|| "Scheme command".into());
+                let shortcuts = self.keymap.shortcuts_for_command(name);
+                if !shortcuts.is_empty() {
+                    detail.push_str("  ·  ");
+                    detail.push_str(&shortcuts.join(", "));
+                }
+                let availability = self.command_availability(name, context);
+                let unavailable = if availability.is_available() {
+                    None
+                } else {
+                    Some(
+                        availability
+                            .reason()
+                            .unwrap_or("unavailable in this context")
+                            .to_string(),
+                    )
+                };
+                QuickPickItem {
+                    label: name.clone(),
+                    detail,
+                    value: QuickPickValue::Command(name.clone()),
+                    unavailable,
+                }
+            })
+            .collect();
+        items.sort_by(|left, right| left.label.cmp(&right.label));
+        items
+    }
+
+    fn open_command_picker(&mut self, context: InvocationContext) {
+        let items = self.build_quick_command_items(&context);
+        let title = format!("Commands · {}", context.command_context().label());
+        let mut state = QuickPickState {
+            kind: QuickPickKind::Command,
+            title,
+            input: LogicalBuffer::editable(true),
+            context,
+            items,
+            filtered: Vec::new(),
+            selected: 0,
+            loading: false,
+            capped: false,
+            error: None,
+            receiver: None,
+            root: None,
+        };
+        state.refresh_filtered(true);
+        self.repl_completion = None;
+        self.command_completion = None;
+        self.workspace.focus_command = None;
+        self.modal = Some(Modal::QuickPick(Box::new(state)));
+    }
+
+    fn locate_root_for_context(&self, context: &InvocationContext) -> PathBuf {
+        let focus_pid = if matches!(context, InvocationContext::Global) {
+            self.workspace.focus_panel
+        } else {
+            None
+        };
+        let pid = Self::context_panel_id(context).or(focus_pid);
+        let from_panel = pid
+            .and_then(|pid| self.workspace.panel(pid))
+            .and_then(|panel| match &panel.content {
+                PanelContent::Directory(dir) => Some(dir.path.clone()),
+                PanelContent::Search(search) => Some(search.root.clone()),
+                PanelContent::FileSet(file_set) => file_set
+                    .selected_path()
+                    .and_then(|path| path.parent().map(Path::to_path_buf))
+                    .or_else(|| {
+                        file_set
+                            .paths
+                            .first()
+                            .and_then(|path| path.parent().map(Path::to_path_buf))
+                    }),
+                PanelContent::Editor(editor) => editor
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent().map(Path::to_path_buf)),
+                PanelContent::Preview(preview) => preview.path.as_ref().and_then(|path| {
+                    if path.is_dir() {
+                        Some(path.clone())
+                    } else {
+                        path.parent().map(Path::to_path_buf)
+                    }
+                }),
+                PanelContent::Terminal(terminal) => Some(terminal.cwd().to_path_buf()),
+                _ => None,
+            })
+            .filter(|path| path.is_dir());
+        from_panel
+            .or_else(|| self.workspace.first_directory_path())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn open_locate_picker(&mut self, context: InvocationContext) {
+        let root = self.locate_root_for_context(&context);
+        let receiver = spawn_locate_scan(root.clone());
+        let title = format!("Locate in {}", root.display());
+        let mut state = QuickPickState {
+            kind: QuickPickKind::Locate,
+            title,
+            input: LogicalBuffer::editable(true),
+            context,
+            items: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            loading: true,
+            capped: false,
+            error: None,
+            receiver: Some(receiver),
+            root: Some(root),
+        };
+        state.refresh_filtered(true);
+        self.repl_completion = None;
+        self.command_completion = None;
+        self.workspace.focus_command = None;
+        self.modal = Some(Modal::QuickPick(Box::new(state)));
+    }
+
+    fn submit_quick_pick(&mut self) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        let Modal::QuickPick(mut state) = modal else {
+            self.modal = Some(modal);
+            return;
+        };
+        let Some(item) = state.selected_item().cloned() else {
+            state.error = Some("No matching item".into());
+            self.modal = Some(Modal::QuickPick(state));
+            return;
+        };
+        match item.value {
+            QuickPickValue::Command(name) => {
+                if let Some(reason) = item.unavailable {
+                    state.error = Some(format!("{name}: {reason}"));
+                    self.modal = Some(Modal::QuickPick(state));
+                    return;
+                }
+                let context = state.context;
+                if let Err(err) =
+                    self.dispatch_action(ActionRequest::new(name, context, ActionSource::Picker))
+                {
+                    self.set_error(err);
+                }
+            }
+            QuickPickValue::Path(path) => {
+                let context = state.context;
+                if let Err(err) = self.open_located_path(&path, &context) {
+                    self.set_error(err);
+                }
+            }
+        }
+    }
+
+    fn open_located_path(
+        &mut self,
+        path: &Path,
+        context: &InvocationContext,
+    ) -> Result<(), String> {
+        let focus_pid = if matches!(context, InvocationContext::Global) {
+            self.workspace.focus_panel
+        } else {
+            None
+        };
+        let pid = Self::context_panel_id(context).or(focus_pid);
+        let column = pid
+            .and_then(|pid| self.workspace.panel_column(pid))
+            .or_else(|| self.target_column_for_context(context));
+        let directory_context = pid.filter(|pid| {
+            path.is_dir()
+                && self
+                    .workspace
+                    .panel(*pid)
+                    .is_some_and(|panel| matches!(panel.content, PanelContent::Directory(_)))
+        });
+        self.open_path_at(path, column, directory_context, None)
+    }
+
+    fn poll_quick_pick_scan(&mut self) {
+        if let Some(Modal::QuickPick(state)) = self.modal.as_mut()
+            && state.kind == QuickPickKind::Locate
+        {
+            state.poll_scan();
+        }
     }
 
     fn open_path_prompt(&mut self, pid: PanelId) {
@@ -5567,6 +5938,48 @@ impl EngawaApp {
                     _ => ModalKeyAction::None,
                 }
             }
+            Modal::QuickPick(state) => match key.key {
+                Key::Esc => ModalKeyAction::Cancel,
+                Key::Enter => ModalKeyAction::SubmitQuickPick,
+                Key::Up => {
+                    state.move_selection(-1);
+                    ModalKeyAction::None
+                }
+                Key::Down => {
+                    state.move_selection(1);
+                    ModalKeyAction::None
+                }
+                Key::PageUp => {
+                    state.move_selection(-8);
+                    ModalKeyAction::None
+                }
+                Key::PageDown => {
+                    state.move_selection(8);
+                    ModalKeyAction::None
+                }
+                Key::Home => {
+                    state.set_selection(0);
+                    ModalKeyAction::None
+                }
+                Key::End => {
+                    state.set_selection(usize::MAX);
+                    ModalKeyAction::None
+                }
+                Key::Tab => {
+                    state.move_selection(if key.shift { -1 } else { 1 });
+                    ModalKeyAction::None
+                }
+                Key::BackTab => {
+                    state.move_selection(-1);
+                    ModalKeyAction::None
+                }
+                _ => {
+                    if state.input.handle_key(key, ctx.ticks()) {
+                        state.refresh_filtered(true);
+                    }
+                    ModalKeyAction::None
+                }
+            },
         }
     }
 
@@ -5754,6 +6167,7 @@ impl EngawaApp {
                 ModalKeyAction::SubmitConfirmSkip => self.submit_confirm(ctx, true),
                 ModalKeyAction::SubmitConfirmOverwriteAll => self.submit_confirm_all(false),
                 ModalKeyAction::SubmitConfirmSkipAll => self.submit_confirm_all(true),
+                ModalKeyAction::SubmitQuickPick => self.submit_quick_pick(),
                 ModalKeyAction::None => {}
             }
             return;
@@ -6355,6 +6769,7 @@ impl EngawaApp {
         let modal_kind = match self.modal.as_ref() {
             Some(Modal::Prompt { .. }) => 1,
             Some(Modal::Confirm { .. }) => 2,
+            Some(Modal::QuickPick(_)) => 3,
             None => 0,
         };
         if modal_kind != 0 {
@@ -6369,6 +6784,31 @@ impl EngawaApp {
                         && let Some(Modal::Prompt { input, .. }) = self.modal.as_mut()
                     {
                         input.cursor_from_screen(m.x, m.y);
+                    }
+                }
+            } else if modal_kind == 3 {
+                if matches!(m.kind, MouseKind::Down(MouseButton::Left)) {
+                    let rect = quick_pick_rect(width, height);
+                    let input_rect = quick_pick_input_rect(rect);
+                    let list_rect = quick_pick_list_rect(rect);
+                    if input_rect.contains(m.x, m.y) {
+                        if let Some(Modal::QuickPick(state)) = self.modal.as_mut() {
+                            state.input.cursor_from_screen(m.x, m.y);
+                        }
+                    } else if list_rect.contains(m.x, m.y) {
+                        let row = usize::from(m.y.saturating_sub(list_rect.y));
+                        let mut submit = false;
+                        if let Some(Modal::QuickPick(state)) = self.modal.as_mut() {
+                            let start = state.visible_start(list_rect.h as usize);
+                            let index = start + row;
+                            if index < state.filtered.len() {
+                                state.set_selection(index);
+                                submit = m.clicks >= 2;
+                            }
+                        }
+                        if submit {
+                            self.submit_quick_pick();
+                        }
                     }
                 }
             } else if matches!(m.kind, MouseKind::Down(MouseButton::Left)) {
@@ -8734,6 +9174,12 @@ impl EngawaApp {
             }
             return;
         }
+        if let Some(Modal::QuickPick(state)) = self.modal.as_mut() {
+            if state.input.paste_text(&text) {
+                state.refresh_filtered(true);
+            }
+            return;
+        }
         if self.modal.is_some() {
             return;
         }
@@ -8801,6 +9247,7 @@ impl EngawaApp {
         let has_modal = match self.modal.as_ref() {
             Some(Modal::Prompt { .. }) => 1,
             Some(Modal::Confirm { .. }) => 2,
+            Some(Modal::QuickPick(_)) => 3,
             None => 0,
         };
         if has_modal == 0 {
@@ -8926,7 +9373,7 @@ impl EngawaApp {
                     Style::new().fg(p.error).bold(),
                 );
             }
-        } else {
+        } else if has_modal == 2 {
             let (title, message, allow_skip, dangerous) = match self.modal.as_ref() {
                 Some(Modal::Confirm {
                     title,
@@ -9018,6 +9465,110 @@ impl EngawaApp {
                 hint,
                 Style::new().fg(p.muted),
             );
+        } else {
+            let ticks = self.ticks;
+            let rect = quick_pick_rect(width, height);
+            view.cover(rect, Style::new().fg(p.text).bg(p.popup));
+            view.outline(rect, Line::medium(p.border));
+            let Some(Modal::QuickPick(state)) = self.modal.as_mut() else {
+                return;
+            };
+            view.print(
+                rect.x.saturating_add(2),
+                rect.y.saturating_add(1),
+                &fit_line(&state.title, rect.w.saturating_sub(4) as usize),
+                Style::new().fg(p.text).bold(),
+            );
+            view.print(
+                rect.x.saturating_add(2),
+                rect.y.saturating_add(2),
+                ">",
+                Style::new().fg(p.accent).bold(),
+            );
+            let input_rect = quick_pick_input_rect(rect);
+            state
+                .input
+                .render(view, input_rect, &p, p.input, true, ticks);
+            let list_rect = quick_pick_list_rect(rect);
+            let rows = list_rect.h as usize;
+            let start = state.visible_start(rows);
+            let list_width = list_rect.w.saturating_sub(2) as usize;
+            for row in 0..rows {
+                let index = start + row;
+                let Some(item_index) = state.filtered.get(index).copied() else {
+                    break;
+                };
+                let Some(item) = state.items.get(item_index) else {
+                    continue;
+                };
+                let y = list_rect.y.saturating_add(row as u16);
+                let selected = index == state.selected;
+                let style = if selected {
+                    Style::new().fg(p.background).bg(p.accent).bold()
+                } else if item.unavailable.is_some() {
+                    Style::new().fg(p.dim)
+                } else {
+                    Style::new().fg(p.text)
+                };
+                if selected {
+                    view.fill_style(Rect::new(list_rect.x, y, list_rect.w, 1), style);
+                }
+                let row_text = if item.detail.is_empty() {
+                    item.label.clone()
+                } else {
+                    format!("{}  {}", item.label, item.detail)
+                };
+                view.print(
+                    list_rect.x.saturating_add(1),
+                    y,
+                    &fit_line(&row_text, list_width),
+                    style,
+                );
+            }
+            let status_y = rect.bottom().saturating_sub(2);
+            let status = if let Some(err) = &state.error {
+                format!("! {err}")
+            } else if state.loading {
+                format!("Scanning... {} path(s) found", state.items.len())
+            } else if state.filtered.is_empty() {
+                "No matches".into()
+            } else {
+                let capped = if state.capped {
+                    format!(" (capped at {LOCATE_PATH_LIMIT})")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} / {} result(s){}",
+                    state.selected + 1,
+                    state.filtered.len(),
+                    capped
+                )
+            };
+            view.print(
+                rect.x.saturating_add(2),
+                status_y,
+                &fit_line(&status, rect.w.saturating_sub(4) as usize),
+                Style::new().fg(if state.error.is_some() {
+                    p.error
+                } else {
+                    p.muted
+                }),
+            );
+            let hint = match state.kind {
+                QuickPickKind::Command => {
+                    "Type to filter  ·  Up/Down select  ·  Enter run  ·  Esc cancel"
+                }
+                QuickPickKind::Locate => {
+                    "Type to filter paths  ·  Up/Down select  ·  Enter open  ·  Esc cancel"
+                }
+            };
+            view.print(
+                rect.x.saturating_add(2),
+                rect.bottom().saturating_sub(1),
+                &fit_line(hint, rect.w.saturating_sub(4) as usize),
+                Style::new().fg(p.muted),
+            );
         }
     }
 }
@@ -9073,6 +9624,36 @@ fn modal_geometry(width: u16, height: u16) -> (Rect, Rect) {
     let y = height.saturating_sub(h) / 2;
     let rect = Rect::new(x, y, w, h);
     (rect, rect)
+}
+
+fn quick_pick_rect(width: u16, height: u16) -> Rect {
+    let w = width.saturating_sub(8).clamp(36.min(width), 92).min(width);
+    let h = height
+        .saturating_sub(6)
+        .clamp(9.min(height), 20)
+        .min(height);
+    let x = width.saturating_sub(w) / 2;
+    let y = height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn quick_pick_input_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x.saturating_add(4),
+        rect.y.saturating_add(2),
+        rect.w.saturating_sub(6),
+        1,
+    )
+}
+
+fn quick_pick_list_rect(rect: Rect) -> Rect {
+    let rows = rect.h.saturating_sub(6).max(1);
+    Rect::new(
+        rect.x.saturating_add(2),
+        rect.y.saturating_add(4),
+        rect.w.saturating_sub(4),
+        rows,
+    )
 }
 
 fn modal_confirm_rects(width: u16, height: u16) -> (Rect, Rect, Rect) {
@@ -13136,6 +13717,251 @@ mod tests {
             _ => panic!("expected preview panel"),
         }
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn quick_command_selector_filters_shows_shortcuts_and_dispatches() {
+        let base = temp_base("quick-command");
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(dir_panel);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.handle_key(
+            &mut ctx,
+            KeyEvent {
+                key: Key::Char('P'),
+                ctrl: true,
+                alt: false,
+                shift: true,
+            },
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.name.as_str()),
+            Some("more")
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Shortcut)
+        );
+        match &app.modal {
+            Some(Modal::QuickPick(state)) => {
+                assert_eq!(state.kind, QuickPickKind::Command);
+                let find = state
+                    .items
+                    .iter()
+                    .find(|item| item.label == "find")
+                    .expect("find command item");
+                assert!(
+                    find.detail.contains("Find in this directory"),
+                    "{}",
+                    find.detail
+                );
+                assert!(
+                    find.detail.contains("Ctrl+F (Directory)"),
+                    "{}",
+                    find.detail
+                );
+                assert!(state.items.iter().any(|item| item.label == "more"));
+                assert!(state.items.iter().any(|item| item.label == "locate"));
+            }
+            _ => panic!("expected quick command picker"),
+        }
+        for ch in "mkd".chars() {
+            app.handle_key(&mut ctx, test_key(Key::Char(ch)));
+        }
+        {
+            let Some(Modal::QuickPick(state)) = app.modal.as_ref() else {
+                panic!("expected quick command picker");
+            };
+            assert_eq!(state.input.text(), "mkd");
+            assert_eq!(
+                state.selected_item().map(|item| item.label.as_str()),
+                Some("mkdir")
+            );
+        }
+        let mut screen = Buffer::new(120, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let rendered: String = (0..34)
+            .map(|y| (0..120).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Commands"), "{rendered}");
+        assert!(rendered.contains("mkdir"), "{rendered}");
+        assert!(rendered.contains("Create a directory"), "{rendered}");
+
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.name.as_str()),
+            Some("mkdir")
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Picker)
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::Mkdir { .. },
+                ..
+            })
+        ));
+
+        // Commands unavailable in the invocation context stay visible but are
+        // refused when submitted, with the reason shown in the picker.
+        app.modal = None;
+        let search = app.workspace.add_search_panel(None, base.clone());
+        let search_ctx = app.workspace.context_for_panel(search).unwrap();
+        app.execute_action("more", &search_ctx).unwrap();
+        {
+            let Some(Modal::QuickPick(state)) = app.modal.as_mut() else {
+                panic!("expected quick command picker");
+            };
+            state.input.set_text("wdir");
+            state.refresh_filtered(true);
+            let item = state.selected_item().expect("wdir item");
+            assert_eq!(item.label, "wdir");
+            assert!(item.unavailable.is_some());
+        }
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        match &app.modal {
+            Some(Modal::QuickPick(state)) => {
+                assert!(
+                    state
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("wdir")),
+                    "{:?}",
+                    state.error
+                );
+            }
+            _ => panic!("picker should stay open for unavailable command"),
+        }
+        app.handle_key(&mut ctx, test_key(Key::Esc));
+        assert!(app.modal.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn quick_file_locate_scans_filters_and_opens_file_and_directory() {
+        let base = temp_base("quick-locate");
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("alpha.txt"), b"a").unwrap();
+        let main = base.join("src").join("main.rs");
+        std::fs::write(&main, b"fn main() {}\n").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(dir_panel);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let wait_scan = |app: &mut EngawaApp, ctx: &mut crate::headless::HeadlessContext| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                app.process_background(ctx);
+                let done = matches!(
+                    &app.modal,
+                    Some(Modal::QuickPick(state))
+                        if state.kind == QuickPickKind::Locate && !state.loading
+                );
+                if done {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "locate scan did not finish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        app.handle_key(
+            &mut ctx,
+            KeyEvent {
+                key: Key::Char('p'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.name.as_str()),
+            Some("locate")
+        );
+        match &app.modal {
+            Some(Modal::QuickPick(state)) => {
+                assert_eq!(state.kind, QuickPickKind::Locate);
+                assert_eq!(state.root.as_deref(), Some(base.as_path()));
+            }
+            _ => panic!("expected locate picker"),
+        }
+        wait_scan(&mut app, &mut ctx);
+        {
+            let Some(Modal::QuickPick(state)) = app.modal.as_mut() else {
+                panic!("expected locate picker");
+            };
+            let labels: Vec<&str> = state.items.iter().map(|item| item.label.as_str()).collect();
+            assert!(labels.contains(&"alpha.txt"), "{labels:?}");
+            assert!(
+                labels.iter().any(|label| label.ends_with("main.rs")),
+                "{labels:?}"
+            );
+            state.input.set_text("main");
+            state.refresh_filtered(true);
+            assert!(
+                state
+                    .selected_item()
+                    .is_some_and(|item| item.label.ends_with("main.rs")),
+                "{:?}",
+                state.selected_item().map(|item| &item.label)
+            );
+        }
+        let mut screen = Buffer::new(120, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let rendered: String = (0..34)
+            .map(|y| (0..120).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Locate in"), "{rendered}");
+        assert!(rendered.contains("main.rs"), "{rendered}");
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        let editor = app.workspace.focus_panel.expect("editor focused");
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                assert_eq!(editor.path.as_deref(), Some(main.as_path()))
+            }
+            _ => panic!("expected editor panel"),
+        }
+
+        // Locating a directory from a Directory context navigates it in place.
+        let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+        app.execute_action("locate", &dir_ctx).unwrap();
+        wait_scan(&mut app, &mut ctx);
+        {
+            let Some(Modal::QuickPick(state)) = app.modal.as_mut() else {
+                panic!("expected locate picker");
+            };
+            state.input.set_text("src");
+            state.refresh_filtered(true);
+            assert!(
+                state
+                    .selected_item()
+                    .is_some_and(|item| item.label == "src/"),
+                "{:?}",
+                state.selected_item().map(|item| &item.label)
+            );
+        }
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        assert_eq!(app.workspace.focus_panel, Some(dir_panel));
+        match &app.workspace.panel(dir_panel).unwrap().content {
+            PanelContent::Directory(dir) => assert_eq!(dir.path, base.join("src")),
+            _ => panic!("expected directory panel"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

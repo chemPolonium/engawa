@@ -68,7 +68,8 @@ shared command/dispatch/operation pipeline.
 - [x] Follow preview updates as the source Directory/File Set/Search cursor changes; no focus theft
 - [x] Preview content/mode/source persists with layout; dropping/opening a file on Preview switches to Manual
 - [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex` options, `Files` vs `Matches` views (`view`), and Enter/click jumps to the editor at line/column
-- [ ] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locate (`Ctrl+P`)
+- [x] Quick command selector (`Ctrl+Shift+P` / `more`): fuzzy filtering, metadata summaries, keymap shortcuts, context availability reasons, dispatcher `Picker` source
+- [x] Quick file locate (`Ctrl+P` / `locate`): background bounded root scan, relative-path fuzzy filtering, open file/navigate directory, mouse/keyboard modal controls
 - [ ] Properties panel (path, size, timestamps, permissions, links, hash) and Disk Usage panel
 - [ ] Archive browsing (ZIP initially, optional 7-Zip integration)
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard; cross-app drag/drop
@@ -120,6 +121,9 @@ layout persistence) plus richer Search results (match line/column snippets,
 highlighting, case/regex modes, Files/Matches views, editor jumps).
 Completed the lightweight `FileView` contract (`src/file_view.rs`) and routed
 unified scope, selection commands, activation, preview follow/sync, and refresh
-through it. Next: remaining Phase 1 architecture work (separate resource state
-from panel presentation, incremental split of `app.rs`/`panels.rs`, Operation
-Plan panel) or the quick command/file pickers and Properties/Disk Usage panels.
+through it. Added the quick command selector (`more` / `Ctrl+Shift+P`) and
+quick file locator (`locate` / `Ctrl+P`) with shortcuts/availability hints and
+a bounded background path scanner (`src/quick_pick.rs`). Next: remaining Phase 1
+architecture work (separate resource state from panel presentation, incremental
+split of `app.rs`/`panels.rs`, Operation Plan panel) or Properties/Disk Usage
+panels and archive browsing.

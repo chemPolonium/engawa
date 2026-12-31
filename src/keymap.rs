@@ -244,7 +244,8 @@ impl Keymap {
             (KeyScope::Global, "Ctrl+S", "save"),
             (KeyScope::Global, "Ctrl+W", "close"),
             (KeyScope::Global, "F1", "help"),
-            (KeyScope::Global, "Ctrl+Shift+P", "help"),
+            (KeyScope::Global, "Ctrl+Shift+P", "more"),
+            (KeyScope::Global, "Ctrl+P", "locate"),
             (KeyScope::Global, "F3", "preview"),
             (KeyScope::Directory, "F5", "ls"),
             (KeyScope::Directory, "Ctrl+F", "find"),
@@ -288,6 +289,27 @@ impl Keymap {
             .collect();
         bindings.sort();
         bindings
+    }
+
+    /// Shortcut labels currently bound to `command`, global bindings first.
+    pub fn shortcuts_for_command(&self, command: &str) -> Vec<String> {
+        let mut shortcuts: Vec<(u8, String)> = self
+            .bindings
+            .iter()
+            .filter(|((_, _), bound)| bound.eq_ignore_ascii_case(command))
+            .map(|((scope, chord), _)| {
+                let rank = u8::from(*scope != KeyScope::Global);
+                let label = if *scope == KeyScope::Global {
+                    chord.label()
+                } else {
+                    format!("{} ({})", chord.label(), scope.label())
+                };
+                (rank, label)
+            })
+            .collect();
+        shortcuts.sort();
+        shortcuts.dedup();
+        shortcuts.into_iter().map(|(_, label)| label).collect()
     }
 }
 
@@ -364,6 +386,17 @@ mod tests {
             map.bindings_for(KeyScope::Directory)
                 .iter()
                 .any(|(chord, command)| chord == "Ctrl+F" && command == "find")
+        );
+        assert_eq!(
+            map.resolve(
+                &[KeyScope::Global],
+                KeyChord::parse("Ctrl+Shift+P").unwrap()
+            ),
+            Some("more")
+        );
+        assert_eq!(
+            map.shortcuts_for_command("collect"),
+            vec!["Ctrl+G (Directory)", "Ctrl+G (File Set)", "Ctrl+G (Search)"]
         );
     }
 }
