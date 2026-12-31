@@ -479,6 +479,8 @@ fn register_builtins(
     action!("sort");
     action!("dirfirst");
     action!("view");
+    action!("case");
+    action!("regex");
     action!("places");
     action!("fav");
     action!("sysopen");
@@ -983,6 +985,8 @@ const BUILTIN_NAMES: &[&str] = &[
     "hidden",
     "sort",
     "view",
+    "case",
+    "regex",
     "filter",
     "clear",
     "stop",

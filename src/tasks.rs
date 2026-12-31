@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 use canvat::RepaintHandle;
 
 use crate::fs_ops::{
-    CompareResult, FsError, TaskControl, check_destination_conflict, check_disk_space,
-    compare_files_with_progress, copy_path_with_progress, count_entries, delete_path_with_progress,
-    hash_file_with_progress, move_to_recycle_bin, search_content_with_progress,
-    search_name_with_progress, total_size, verify_copied_path,
+    CompareResult, FsError, SearchHit, SearchOptions, TaskControl, check_destination_conflict,
+    check_disk_space, compare_files_with_progress, copy_path_with_progress, count_entries,
+    delete_path_with_progress, hash_file_with_progress, move_to_recycle_bin,
+    search_content_with_options, search_match_span, search_name_with_options, total_size,
+    verify_copied_path,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,98 @@ struct TaskInner {
     jobs: std::collections::HashMap<u64, JobFn>,
     next_id: u64,
     max_concurrent: usize,
+}
+
+fn sort_search_hits(hits: &mut [SearchHit]) {
+    hits.sort_by(|left, right| {
+        (
+            &left.path,
+            left.line.unwrap_or(0),
+            left.column.unwrap_or(0),
+            left.text.as_deref().unwrap_or(""),
+        )
+            .cmp(&(
+                &right.path,
+                right.line.unwrap_or(0),
+                right.column.unwrap_or(0),
+                right.text.as_deref().unwrap_or(""),
+            ))
+    });
+}
+
+fn byte_column_to_char_column(text: &str, byte_column: u64) -> u64 {
+    let offset = byte_column.saturating_sub(1) as usize;
+    let mut boundary = offset.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text[..boundary].chars().count() as u64 + 1
+}
+
+/// Parse one `rg --vimgrep` output line (`path:line:column:text`). Windows
+/// drive prefixes and colons inside the path are handled by locating the first
+/// `:<digits>:<digits>:` separator after the path start.
+fn parse_vimgrep_search_hit(
+    line: &str,
+    pattern: &str,
+    options: SearchOptions,
+) -> Option<SearchHit> {
+    let bytes = line.as_bytes();
+    let mut found: Option<(usize, u64, u64, usize)> = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b':' {
+            let line_start = index + 1;
+            let mut line_end = line_start;
+            while line_end < bytes.len() && bytes[line_end].is_ascii_digit() {
+                line_end += 1;
+            }
+            if line_end > line_start && line_end < bytes.len() && bytes[line_end] == b':' {
+                let column_start = line_end + 1;
+                let mut column_end = column_start;
+                while column_end < bytes.len() && bytes[column_end].is_ascii_digit() {
+                    column_end += 1;
+                }
+                if column_end > column_start
+                    && column_end < bytes.len()
+                    && bytes[column_end] == b':'
+                    && let (Ok(line_number), Ok(byte_column)) = (
+                        line[line_start..line_end].parse::<u64>(),
+                        line[column_start..column_end].parse::<u64>(),
+                    )
+                {
+                    found = Some((index, line_number, byte_column, column_end + 1));
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    let (path_end, line_number, byte_column, text_start) = found?;
+    let path = PathBuf::from(&line[..path_end]);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let raw_text = line[text_start..].trim_end_matches(['\r', '\n']);
+    let column = byte_column_to_char_column(raw_text, byte_column);
+    let match_len = search_match_span(raw_text, pattern, options).and_then(|(start, end)| {
+        if !options.use_regex || start as u64 + 1 == column {
+            Some(end.saturating_sub(start))
+        } else {
+            None
+        }
+    });
+    let mut text: String = raw_text.chars().take(2048).collect();
+    if raw_text.chars().count() > 2048 {
+        text.push('…');
+    }
+    Some(SearchHit::content(
+        path,
+        line_number,
+        column,
+        text,
+        match_len,
+    ))
 }
 
 pub struct TaskManager {
@@ -544,7 +637,8 @@ impl TaskManager {
         self: &Arc<Self>,
         root: PathBuf,
         pattern: String,
-        results: Arc<Mutex<Vec<String>>>,
+        options: SearchOptions,
+        results: Arc<Mutex<Vec<SearchHit>>>,
     ) -> Result<u64, String> {
         if !root.is_dir() {
             return Err(format!("not a directory: {}", root.display()));
@@ -552,14 +646,16 @@ impl TaskManager {
         let label = format!("find \"{pattern}\" in {}", root.display());
         let (id, control) = self.create_task(TaskKind::Search, label, 0, TaskUnit::Items);
         let worker_root = root.clone();
+        let worker_pattern = pattern.clone();
         self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
-            let found = search_name_with_progress(
+            let found = search_name_with_options(
                 &worker_root,
-                &pattern,
+                &worker_pattern,
+                options,
                 ctrl,
                 &mut |scanned, total, paths| {
                     if let Ok(mut guard) = results.lock() {
-                        *guard = paths.iter().map(|p| p.display().to_string()).collect();
+                        *guard = paths.iter().cloned().map(SearchHit::file).collect();
                     }
                     progress(scanned, Some(total));
                 },
@@ -574,7 +670,8 @@ impl TaskManager {
         self: &Arc<Self>,
         root: PathBuf,
         pattern: String,
-        results: Arc<Mutex<Vec<String>>>,
+        options: SearchOptions,
+        results: Arc<Mutex<Vec<SearchHit>>>,
     ) -> Result<u64, String> {
         if !root.is_dir() {
             return Err(format!("not a directory: {}", root.display()));
@@ -582,7 +679,11 @@ impl TaskManager {
         if pattern.trim().is_empty() {
             return Err("empty content search pattern".into());
         }
-        let label = format!("grep \"{pattern}\" in {}", root.display());
+        let label = format!(
+            "grep \"{pattern}\" ({}) in {}",
+            options.describe(),
+            root.display()
+        );
         let (id, control) = self.create_task(TaskKind::ContentSearch, label, 0, TaskUnit::Items);
         if let Ok(mut guard) = results.lock() {
             guard.clear();
@@ -591,16 +692,17 @@ impl TaskManager {
         let worker_pattern = pattern.clone();
         self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
             let mut command = Command::new("rg");
+            command.args(["--vimgrep", "--no-messages", "--hidden", "--glob", "!.git"]);
+            if options.case_sensitive {
+                command.arg("--case-sensitive");
+            } else {
+                command.arg("--ignore-case");
+            }
+            if !options.use_regex {
+                command.arg("--fixed-strings");
+            }
             command
-                .args([
-                    "--files-with-matches",
-                    "--ignore-case",
-                    "--no-messages",
-                    "--hidden",
-                    "--glob",
-                    "!.git",
-                    "--",
-                ])
+                .arg("--")
                 .arg(&worker_pattern)
                 .arg(&worker_root)
                 .stdin(Stdio::null())
@@ -615,13 +717,14 @@ impl TaskManager {
             let mut child = match command.spawn() {
                 Ok(child) => child,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let found = search_content_with_progress(
+                    let found = search_content_with_options(
                         &worker_root,
                         &worker_pattern,
+                        options,
                         ctrl,
-                        &mut |scanned, total, paths| {
+                        &mut |scanned, total, hits| {
                             if let Ok(mut guard) = results.lock() {
-                                *guard = paths.iter().map(|p| p.display().to_string()).collect();
+                                *guard = hits.to_vec();
                             }
                             progress(scanned, Some(total));
                         },
@@ -637,16 +740,17 @@ impl TaskManager {
                 return Err(FsError::Io("rg has no stderr".into()));
             };
             let reader_results = Arc::clone(&results);
+            let reader_pattern = worker_pattern.clone();
             let reader = std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let path = line.trim();
-                    if path.is_empty() {
-                        continue;
+                    if let Some(hit) = parse_vimgrep_search_hit(&line, &reader_pattern, options)
+                        && let Ok(mut guard) = reader_results.lock()
+                    {
+                        guard.push(hit);
                     }
-                    if let Ok(mut guard) = reader_results.lock() {
-                        guard.push(path.to_string());
-                        guard.sort();
-                    }
+                }
+                if let Ok(mut guard) = reader_results.lock() {
+                    sort_search_hits(&mut guard);
                 }
             });
             let err_thread = std::thread::spawn(move || {
@@ -885,19 +989,100 @@ mod tests {
         fs::write(dir.join("one.txt"), b"alpha NEEDLE omega").unwrap();
         fs::write(dir.join("two.txt"), b"nothing here").unwrap();
         fs::write(dir.join("sub").join("three.md"), b"needle again").unwrap();
-        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let results = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
         let manager = TaskManager::new();
         let id = manager
-            .spawn_content_search(dir.clone(), "needle".into(), Arc::clone(&results))
+            .spawn_content_search(
+                dir.clone(),
+                "needle".into(),
+                SearchOptions::content_default(),
+                Arc::clone(&results),
+            )
             .unwrap();
         let record = manager.wait_for(id, Duration::from_secs(15)).unwrap();
         assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
         let mut found = results.lock().unwrap().clone();
-        found.sort();
+        found.sort_by(|left, right| left.path.cmp(&right.path));
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].ends_with("one.txt"), "{found:?}");
-        assert!(found[1].ends_with("three.md"), "{found:?}");
+        assert!(found[0].path.ends_with("one.txt"), "{found:?}");
+        assert_eq!(found[0].line, Some(1));
+        assert_eq!(found[0].column, Some(7));
+        assert_eq!(found[0].text.as_deref(), Some("alpha NEEDLE omega"));
+        assert_eq!(found[0].match_len, Some(6));
+        assert!(found[1].path.ends_with("three.md"), "{found:?}");
+        assert_eq!(found[1].column, Some(1));
+
+        // Regex and case-sensitive options are honored.
+        fs::write(dir.join("one.txt"), b"alpha NEEDLE omega\nsecond needle").unwrap();
+        let sensitive = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
+        let id = manager
+            .spawn_content_search(
+                dir.clone(),
+                "needle".into(),
+                SearchOptions {
+                    case_sensitive: true,
+                    use_regex: false,
+                },
+                Arc::clone(&sensitive),
+            )
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(15)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
+        let mut sensitive = sensitive.lock().unwrap().clone();
+        sensitive.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(sensitive.len(), 2, "{sensitive:?}");
+        assert_eq!(sensitive[0].path, dir.join("one.txt"));
+        assert_eq!(sensitive[0].line, Some(2));
+        assert_eq!(sensitive[0].text.as_deref(), Some("second needle"));
+        assert_eq!(sensitive[1].path, dir.join("sub").join("three.md"));
+
+        let regexed = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
+        let id = manager
+            .spawn_content_search(
+                dir.clone(),
+                r"n[eE]+dle".into(),
+                SearchOptions {
+                    case_sensitive: true,
+                    use_regex: true,
+                },
+                Arc::clone(&regexed),
+            )
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(15)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
+        let mut regexed = regexed.lock().unwrap().clone();
+        regexed.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(regexed.len(), 2, "{regexed:?}");
+        assert_eq!(regexed[0].path, dir.join("one.txt"));
+        assert_eq!(regexed[0].line, Some(2));
+        assert_eq!(regexed[0].column, Some(8));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vimgrep_parser_handles_windows_paths_and_unicode_columns() {
+        let hit = parse_vimgrep_search_hit(
+            r"C:\repo\src\a.rs:12:9:let x = needle;",
+            "needle",
+            SearchOptions::content_default(),
+        )
+        .unwrap();
+        assert_eq!(hit.path, PathBuf::from(r"C:\repo\src\a.rs"));
+        assert_eq!(hit.line, Some(12));
+        assert_eq!(hit.column, Some(9));
+        assert_eq!(hit.text.as_deref(), Some("let x = needle;"));
+        assert_eq!(hit.match_len, Some(6));
+
+        let hit = parse_vimgrep_search_hit(
+            "file.txt:1:4:é needle",
+            "needle",
+            SearchOptions::content_default(),
+        )
+        .unwrap();
+        assert_eq!(hit.column, Some(3));
+        assert!(
+            parse_vimgrep_search_hit("not a match line", "x", SearchOptions::default()).is_none()
+        );
     }
 
     #[cfg(windows)]
@@ -1125,9 +1310,14 @@ mod tests {
             cmp.message
         );
 
-        let results = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
         let search_id = manager
-            .spawn_search(dir.clone(), "find-needle".into(), Arc::clone(&results))
+            .spawn_search(
+                dir.clone(),
+                "find-needle".into(),
+                SearchOptions::name_default(),
+                Arc::clone(&results),
+            )
             .unwrap();
         let search = manager
             .wait_for(search_id, Duration::from_secs(10))
@@ -1138,7 +1328,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|p| p.ends_with("find-needle.txt")),
+                .any(|hit| hit.path.ends_with("find-needle.txt")),
             "search results: {:?}",
             results.lock().unwrap()
         );

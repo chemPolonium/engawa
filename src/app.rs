@@ -16,6 +16,7 @@ use crate::commands::{InvocationContext, analyze_command_bar, is_command_name};
 use crate::dispatch::{
     ActionRequest, ActionSource, CommandAvailability, check_context_availability, command_summary,
 };
+use crate::fs_ops::{SearchHit, SearchOptions};
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::keymap::{KeyChord, KeyScope, Keymap};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
@@ -28,6 +29,9 @@ use crate::scheme::{
 use crate::tasks::{TaskKind, TaskManager, TaskStatus};
 use crate::terminal::default_shell_command;
 use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
+
+/// 1-based line, 1-based character column, and optional matched span length.
+type OpenLocation = (u64, u64, Option<usize>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragGesture {
@@ -2156,7 +2160,7 @@ impl EngawaApp {
         };
         editor
             .buffer
-            .select_range(position, position + needle_chars.len());
+            .reveal_range(position, position + needle_chars.len());
         let line = text.chars().take(position).filter(|ch| *ch == '\n').count() + 1;
         Ok(line)
     }
@@ -3242,14 +3246,44 @@ impl EngawaApp {
                 }
             }
             "view" => {
-                let pid = self.directory_context_panel(context)?;
-                let mut label = "compact columns";
-                if let Some(panel) = self.workspace.panel_mut(pid)
-                    && let PanelContent::Directory(dir) = &mut panel.content
-                {
-                    label = dir.toggle_view();
+                let search_pid = Self::context_panel_id(context)
+                    .filter(|pid| {
+                        self.workspace
+                            .panel(*pid)
+                            .is_some_and(|p| matches!(p.content, PanelContent::Search(_)))
+                    })
+                    .or_else(|| {
+                        if matches!(context, InvocationContext::Global) {
+                            self.workspace.focus_panel.filter(|pid| {
+                                self.workspace
+                                    .panel(*pid)
+                                    .is_some_and(|p| matches!(p.content, PanelContent::Search(_)))
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(pid) = search_pid {
+                    let mut label = "Files";
+                    if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Search(search) = &mut panel.content
+                    {
+                        label = search.toggle_view();
+                    }
+                    self.set_status(format!("Search view: {label}"));
+                } else {
+                    let pid = self.directory_context_panel(context)?;
+                    let mut label = "compact columns";
+                    if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Directory(dir) = &mut panel.content
+                    {
+                        label = dir.toggle_view();
+                    }
+                    self.set_status(format!("Directory view: {label}"));
                 }
-                self.set_status(format!("Directory view: {label}"));
+            }
+            "case" | "regex" => {
+                self.toggle_search_option(context, name == "case")?;
             }
             "dirfirst" => {
                 let pid = self.directory_context_panel(context)?;
@@ -3444,12 +3478,16 @@ impl EngawaApp {
                             search.task_id = None;
                             search.shared_results = None;
                             search.results.clear();
+                            search.hits.clear();
                             search.result_filter.clear();
                             search.done = false;
                             search.error = None;
                             search.mode = SearchMode::Name;
+                            search.options = SearchOptions::name_default();
+                            search.view = crate::panels::SearchView::Files;
                             search.pattern.clear();
                             search.cursor = None;
+                            search.cursor_hit = None;
                             search.selected.clear();
                             search.rebuild();
                             message = "Search results cleared".into();
@@ -3903,6 +3941,16 @@ impl EngawaApp {
         column: Option<ColumnId>,
         context_panel: Option<PanelId>,
     ) -> Result<(), String> {
+        self.open_path_at(path, column, context_panel, None)
+    }
+
+    fn open_path_at(
+        &mut self,
+        path: &Path,
+        column: Option<ColumnId>,
+        context_panel: Option<PanelId>,
+        location: Option<OpenLocation>,
+    ) -> Result<(), String> {
         if path.is_dir() {
             if let Some(pid) = context_panel
                 && let Some(panel) = self.workspace.panel_mut(pid)
@@ -3927,6 +3975,15 @@ impl EngawaApp {
             let id = self
                 .workspace
                 .add_editor_panel(target, path.to_path_buf())?;
+            if let Some((line, column, match_len)) = location
+                && let Some(panel) = self.workspace.panel_mut(id)
+                && let PanelContent::Editor(editor) = &mut panel.content
+            {
+                editor.goto_line_column(line, column, match_len);
+                self.workspace.focus_panel = Some(id);
+                self.set_status(format!("Opened {}:{}:{}", path.display(), line, column));
+                return Ok(());
+            }
             self.workspace.focus_panel = Some(id);
             self.set_status(format!("Opened {}", path.display()));
             return Ok(());
@@ -4153,11 +4210,18 @@ impl EngawaApp {
                 {
                     search.result_filter = value;
                     search.rebuild();
-                    let visible = search.visible_results().len();
-                    Some(format!(
-                        "Showing {visible} of {} search result(s)",
+                    let visible = search.visible_result_count();
+                    let total = if search.view == crate::panels::SearchView::Matches {
+                        search.hits.len()
+                    } else {
                         search.results.len()
-                    ))
+                    };
+                    let unit = if search.view == crate::panels::SearchView::Matches {
+                        "match(es)"
+                    } else {
+                        "file(s)"
+                    };
+                    Some(format!("Showing {visible} of {total} search {unit}"))
                 } else {
                     None
                 };
@@ -4669,12 +4733,30 @@ impl EngawaApp {
     }
 
     fn start_search(&mut self, panel: PanelId, pattern: String) {
+        let options = self
+            .workspace
+            .panel(panel)
+            .and_then(|p| match &p.content {
+                PanelContent::Search(s) if s.mode == SearchMode::Name => Some(s.options),
+                _ => None,
+            })
+            .unwrap_or_else(SearchOptions::name_default);
+        if let Err(err) = self.start_search_with_options(panel, pattern, options) {
+            self.set_error(err);
+        }
+    }
+
+    fn start_search_with_options(
+        &mut self,
+        panel: PanelId,
+        pattern: String,
+        options: SearchOptions,
+    ) -> Result<(), String> {
         let Some(root) = self.workspace.panel(panel).and_then(|p| match &p.content {
             PanelContent::Search(s) => Some(s.root.clone()),
             _ => None,
         }) else {
-            self.set_error("search panel no longer exists");
-            return;
+            return Err("search panel no longer exists".into());
         };
         // Cancel a previous search task attached to this panel if still active.
         let previous_task = self.workspace.panel(panel).and_then(|p| match &p.content {
@@ -4686,10 +4768,10 @@ impl EngawaApp {
         {
             self.tasks.cancel(id);
         }
-        let shared = Arc::new(Mutex::new(Vec::<String>::new()));
+        let shared = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
         match self
             .tasks
-            .spawn_search(root.clone(), pattern.clone(), Arc::clone(&shared))
+            .spawn_search(root.clone(), pattern.clone(), options, Arc::clone(&shared))
         {
             Ok(task_id) => {
                 if let Some(p) = self.workspace.panel_mut(panel)
@@ -4698,21 +4780,32 @@ impl EngawaApp {
                     s.root = root;
                     s.pattern = pattern.clone();
                     s.mode = SearchMode::Name;
+                    s.options = options;
                     s.attach_task(task_id, shared);
                 }
                 self.set_status(format!("Searching names for \"{pattern}\"..."));
                 self.workspace.update_task_panels(&self.tasks.snapshot());
+                Ok(())
             }
             Err(err) => {
-                self.set_error(err.clone());
                 if let Some(p) = self.workspace.panel_mut(panel)
                     && let PanelContent::Search(s) = &mut p.content
                 {
+                    s.root = root;
+                    s.pattern = pattern;
                     s.mode = SearchMode::Name;
-                    s.error = Some(err);
+                    s.options = options;
+                    s.task_id = None;
+                    s.shared_results = None;
+                    s.results.clear();
+                    s.hits.clear();
+                    s.cursor = None;
+                    s.cursor_hit = None;
+                    s.error = Some(err.clone());
                     s.done = true;
                     s.rebuild();
                 }
+                Err(err)
             }
         }
     }
@@ -4722,12 +4815,33 @@ impl EngawaApp {
             self.set_error("content pattern cannot be empty");
             return;
         }
+        let options = self
+            .workspace
+            .panel(panel)
+            .and_then(|p| match &p.content {
+                PanelContent::Search(s) if s.mode == SearchMode::Content => Some(s.options),
+                _ => None,
+            })
+            .unwrap_or_else(SearchOptions::content_default);
+        if let Err(err) = self.start_content_search_with_options(panel, pattern, options) {
+            self.set_error(err);
+        }
+    }
+
+    fn start_content_search_with_options(
+        &mut self,
+        panel: PanelId,
+        pattern: String,
+        options: SearchOptions,
+    ) -> Result<(), String> {
+        if pattern.trim().is_empty() {
+            return Err("content pattern cannot be empty".into());
+        }
         let Some(root) = self.workspace.panel(panel).and_then(|p| match &p.content {
             PanelContent::Search(s) => Some(s.root.clone()),
             _ => None,
         }) else {
-            self.set_error("search panel no longer exists");
-            return;
+            return Err("search panel no longer exists".into());
         };
         let previous_task = self.workspace.panel(panel).and_then(|p| match &p.content {
             PanelContent::Search(s) => s.task_id,
@@ -4738,11 +4852,13 @@ impl EngawaApp {
         {
             self.tasks.cancel(id);
         }
-        let shared = Arc::new(Mutex::new(Vec::<String>::new()));
-        match self
-            .tasks
-            .spawn_content_search(root.clone(), pattern.clone(), Arc::clone(&shared))
-        {
+        let shared = Arc::new(Mutex::new(Vec::<SearchHit>::new()));
+        match self.tasks.spawn_content_search(
+            root.clone(),
+            pattern.clone(),
+            options,
+            Arc::clone(&shared),
+        ) {
             Ok(task_id) => {
                 if let Some(p) = self.workspace.panel_mut(panel)
                     && let PanelContent::Search(s) = &mut p.content
@@ -4750,23 +4866,99 @@ impl EngawaApp {
                     s.root = root;
                     s.pattern = pattern.clone();
                     s.mode = SearchMode::Content;
+                    s.options = options;
                     s.attach_task(task_id, shared);
                 }
                 self.set_status(format!("Searching contents for \"{pattern}\"..."));
                 self.workspace.update_task_panels(&self.tasks.snapshot());
+                Ok(())
             }
             Err(err) => {
-                self.set_error(err.clone());
                 if let Some(p) = self.workspace.panel_mut(panel)
                     && let PanelContent::Search(s) = &mut p.content
                 {
-                    s.mode = SearchMode::Content;
+                    s.root = root;
                     s.pattern = pattern;
-                    s.error = Some(err);
+                    s.mode = SearchMode::Content;
+                    s.options = options;
+                    s.task_id = None;
+                    s.shared_results = None;
+                    s.results.clear();
+                    s.hits.clear();
+                    s.cursor = None;
+                    s.cursor_hit = None;
+                    s.error = Some(err.clone());
                     s.done = true;
                     s.rebuild();
                 }
+                Err(err)
             }
+        }
+    }
+
+    fn search_panel_for_action(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(panel) if matches!(panel.content, PanelContent::Search(_)) => Ok(pid),
+                Some(_) => Err("command requires a search panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::Search(_)))
+        {
+            return Ok(pid);
+        }
+        Err("command requires a search panel context".into())
+    }
+
+    fn toggle_search_option(
+        &mut self,
+        context: &InvocationContext,
+        case_sensitive: bool,
+    ) -> Result<(), String> {
+        let pid = self.search_panel_for_action(context)?;
+        let (mode, pattern, mut options) = {
+            let Some(panel) = self.workspace.panel(pid) else {
+                return Err("search panel no longer exists".into());
+            };
+            let PanelContent::Search(search) = &panel.content else {
+                return Err("command requires a search panel context".into());
+            };
+            (search.mode, search.pattern.clone(), search.options)
+        };
+        if case_sensitive {
+            options.case_sensitive = !options.case_sensitive;
+        } else {
+            options.use_regex = !options.use_regex;
+        }
+        if let Some(panel) = self.workspace.panel_mut(pid)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.options = options;
+            search.rebuild();
+        }
+        if pattern.trim().is_empty() {
+            self.set_status(format!(
+                "Search options: {} (no active pattern)",
+                options.describe()
+            ));
+            return Ok(());
+        }
+        let result = match mode {
+            SearchMode::Name => self.start_search_with_options(pid, pattern, options),
+            SearchMode::Content => self.start_content_search_with_options(pid, pattern, options),
+        };
+        match result {
+            Ok(()) => {
+                self.set_status(format!("Search options: {}", options.describe()));
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -5917,6 +6109,7 @@ impl EngawaApp {
         let mut visited_directory: Option<PathBuf> = None;
         let mut open_dir = false;
         let mut open_path_from_panel: Option<PathBuf> = None;
+        let mut open_location: Option<OpenLocation> = None;
         let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut submit_repl = false;
         let mut parent_dir = false;
@@ -6048,6 +6241,16 @@ impl EngawaApp {
                     Key::PageDown => search.move_cursor(content_height as i32),
                     Key::Home => search.move_cursor(i32::MIN),
                     Key::End => search.move_cursor(i32::MAX),
+                    Key::Enter if !key.ctrl && !key.alt => {
+                        if let Some(hit) = search.cursor_match() {
+                            open_path_from_panel = Some(hit.path.clone());
+                            if let (Some(line), Some(column)) = (hit.line, hit.column) {
+                                open_location = Some((line, column, hit.match_len));
+                            }
+                        } else if let Some(path) = search.cursor_path() {
+                            open_path_from_panel = Some(path);
+                        }
+                    }
                     _ => {}
                 },
                 PanelContent::FileSet(file_set) => match key.key {
@@ -6184,7 +6387,7 @@ impl EngawaApp {
         }
         if let Some(path) = open_path_from_panel {
             let column = self.workspace.panel_column(pid);
-            if let Err(err) = self.open_path(&path, column, Some(pid)) {
+            if let Err(err) = self.open_path_at(&path, column, Some(pid), open_location) {
                 self.set_error(err);
             }
         }
@@ -7067,13 +7270,17 @@ impl EngawaApp {
                         file_set_hit = Some((geom.id, index));
                     }
                 }
-                PanelContent::Search(search) => {
-                    if let Some(HotspotAction::SearchResult(path)) =
-                        search.buffer.hotspot_at(m.x, m.y)
-                    {
+                PanelContent::Search(search) => match search.buffer.hotspot_at(m.x, m.y) {
+                    Some(HotspotAction::SearchResult(path)) => {
                         search_hit = Some((geom.id, PathBuf::from(path)));
                     }
-                }
+                    Some(HotspotAction::SearchMatch { index }) => {
+                        if let Some(hit) = search.hits.get(index) {
+                            search_hit = Some((geom.id, hit.path.clone()));
+                        }
+                    }
+                    _ => {}
+                },
                 PanelContent::Places(places) => {
                     if let Some(HotspotAction::DirectoryPath(path)) =
                         places.buffer.hotspot_at(m.x, m.y)
@@ -7231,6 +7438,7 @@ impl EngawaApp {
                     HotspotAction::DirectoryPath(_)
                         | HotspotAction::DirectoryRow(_)
                         | HotspotAction::SearchResult(_)
+                        | HotspotAction::SearchMatch { .. }
                         | HotspotAction::FileSetEntry(_)
                         | HotspotAction::HelpEntry(_)
                         | HotspotAction::IpcRegion { .. }
@@ -7845,7 +8053,7 @@ impl EngawaApp {
         let mut navigated_path: Option<PathBuf> = None;
         let mut navigated_place: Option<PathBuf> = None;
         let mut edit_path_panel: Option<PanelId> = None;
-        let mut search_open: Option<String> = None;
+        let mut search_open: Option<(PathBuf, Option<OpenLocation>)> = None;
         let mut file_set_open: Option<PathBuf> = None;
         let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
@@ -7951,7 +8159,20 @@ impl EngawaApp {
                                     search.click_path(&path, m.ctrl, m.shift);
                                 } else {
                                     search.click_path(&path, false, false);
-                                    search_open = Some(path.display().to_string());
+                                    search_open = Some((path, None));
+                                }
+                            }
+                            Some(HotspotAction::SearchMatch { index }) => {
+                                if let Some(hit) = search.hits.get(index).cloned() {
+                                    if m.ctrl || m.shift {
+                                        search.click_hit(index, m.ctrl, m.shift);
+                                    } else {
+                                        search.click_hit(index, false, false);
+                                        let location = hit
+                                            .location()
+                                            .map(|(line, column)| (line, column, hit.match_len));
+                                        search_open = Some((hit.path, location));
+                                    }
                                 }
                             }
                             Some(HotspotAction::IpcRegion { command }) => {
@@ -8078,9 +8299,9 @@ impl EngawaApp {
                 self.set_error(err);
             }
         }
-        if let Some(path) = search_open {
+        if let Some((path, location)) = search_open {
             let column = self.workspace.panel_column(pid);
-            if let Err(err) = self.open_path(Path::new(&path), column, Some(pid)) {
+            if let Err(err) = self.open_path_at(&path, column, Some(pid), location) {
                 self.set_error(err);
             }
         }
@@ -9743,7 +9964,7 @@ impl EngawaApp {
                 let entries = match &panel.content {
                     PanelContent::Directory(dir) => dir.entries.len(),
                     PanelContent::FileSet(file_set) => file_set.len(),
-                    PanelContent::Search(search) => search.visible_results().len(),
+                    PanelContent::Search(search) => search.visible_result_count(),
                     PanelContent::Help(help) => help.entries.len(),
                     _ => 0,
                 };
@@ -10372,7 +10593,7 @@ mod tests {
                 "editor" => "save find close",
                 "repl" => "stop clear close",
                 "tasks" => "pause cancel clear close",
-                "search" => "find filter collect close",
+                "search" => "find view filter collect close",
                 "fileset" => "add remove cp mv ren close",
                 "help" => "filter clear close",
                 "preview" => "pin follow close",
@@ -11377,6 +11598,150 @@ mod tests {
             }
             _ => panic!("expected file set"),
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn search_matches_enter_opens_editor_at_match_location() {
+        let base = temp_base("search-open-match");
+        let file = base.join("doc.txt");
+        std::fs::write(&file, "zero\nalpha needle omega\nlast\n").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(panel) = app.workspace.panel_mut(search)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.pattern = "needle".into();
+            search.mode = SearchMode::Content;
+            search.options = SearchOptions::content_default();
+            search.view = crate::panels::SearchView::Matches;
+            search.hits = vec![crate::fs_ops::SearchHit::content(
+                file.clone(),
+                2,
+                7,
+                "alpha needle omega".into(),
+                Some(6),
+            )];
+            search.results = vec![file.clone()];
+            search.done = true;
+            search.rebuild();
+        }
+        app.workspace.focus_panel = Some(search);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        let editor = app.workspace.focus_panel.expect("editor focused");
+        assert_ne!(editor, search);
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                // "zero\n" = 5 chars, "alpha " = 6 chars -> match at 11..17.
+                assert_eq!(editor.buffer.selection(), Some((11, 17)));
+            }
+            _ => panic!("expected editor panel"),
+        }
+        assert!(app.status.contains("doc.txt:2:7"), "{}", app.status);
+        // Enter in Files view only opens the file without a location jump.
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(panel) = app.workspace.panel_mut(search)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.pattern = "doc".into();
+            search.mode = SearchMode::Name;
+            search.results = vec![file.clone()];
+            search.done = true;
+            search.rebuild();
+        }
+        app.workspace.focus_panel = Some(search);
+        app.handle_key(&mut ctx, test_key(Key::Enter));
+        let editor = app.workspace.focus_panel.expect("editor focused");
+        match &app.workspace.panel(editor).unwrap().content {
+            PanelContent::Editor(editor) => {
+                assert!(editor.buffer.selection().is_none());
+                assert_eq!(editor.buffer.cursor(), 0);
+            }
+            _ => panic!("expected editor panel"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn search_view_and_case_regex_actions_rerun_search() {
+        let base = temp_base("search-options");
+        let lower = base.join("findme.txt");
+        let upper = base.join("FindMe-2.txt");
+        std::fs::write(&lower, b"findme").unwrap();
+        std::fs::write(&upper, b"findme").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let search = app.workspace.add_search_panel(None, base.clone());
+        app.workspace.focus_panel = Some(search);
+        app.workspace.focus_command = None;
+        app.start_search_with_options(search, "findme".into(), SearchOptions::name_default())
+            .unwrap();
+        let wait = |app: &mut EngawaApp, search: PanelId| {
+            let task_id = match &app.workspace.panel(search).unwrap().content {
+                PanelContent::Search(search) => search.task_id.unwrap(),
+                _ => panic!("expected search"),
+            };
+            let record = app
+                .tasks
+                .wait_for(task_id, std::time::Duration::from_secs(15))
+                .unwrap();
+            assert_eq!(record.status, TaskStatus::Done, "{:?}", record.message);
+            app.workspace.update_search_panels(&app.tasks.snapshot());
+        };
+        wait(&mut app, search);
+        let search_state = |app: &EngawaApp| match &app.workspace.panel(search).unwrap().content {
+            PanelContent::Search(search) => (
+                search.options,
+                search.view,
+                search.results.clone(),
+                search
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.line, hit.column, hit.text.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => panic!("expected search"),
+        };
+        let (options, view, results, _) = search_state(&app);
+        assert_eq!(options, SearchOptions::name_default());
+        assert_eq!(view, crate::panels::SearchView::Files);
+        assert_eq!(results.len(), 2);
+
+        let context = app.workspace.context_for_panel(search).unwrap();
+        app.execute_action("view", &context).unwrap();
+        assert_eq!(search_state(&app).1, crate::panels::SearchView::Matches);
+        assert!(
+            app.status.contains("Search view: Matches"),
+            "{}",
+            app.status
+        );
+        app.execute_action("view", &context).unwrap();
+        assert_eq!(search_state(&app).1, crate::panels::SearchView::Files);
+
+        app.execute_action("case", &context).unwrap();
+        wait(&mut app, search);
+        let (options, _, results, _) = search_state(&app);
+        assert!(options.case_sensitive);
+        assert_eq!(results, vec![lower.clone()], "{results:?}");
+
+        app.execute_action("case", &context).unwrap();
+        wait(&mut app, search);
+        assert!(!search_state(&app).0.case_sensitive);
+        assert_eq!(search_state(&app).2.len(), 2);
+
+        app.execute_action("regex", &context).unwrap();
+        wait(&mut app, search);
+        let (options, _, results, _) = search_state(&app);
+        assert!(options.use_regex);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(
+            app.status.contains("case-insensitive regex"),
+            "{}",
+            app.status
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 

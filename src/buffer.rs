@@ -43,6 +43,7 @@ pub enum HotspotAction {
     DirectoryRow(usize),
     TaskAction { id: u64, action: TaskHotspot },
     SearchResult(String),
+    SearchMatch { index: usize },
     FileSetEntry(usize),
     HelpEntry(usize),
     IpcRegion { command: String },
@@ -103,6 +104,7 @@ pub struct LogicalBuffer {
     view_row: usize,
     view_col: usize,
     scroll_to_cursor: bool,
+    reveal_pending: bool,
     last_content: Rect,
     last_rect: Rect,
     last_total_lines: usize,
@@ -136,6 +138,7 @@ impl LogicalBuffer {
             view_row: 0,
             view_col: 0,
             scroll_to_cursor: false,
+            reveal_pending: false,
             last_content: Rect::default(),
             last_rect: Rect::default(),
             last_total_lines: 0,
@@ -169,6 +172,7 @@ impl LogicalBuffer {
             view_row: 0,
             view_col: 0,
             scroll_to_cursor: true,
+            reveal_pending: false,
             last_content: Rect::default(),
             last_rect: Rect::default(),
             last_total_lines: 0,
@@ -233,6 +237,7 @@ impl LogicalBuffer {
         self.view_col = 0;
         self.follow_pending = self.follow_tail;
         self.scroll_to_cursor = true;
+        self.reveal_pending = false;
     }
 
     fn max_view_row(&self) -> usize {
@@ -294,6 +299,14 @@ impl LogicalBuffer {
     pub fn select_range(&mut self, start: usize, end: usize) {
         self.input.select_range(start, end);
         self.scroll_to_cursor = true;
+    }
+
+    /// Select a range in a read-only buffer and scroll it into view on the
+    /// next render (used when jumping from search results to an editor line).
+    pub fn reveal_range(&mut self, start: usize, end: usize) {
+        self.input.select_range(start, end);
+        self.scroll_to_cursor = true;
+        self.reveal_pending = true;
     }
 
     pub fn clear_selection(&mut self) {
@@ -528,6 +541,7 @@ impl LogicalBuffer {
         let max = self.visual_line_count().saturating_sub(1);
         self.view_row = row.min(max);
         self.follow_pending = false;
+        self.reveal_pending = false;
     }
 
     pub fn scroll_by(&mut self, delta: i32) -> bool {
@@ -538,6 +552,7 @@ impl LogicalBuffer {
         let changed = next != self.view_row;
         self.view_row = next;
         self.scroll_to_cursor = false;
+        self.reveal_pending = false;
         self.follow_pending = false;
         changed
     }
@@ -1087,7 +1102,7 @@ impl LogicalBuffer {
         let cursor_combined = command_offset.saturating_add(cursor_char).min(chars.len());
         let (cursor_row, cursor_col) =
             Self::wrapped_cursor_position(&chars, &rows, cursor_combined);
-        if !self.readonly && self.scroll_to_cursor {
+        if self.scroll_to_cursor && (!self.readonly || self.reveal_pending) {
             let h = content.h as usize;
             if cursor_row < self.view_row {
                 self.view_row = cursor_row;
@@ -1095,6 +1110,7 @@ impl LogicalBuffer {
                 self.view_row = cursor_row + 1 - h;
             }
             self.scroll_to_cursor = false;
+            self.reveal_pending = false;
         }
         let max_view_row = total_lines.saturating_sub(content.h as usize);
         if self.follow_tail && self.follow_pending {
@@ -1304,7 +1320,7 @@ impl LogicalBuffer {
         // Keep the edit cursor visible only after cursor-moving actions, not
         // when the user scrolls the viewport away from the cursor.
         let (cursor_line, cursor_col) = self.cursor_line_col();
-        if !self.readonly && self.scroll_to_cursor {
+        if self.scroll_to_cursor && (!self.readonly || self.reveal_pending) {
             let h = content.h as usize;
             if cursor_line < self.view_row {
                 self.view_row = cursor_line;
@@ -1318,6 +1334,7 @@ impl LogicalBuffer {
                 self.view_col = (cursor_col + 1 - w) as usize;
             }
             self.scroll_to_cursor = false;
+            self.reveal_pending = false;
         }
         let max_view_row = total_lines.saturating_sub(content.h as usize);
         if self.follow_tail && self.follow_pending {

@@ -108,7 +108,7 @@ impl Panel {
             "editor" => "save find close",
             "repl" => "stop clear close",
             "tasks" => "pause cancel clear close",
-            "search" => "find filter collect close",
+            "search" => "find view filter collect close",
             "fileset" => "add remove cp mv ren close",
             "help" => "filter clear close",
             "output" => "close",
@@ -1098,7 +1098,13 @@ impl Workspace {
                     PanelContent::Search(search) => (
                         search.root.display().to_string(),
                         search.pattern.clone(),
-                        String::new(),
+                        format!(
+                            "mode={};case={};regex={};view={}",
+                            search.mode.label(),
+                            u8::from(search.options.case_sensitive),
+                            u8::from(search.options.use_regex),
+                            search.view.label().to_lowercase(),
+                        ),
                     ),
                     PanelContent::FileSet(file_set) => (
                         String::new(),
@@ -1252,7 +1258,10 @@ impl Workspace {
                         "tasks" => command_text == "clear close",
                         "search" => matches!(
                             command_text.as_str(),
-                            "find close" | "find fset clear close" | "find grep fset clear close"
+                            "find close"
+                                | "find fset clear close"
+                                | "find grep fset clear close"
+                                | "find filter collect close"
                         ),
                         "fileset" => command_text == "add cp mv rm ren export hash clear close",
                         _ => false,
@@ -1296,6 +1305,32 @@ impl Workspace {
                         "search" => {
                             let mut search = SearchPanel::new(PathBuf::from(&first));
                             search.pattern = second;
+                            for part in third.split(';') {
+                                let Some((key, value)) = part.split_once('=') else {
+                                    continue;
+                                };
+                                match key {
+                                    "mode" if value == "content" => {
+                                        search.mode = crate::panels::SearchMode::Content;
+                                    }
+                                    "mode" if value == "name" => {
+                                        search.mode = crate::panels::SearchMode::Name;
+                                    }
+                                    "case" => {
+                                        search.options.case_sensitive = value == "1";
+                                    }
+                                    "regex" => {
+                                        search.options.use_regex = value == "1";
+                                    }
+                                    "view" if value == "matches" => {
+                                        search.view = crate::panels::SearchView::Matches;
+                                    }
+                                    "view" if value == "files" => {
+                                        search.view = crate::panels::SearchView::Files;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             search.done = true;
                             search.rebuild();
                             PanelContent::Search(search)
@@ -1579,7 +1614,20 @@ mod tests {
             PanelContent::Directory(_)
         ));
         workspace.add_output_panel(Some(left), "note".into(), "hello\nworld".into());
-        workspace.add_search_panel(Some(left), dir.clone());
+        let search = workspace.add_search_panel(Some(left), dir.clone());
+        if let Some(panel) = workspace.panel_mut(search)
+            && let PanelContent::Search(search) = &mut panel.content
+        {
+            search.pattern = "Needle".into();
+            search.mode = crate::panels::SearchMode::Content;
+            search.options = crate::fs_ops::SearchOptions {
+                case_sensitive: true,
+                use_regex: true,
+            };
+            search.view = crate::panels::SearchView::Matches;
+            search.done = true;
+            search.rebuild();
+        }
         let untitled = workspace.add_untitled_editor_panel(Some(left));
         if let Some(panel) = workspace.panel_mut(untitled)
             && let PanelContent::Editor(editor) = &mut panel.content
@@ -1619,7 +1667,11 @@ mod tests {
         match &restored.columns[1].panels[2].content {
             PanelContent::Search(search) => {
                 assert_eq!(search.root, dir);
-                assert_eq!(search.pattern, "");
+                assert_eq!(search.pattern, "Needle");
+                assert_eq!(search.mode, crate::panels::SearchMode::Content);
+                assert!(search.options.case_sensitive);
+                assert!(search.options.use_regex);
+                assert_eq!(search.view, crate::panels::SearchView::Matches);
                 assert!(search.done);
             }
             _ => panic!("expected search panel"),

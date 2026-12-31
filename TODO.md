@@ -66,7 +66,7 @@ shared command/dispatch/operation pipeline.
   - [ ] PDF/executable summary, archive content extraction/decompression, richer image/CSV rendering
 - [x] Follow preview updates as the source Directory/File Set/Search cursor changes; no focus theft
 - [x] Preview content/mode/source persists with layout; dropping/opening a file on Preview switches to Manual
-- [ ] Richer Search results: line/column, snippet/context, highlighting, regex, case options, `Files` vs `Matches` views
+- [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex` options, `Files` vs `Matches` views (`view`), and Enter/click jumps to the editor at line/column
 - [ ] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locate (`Ctrl+P`)
 - [ ] Properties panel (path, size, timestamps, permissions, links, hash) and Disk Usage panel
 - [ ] Archive browsing (ZIP initially, optional 7-Zip integration)
@@ -113,8 +113,10 @@ shared command/dispatch/operation pipeline.
 ## Current focus
 
 Completed Phase 1 slices 1–2 (dispatch/keymap/availability and file-operation
-reliability) and started Phase 2 with the persistent Preview panel
-(Follow/Pin/Manual, text/directory/hex previews, F3, layout persistence).
+reliability) and Phase 2 items for the persistent Preview panel
+(Follow/Pin/Manual, text/JSON/CSV/image/ZIP/directory/hex previews, F3,
+layout persistence) plus richer Search results (match line/column snippets,
+highlighting, case/regex modes, Files/Matches views, editor jumps).
 Next: remaining Phase 1 architecture work (Resource/Buffer/Panel boundary,
-splitting `app.rs`/`panels.rs`, Operation Plan panel) or extending Preview
-formats/search results.
+splitting `app.rs`/`panels.rs`, Operation Plan panel) or the quick command/file
+pickers and Properties/Disk Usage panels.

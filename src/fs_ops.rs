@@ -956,14 +956,172 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, FsError> {
     Ok(total)
 }
 
-/// Recursively search file/directory names containing `pattern`
-/// (case-insensitive), reporting progress and honoring cancellation/pause.
-pub fn search_name_with_progress(
+/// Pattern matching options for name and content searches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+}
+
+impl SearchOptions {
+    pub fn name_default() -> Self {
+        Self {
+            case_sensitive: false,
+            use_regex: false,
+        }
+    }
+
+    pub fn content_default() -> Self {
+        Self {
+            case_sensitive: false,
+            use_regex: true,
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match (self.case_sensitive, self.use_regex) {
+            (false, false) => "case-insensitive literal",
+            (true, false) => "case-sensitive literal",
+            (false, true) => "case-insensitive regex",
+            (true, true) => "case-sensitive regex",
+        }
+    }
+}
+
+/// One search result. Name searches only carry `path`; content searches also
+/// carry the 1-based line/character column, the matching line snippet, and the
+/// matched substring length when known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    pub text: Option<String>,
+    pub match_len: Option<usize>,
+}
+
+impl SearchHit {
+    pub fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            line: None,
+            column: None,
+            text: None,
+            match_len: None,
+        }
+    }
+
+    pub fn content(
+        path: PathBuf,
+        line: u64,
+        column: u64,
+        text: String,
+        match_len: Option<usize>,
+    ) -> Self {
+        Self {
+            path,
+            line: Some(line),
+            column: Some(column),
+            text: Some(text),
+            match_len,
+        }
+    }
+
+    pub fn location(&self) -> Option<(u64, u64)> {
+        Some((self.line?, self.column?))
+    }
+}
+
+/// Compile a search pattern using the crate's small regex engine. Inline
+/// flags in `pattern` can still override the requested case sensitivity.
+pub fn compile_search_regex(
+    pattern: &str,
+    case_sensitive: bool,
+) -> Result<crate::pattern::Regex, FsError> {
+    let source = if case_sensitive {
+        pattern.to_string()
+    } else {
+        format!("(?i){pattern}")
+    };
+    crate::pattern::Regex::new(&source).map_err(FsError::Invalid)
+}
+
+fn search_literal_spans(line: &str, pattern: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = if case_sensitive {
+        line.chars().collect()
+    } else {
+        line.chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect()
+    };
+    let needle: Vec<char> = if case_sensitive {
+        pattern.chars().collect()
+    } else {
+        pattern
+            .chars()
+            .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+            .collect()
+    };
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut index = 0usize;
+    while index + needle.len() <= hay.len() {
+        if hay[index..index + needle.len()] == needle[..] {
+            spans.push((index, needle.len()));
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    spans
+}
+
+/// Character-column and length of the first match of `pattern` in `line`.
+pub fn search_match_span(
+    line: &str,
+    pattern: &str,
+    options: SearchOptions,
+) -> Option<(usize, usize)> {
+    if options.use_regex {
+        let regex = compile_search_regex(pattern, options.case_sensitive).ok()?;
+        regex.find_span(line)
+    } else {
+        search_literal_spans(line, pattern, options.case_sensitive)
+            .into_iter()
+            .next()
+    }
+}
+
+fn search_progress_hits(hits: &[SearchHit]) -> Vec<PathBuf> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut paths = Vec::new();
+    for hit in hits {
+        if seen.insert(hit.path.clone()) {
+            paths.push(hit.path.clone());
+        }
+    }
+    paths
+}
+
+/// Recursively search file/directory names, reporting progress and honoring
+/// cancellation/pause.
+pub fn search_name_with_options(
     root: &Path,
     pattern: &str,
+    options: SearchOptions,
     control: &TaskControl,
     progress: &mut dyn FnMut(u64, u64, &[PathBuf]),
 ) -> Result<Vec<PathBuf>, FsError> {
+    let regex = if options.use_regex {
+        Some(compile_search_regex(pattern, options.case_sensitive)?)
+    } else {
+        None
+    };
     let needle = pattern.to_lowercase();
     let mut results = Vec::new();
     let mut scanned = 0u64;
@@ -979,7 +1137,16 @@ pub fn search_name_with_progress(
             scanned += 1;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if !needle.is_empty() && name.to_lowercase().contains(&needle) {
+            let matched = if pattern.is_empty() {
+                false
+            } else if let Some(regex) = &regex {
+                regex.is_match(&name)
+            } else if options.case_sensitive {
+                name.contains(pattern)
+            } else {
+                name.to_lowercase().contains(&needle)
+            };
+            if matched {
                 results.push(path.clone());
             }
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -994,20 +1161,42 @@ pub fn search_name_with_progress(
     Ok(results)
 }
 
-/// Built-in fallback content search used when ripgrep is unavailable. Case-
-/// insensitive substring match over text-like files up to 16 MiB.
-pub fn search_content_with_progress(
+/// Recursively search file/directory names containing `pattern`
+/// (case-insensitive), reporting progress and honoring cancellation/pause.
+pub fn search_name_with_progress(
     root: &Path,
     pattern: &str,
     control: &TaskControl,
     progress: &mut dyn FnMut(u64, u64, &[PathBuf]),
 ) -> Result<Vec<PathBuf>, FsError> {
-    let needle = pattern.to_lowercase();
-    if needle.is_empty() {
+    search_name_with_options(
+        root,
+        pattern,
+        SearchOptions::name_default(),
+        control,
+        progress,
+    )
+}
+
+/// Built-in fallback content search used when ripgrep is unavailable. Scans
+/// text-like files up to 16 MiB and reports line/column matches.
+pub fn search_content_with_options(
+    root: &Path,
+    pattern: &str,
+    options: SearchOptions,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64, u64, &[SearchHit]),
+) -> Result<Vec<SearchHit>, FsError> {
+    if pattern.trim().is_empty() {
         return Err(FsError::Invalid("empty content search pattern".into()));
     }
+    let regex = if options.use_regex {
+        Some(compile_search_regex(pattern, options.case_sensitive)?)
+    } else {
+        None
+    };
     let total = count_entries(root);
-    let mut results = Vec::new();
+    let mut hits = Vec::new();
     let mut scanned = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1033,19 +1222,84 @@ pub fn search_content_with_progress(
                     && let Ok(bytes) = fs::read(&path)
                     && !bytes.iter().take(4096).any(|byte| *byte == 0)
                 {
-                    let text = String::from_utf8_lossy(&bytes).to_lowercase();
-                    if text.contains(&needle) {
-                        results.push(path);
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (line_index, raw_line) in text.lines().enumerate() {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        if let Some(regex) = &regex {
+                            for (start, end) in regex.find_spans(line) {
+                                let mut snippet: String = line.chars().take(2048).collect();
+                                if line.chars().count() > 2048 {
+                                    snippet.push('…');
+                                }
+                                hits.push(SearchHit::content(
+                                    path.clone(),
+                                    line_index as u64 + 1,
+                                    start as u64 + 1,
+                                    snippet,
+                                    Some(end.saturating_sub(start)),
+                                ));
+                            }
+                        } else {
+                            for (start, len) in
+                                search_literal_spans(line, pattern, options.case_sensitive)
+                            {
+                                let mut snippet: String = line.chars().take(2048).collect();
+                                if line.chars().count() > 2048 {
+                                    snippet.push('…');
+                                }
+                                hits.push(SearchHit::content(
+                                    path.clone(),
+                                    line_index as u64 + 1,
+                                    start as u64 + 1,
+                                    snippet,
+                                    Some(len),
+                                ));
+                            }
+                        }
                     }
                 }
             }
             if scanned.is_multiple_of(32) {
-                progress(scanned, total.max(scanned), &results);
+                progress(scanned, total.max(scanned), &hits);
             }
         }
     }
-    progress(scanned, total.max(scanned), &results);
-    Ok(results)
+    hits.sort_by(|left, right| {
+        (
+            &left.path,
+            left.line.unwrap_or(0),
+            left.column.unwrap_or(0),
+            left.text.as_deref().unwrap_or(""),
+        )
+            .cmp(&(
+                &right.path,
+                right.line.unwrap_or(0),
+                right.column.unwrap_or(0),
+                right.text.as_deref().unwrap_or(""),
+            ))
+    });
+    progress(scanned, total.max(scanned), &hits);
+    Ok(hits)
+}
+
+/// Path-only progress compatibility helper for callers that don't need lines.
+pub fn search_content_with_progress(
+    root: &Path,
+    pattern: &str,
+    control: &TaskControl,
+    progress: &mut dyn FnMut(u64, u64, &[PathBuf]),
+) -> Result<Vec<PathBuf>, FsError> {
+    let hits = search_content_with_options(
+        root,
+        pattern,
+        SearchOptions::content_default(),
+        control,
+        &mut |scanned, total, hits| {
+            let paths = search_progress_hits(hits);
+            progress(scanned, total, &paths);
+        },
+    )?;
+    Ok(hits.into_iter().map(|hit| hit.path).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1278,6 +1532,104 @@ mod tests {
         let results =
             search_name_with_progress(&dir, "FIND-ME", &control, &mut |_, _, _| {}).unwrap();
         assert_eq!(results.len(), 2);
+
+        let sensitive = search_name_with_options(
+            &dir,
+            "FIND-ME",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: false,
+            },
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(sensitive.is_empty(), "{sensitive:?}");
+        let regex = search_name_with_options(
+            &dir,
+            r"^find-me.*\.txt$",
+            SearchOptions {
+                case_sensitive: false,
+                use_regex: true,
+            },
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(regex.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fallback_content_search_reports_lines_columns_and_options() {
+        let dir = temp_dir("content-fallback");
+        let file = dir.join("notes.txt");
+        fs::write(
+            &file,
+            "first line\nAlpha Needle here and needle again\nNO MATCH\n",
+        )
+        .unwrap();
+        let control = TaskControl::new();
+        let mut hits = search_content_with_options(
+            &dir,
+            "needle",
+            SearchOptions::content_default(),
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].line, Some(2));
+        assert_eq!(hits[0].column, Some(7));
+        assert_eq!(hits[0].match_len, Some(6));
+        assert_eq!(
+            hits[0].text.as_deref(),
+            Some("Alpha Needle here and needle again")
+        );
+        assert_eq!(hits[1].column, Some(23));
+
+        let sensitive = search_content_with_options(
+            &dir,
+            "needle",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: false,
+            },
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(sensitive.len(), 1, "{sensitive:?}");
+        assert_eq!(sensitive[0].column, Some(23));
+
+        hits = search_content_with_options(
+            &dir,
+            r"n[eE]+dle",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: true,
+            },
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, Some(2));
+        assert_eq!(hits[0].column, Some(23));
+        assert_eq!(hits[0].match_len, Some(6));
+
+        let error = search_content_with_options(
+            &dir,
+            r"[",
+            SearchOptions {
+                case_sensitive: false,
+                use_regex: true,
+            },
+            &control,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(matches!(error, FsError::Invalid(_)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

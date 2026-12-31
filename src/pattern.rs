@@ -307,6 +307,84 @@ impl Regex {
         false
     }
 
+    /// Find the leftmost match and return its character range
+    /// `[start, end)`. Prefers the longest match at the earliest start.
+    pub fn find_span(&self, text: &str) -> Option<(usize, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        for start in 0..=len {
+            if let Some(end) = self.match_end_from(&chars, start) {
+                return Some((start, end));
+            }
+            if start == len {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Find non-overlapping matches in order, returning character ranges.
+    pub fn find_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let mut spans = Vec::new();
+        let mut search_from = 0usize;
+        while search_from <= len {
+            let found = (search_from..=len)
+                .find_map(|start| self.match_end_from(&chars, start).map(|end| (start, end)));
+            let Some((start, end)) = found else {
+                break;
+            };
+            spans.push((start, end));
+            search_from = if end > start { end } else { start + 1 };
+        }
+        spans
+    }
+
+    fn match_end_from(&self, chars: &[char], start: usize) -> Option<usize> {
+        let len = chars.len();
+        let width = len + 1;
+        let mut visited = vec![false; self.program.len().saturating_mul(width)];
+        let mut stack = vec![(self.start, start)];
+        let mut best = None;
+        while let Some((pc, pos)) = stack.pop() {
+            if pc >= self.program.len() || pos > len {
+                continue;
+            }
+            let key = pc * width + pos;
+            if visited[key] {
+                continue;
+            }
+            visited[key] = true;
+            match &self.program[pc] {
+                Inst::Match => {
+                    best = Some(best.map_or(pos, |current: usize| current.max(pos)));
+                }
+                Inst::Char { matcher, next } => {
+                    if pos < len && matcher.matches(chars[pos]) {
+                        stack.push((*next, pos + 1));
+                    }
+                }
+                Inst::Start { next } => {
+                    if pos == 0 {
+                        stack.push((*next, pos));
+                    }
+                }
+                Inst::End { next } => {
+                    if pos == len {
+                        stack.push((*next, pos));
+                    }
+                }
+                Inst::Jump { next } => stack.push((*next, pos)),
+                Inst::Split { first, second } => {
+                    stack.push((*second, pos));
+                    stack.push((*first, pos));
+                }
+            }
+        }
+        best
+    }
+
     fn add_thread(
         &self,
         mut pc: usize,
@@ -917,5 +995,26 @@ mod tests {
         assert!(Regex::new("a{3,2}").is_err());
         assert!(Regex::new("*abc").is_err());
         assert!(Regex::new("abc\\").is_err());
+    }
+
+    #[test]
+    fn regex_find_span_reports_character_positions() {
+        let regex = Regex::new(r"\d+").unwrap();
+        assert_eq!(regex.find_span("abc 12345 x"), Some((4, 9)));
+        let anchored = Regex::new(r"^foo").unwrap();
+        assert_eq!(anchored.find_span("bar foo"), None);
+        assert_eq!(anchored.find_span("foo bar"), Some((0, 3)));
+        let alternation = Regex::new(r"needle|haystack").unwrap();
+        assert_eq!(alternation.find_span("a haystack here"), Some((2, 10)));
+        let case_insensitive = Regex::new(r"(?i)needle").unwrap();
+        assert_eq!(
+            case_insensitive.find_span("alpha NEEDLE omega"),
+            Some((6, 12))
+        );
+        // Character (not byte) offsets for non-ASCII text.
+        assert_eq!(
+            Regex::new(r"needle").unwrap().find_span("é needle"),
+            Some((2, 8))
+        );
     }
 }
