@@ -208,6 +208,7 @@ enum ScrollTarget {
     Help,
     Output,
     Preview,
+    Properties,
     OperationPlan,
     Places,
 }
@@ -2532,6 +2533,63 @@ impl EngawaApp {
             "log" => {
                 self.open_operation_log();
             }
+            "props" => {
+                let context_pid = Self::context_panel_id(context).or(if matches!(
+                    context,
+                    InvocationContext::Global
+                ) {
+                    self.workspace.focus_panel
+                } else {
+                    None
+                });
+                let existing_props = context_pid.filter(|pid| {
+                    self.workspace
+                        .panel(*pid)
+                        .is_some_and(|panel| matches!(panel.content, PanelContent::Properties(_)))
+                });
+                if let Some(pid) = existing_props {
+                    if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Properties(properties) = &mut panel.content
+                    {
+                        properties.refresh();
+                    }
+                    let count = self
+                        .workspace
+                        .panel(pid)
+                        .and_then(|panel| match &panel.content {
+                            PanelContent::Properties(properties) => Some(properties.paths.len()),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    self.set_status(format!("Properties refreshed ({count} item(s))"));
+                } else {
+                    let source_pid = context_pid
+                        .filter(|pid| self.panel_is_file_view(*pid))
+                        .or_else(|| {
+                            self.workspace
+                                .columns
+                                .iter()
+                                .flat_map(|column| column.panels.iter())
+                                .find(|panel| panel.content.is_file_view())
+                                .map(|panel| panel.id)
+                        })
+                        .ok_or_else(|| {
+                            "props requires a Directory, File Set, or Search panel".to_string()
+                        })?;
+                    let scope = self.resolve_file_scope_for_panel(source_pid)?;
+                    let count = scope.paths.len();
+                    let label = scope.describe();
+                    let target = self.target_column_for_context(context);
+                    let id = self.workspace.add_properties_panel(target, scope.paths);
+                    if let Some(column) = self.workspace.panel_column(id) {
+                        self.workspace.active_column = Some(column);
+                    }
+                    self.workspace.focus_panel = Some(id);
+                    self.workspace.focus_command = None;
+                    self.repl_completion = None;
+                    self.set_status(format!("Properties: {count} item(s) ({label})"));
+                }
+            }
             "preview" => {
                 let source = Self::context_panel_id(context)
                     .filter(|pid| self.panel_is_file_view(*pid))
@@ -3410,6 +3468,7 @@ impl EngawaApp {
                         }
                         PanelContent::Editor(_)
                         | PanelContent::Output(_)
+                        | PanelContent::Properties(_)
                         | PanelContent::OperationPlan(_) => {
                             return Err("clear is not available in this panel".into());
                         }
@@ -6540,6 +6599,21 @@ impl EngawaApp {
                     Key::Esc if !key.ctrl && !key.alt => plan.clear_selection(),
                     _ => {}
                 },
+                PanelContent::Properties(properties) => match key.key {
+                    Key::Up => {
+                        properties.buffer.scroll_by(-3);
+                    }
+                    Key::Down => {
+                        properties.buffer.scroll_by(3);
+                    }
+                    Key::PageUp => {
+                        properties.buffer.scroll_by(-(content_height as i32));
+                    }
+                    Key::PageDown => {
+                        properties.buffer.scroll_by(content_height as i32);
+                    }
+                    _ => {}
+                },
                 PanelContent::Terminal(_) => {}
                 PanelContent::Places(places) => match key.key {
                     Key::Up => {
@@ -7279,6 +7353,7 @@ impl EngawaApp {
             PanelContent::Help(help) => Some(&help.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
             PanelContent::Preview(preview) => Some(&preview.buffer),
+            PanelContent::Properties(properties) => Some(&properties.buffer),
             PanelContent::OperationPlan(plan) => Some(&plan.buffer),
             PanelContent::Places(places) => Some(&places.buffer),
             PanelContent::Terminal(_) => None,
@@ -7297,6 +7372,7 @@ impl EngawaApp {
             PanelContent::Help(help) => Some(&mut help.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
             PanelContent::Preview(preview) => Some(&mut preview.buffer),
+            PanelContent::Properties(properties) => Some(&mut properties.buffer),
             PanelContent::OperationPlan(plan) => Some(&mut plan.buffer),
             PanelContent::Places(places) => Some(&mut places.buffer),
             PanelContent::Terminal(_) => None,
@@ -7657,6 +7733,7 @@ impl EngawaApp {
                 PanelContent::Help(help) => help.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Preview(preview) => preview.buffer.hotspot_at(m.x, m.y),
+                PanelContent::Properties(_) => None,
                 PanelContent::OperationPlan(plan) => plan.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Places(places) => places.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
@@ -7738,6 +7815,7 @@ impl EngawaApp {
             PanelContent::Help(help) => (ScrollTarget::Help, &help.buffer),
             PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
             PanelContent::Preview(preview) => (ScrollTarget::Preview, &preview.buffer),
+            PanelContent::Properties(properties) => (ScrollTarget::Properties, &properties.buffer),
             PanelContent::OperationPlan(plan) => (ScrollTarget::OperationPlan, &plan.buffer),
             PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
@@ -7761,6 +7839,9 @@ impl EngawaApp {
             (PanelContent::Help(help), ScrollTarget::Help) => Some(&mut help.buffer),
             (PanelContent::Output(output), ScrollTarget::Output) => Some(&mut output.buffer),
             (PanelContent::Preview(preview), ScrollTarget::Preview) => Some(&mut preview.buffer),
+            (PanelContent::Properties(properties), ScrollTarget::Properties) => {
+                Some(&mut properties.buffer)
+            }
             (PanelContent::OperationPlan(plan), ScrollTarget::OperationPlan) => {
                 Some(&mut plan.buffer)
             }
@@ -7807,6 +7888,9 @@ impl EngawaApp {
                 }
                 PanelContent::Preview(preview) => {
                     preview.buffer.scroll_by(delta);
+                }
+                PanelContent::Properties(properties) => {
+                    properties.buffer.scroll_by(delta);
                 }
                 PanelContent::OperationPlan(plan) => {
                     plan.buffer.scroll_by(delta);
@@ -8453,6 +8537,7 @@ impl EngawaApp {
                     }
                 }
                 PanelContent::Preview(_) => {}
+                PanelContent::Properties(_) => {}
                 PanelContent::OperationPlan(plan) => {
                     if left_button
                         && let Some(HotspotAction::OperationPlanRow(index)) =
@@ -10213,6 +10298,7 @@ impl EngawaApp {
                     PanelContent::FileSet(file_set) => file_set.len(),
                     PanelContent::Search(search) => search.visible_result_count(),
                     PanelContent::Help(help) => help.entries.len(),
+                    PanelContent::Properties(properties) => properties.paths.len(),
                     PanelContent::OperationPlan(plan) => plan.len(),
                     _ => 0,
                 };
@@ -10567,6 +10653,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::Properties(properties) => {
+                        properties.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::OperationPlan(plan) => {
                         plan.buffer.render(
                             view,
@@ -10843,6 +10939,7 @@ mod tests {
             "help",
             "output",
             "preview",
+            "properties",
             "operation-plan",
             "terminal",
         ] {
@@ -10856,6 +10953,7 @@ mod tests {
                 "fileset" => "add remove cp mv ren close",
                 "help" => "filter clear close",
                 "preview" => "pin follow close",
+                "properties" => "props close",
                 "operation-plan" => "apply skip overwrite rename cancel",
                 "terminal" => "clear close",
                 _ => "close",
@@ -13934,6 +14032,88 @@ mod tests {
         app.execute_action("colleft", &InvocationContext::Column { column: first.0 })
             .unwrap();
         assert_eq!(app.workspace.columns[0].id, first);
+    }
+
+    #[test]
+    fn properties_command_opens_refreshes_and_supports_selection_summary() {
+        let base = temp_base("properties-command");
+        let file = base.join("note.txt");
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_panel)
+            .map(|panel| &mut panel.content)
+        {
+            let index = dir
+                .entries
+                .iter()
+                .position(|entry| entry.name == "note.txt")
+                .unwrap();
+            dir.click_row(index, false, false);
+        }
+        app.workspace.focus_panel = Some(dir_panel);
+        let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+        app.execute_action("props", &dir_ctx).unwrap();
+        let props_panel = app.workspace.focus_panel.expect("properties panel");
+        assert_eq!(
+            app.workspace.panel(props_panel).unwrap().title(),
+            "Properties (1)"
+        );
+        match &app.workspace.panel(props_panel).unwrap().content {
+            PanelContent::Properties(properties) => {
+                assert_eq!(properties.paths, vec![file.clone()]);
+                let text = properties.buffer.text();
+                assert!(text.contains(&file.display().to_string()), "{text}");
+                assert!(text.contains("type: file"), "{text}");
+                assert!(text.contains("size: 5 (5 B)"), "{text}");
+                assert!(text.contains("encoding: utf-8"), "{text}");
+                assert!(text.contains("hash: fnv1a64:"), "{text}");
+            }
+            _ => panic!("expected properties panel"),
+        }
+        // Re-running `props` in a Properties panel refreshes metadata in place.
+        std::fs::write(&file, b"hello world").unwrap();
+        let props_ctx = app.workspace.context_for_panel(props_panel).unwrap();
+        app.execute_action("props", &props_ctx).unwrap();
+        match &app.workspace.panel(props_panel).unwrap().content {
+            PanelContent::Properties(properties) => {
+                assert!(properties.buffer.text().contains("size: 11 (11 B)"));
+            }
+            _ => panic!("expected properties panel"),
+        }
+        assert!(
+            app.status.contains("Properties refreshed"),
+            "{}",
+            app.status
+        );
+
+        // Explicit selection opens a multi-item summary in a new panel.
+        app.workspace.focus_panel = Some(dir_panel);
+        app.execute_action("all", &dir_ctx).unwrap();
+        app.execute_action("props", &dir_ctx).unwrap();
+        let multi_panel = app.workspace.focus_panel.expect("properties panel");
+        assert_ne!(multi_panel, props_panel);
+        assert_eq!(
+            app.workspace.panel(multi_panel).unwrap().title(),
+            "Properties (2)"
+        );
+        match &app.workspace.panel(multi_panel).unwrap().content {
+            PanelContent::Properties(properties) => {
+                assert_eq!(properties.paths.len(), 2);
+                let text = properties.buffer.text();
+                assert!(text.contains("items: 2"), "{text}");
+                assert!(text.contains("files: 1"), "{text}");
+                assert!(text.contains("directories: 1"), "{text}");
+                assert!(text.contains("recursive"), "{text}");
+            }
+            _ => panic!("expected properties panel"),
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

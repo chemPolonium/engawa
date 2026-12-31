@@ -95,7 +95,8 @@ semantics.
 - [ ] Search polish: surrounding context lines, consistent `.gitignore` handling/toggle (including built-in fallback), file-type/include/exclude glob and path filters
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`): fuzzy filtering, metadata summaries, keymap shortcuts, context availability reasons, dispatcher `Picker` source
 - [x] Quick file locate (`Ctrl+P` / `locate`): background bounded root scan, relative-path fuzzy filtering, open file/navigate directory, mouse/keyboard modal controls
-- [ ] Properties panel: full path, size, created/modified time, permissions, link target, encoding, hash, Git state, multi-file summary (no recursive directory-size scan)
+- [x] Properties panel (`props`): full path, type, size, created/modified time, permissions, symlink target, encoding detection, bounded FNV-1a content hash (files up to 8 MiB), Git repository-root detection, multi-file counts/size summary, layout persistence; no recursive directory-size scan
+- [ ] Properties polish: detailed Git status/diff metadata, richer encoding detection, async/larger-file hashing, expandable per-item details for large multi-selections
 - ~~Disk Usage panel: tree with proportional usage bars, drill-down, refresh, size sort, collect large files~~ — **Decision: skip / do not implement.** Expected performance risk from recursive directory scans on large, cold, or network volumes and from repeated cache invalidation/refresh outweighs its value here. This consciously **ignores Astra's recommendation** for this item; it is fine to leave that suggestion unimplemented.
 - [ ] Archive browsing: ZIP initially (browse/preview/extract/add/delete/create), optional 7-Zip integration
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
@@ -170,5 +171,6 @@ incremental split step. Disk Usage was deliberately dropped for expected
 performance risk (ignore Astra's suggestion for that item). Operation Plan
 panel now supports bulk selection/actions and persisted drafts. Next: continue
 splitting `app.rs`/`panels.rs` with headless regression coverage, separate
-shared resource state from panel presentation, then Properties / Compare
-panels and the shortcut/command-bar/theme polish backlog.
+shared resource state from panel presentation, then the Compare panel and
+the shortcut/command-bar/theme polish backlog (Properties panel is now
+implemented, with detailed Git/encoding polish left).

@@ -18,7 +18,7 @@ use crate::layout::{
 };
 use crate::panels::{
     DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OperationPlanPanel, OutputPanel,
-    PlacesPanel, PreviewMode, PreviewPanel, ReplPanel, SearchPanel, TasksPanel,
+    PlacesPanel, PreviewMode, PreviewPanel, PropertiesPanel, ReplPanel, SearchPanel, TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -33,6 +33,7 @@ pub enum PanelContent {
     Help(HelpPanel),
     Output(OutputPanel),
     Preview(PreviewPanel),
+    Properties(PropertiesPanel),
     OperationPlan(OperationPlanPanel),
     Terminal(TerminalPanel),
     Places(PlacesPanel),
@@ -50,6 +51,7 @@ impl PanelContent {
             PanelContent::Help(_) => "help",
             PanelContent::Output(_) => "output",
             PanelContent::Preview(_) => "preview",
+            PanelContent::Properties(_) => "properties",
             PanelContent::OperationPlan(_) => "operation-plan",
             PanelContent::Terminal(_) => "terminal",
             PanelContent::Places(_) => "places",
@@ -111,6 +113,9 @@ impl Panel {
             PanelContent::Help(help) => format!("Commands / {}", help.scope.label()),
             PanelContent::Output(output) => format!("Out {}", output.title),
             PanelContent::Preview(preview) => format!("Preview [{}]", preview.mode.label()),
+            PanelContent::Properties(properties) => {
+                format!("Properties ({})", properties.paths.len())
+            }
             PanelContent::OperationPlan(plan) => {
                 format!("Plan {} ({})", plan.plan.kind.verb(), plan.len())
             }
@@ -126,6 +131,9 @@ impl Panel {
             PanelContent::Search(s) => Some(s.root.display().to_string()),
             PanelContent::Preview(preview) => {
                 preview.path.as_ref().map(|path| path.display().to_string())
+            }
+            PanelContent::Properties(properties) if properties.paths.len() == 1 => {
+                Some(properties.paths[0].display().to_string())
             }
             PanelContent::Terminal(t) => Some(t.cwd().display().to_string()),
             _ => None,
@@ -143,6 +151,7 @@ impl Panel {
             "help" => "filter clear close",
             "output" => "close",
             "preview" => "pin follow close",
+            "properties" => "props close",
             "operation-plan" => "apply skip overwrite rename cancel",
             "terminal" => "clear close",
             "places" => "close",
@@ -698,6 +707,17 @@ impl Workspace {
         )
     }
 
+    pub fn add_properties_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        paths: Vec<PathBuf>,
+    ) -> PanelId {
+        self.add_panel(
+            column,
+            PanelContent::Properties(PropertiesPanel::new(paths)),
+        )
+    }
+
     pub fn add_terminal_panel(
         &mut self,
         column: Option<ColumnId>,
@@ -1155,6 +1175,16 @@ impl Workspace {
                             .map(|id| id.0.to_string())
                             .unwrap_or_default(),
                     ),
+                    PanelContent::Properties(properties) => (
+                        String::new(),
+                        properties
+                            .paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        String::new(),
+                    ),
                     PanelContent::OperationPlan(plan) => {
                         (String::new(), String::new(), plan.persistence_state())
                     }
@@ -1390,6 +1420,15 @@ impl Workspace {
                             Some(plan) => PanelContent::OperationPlan(plan),
                             None => continue,
                         },
+                        "properties" => {
+                            let paths = second
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(PathBuf::from)
+                                .collect();
+                            PanelContent::Properties(PropertiesPanel::new(paths))
+                        }
                         "terminal" => {
                             let command = if second.trim().is_empty() {
                                 None
@@ -1890,6 +1929,34 @@ mod tests {
         assert_eq!(workspace.panel_location(first), Some((0, 0)));
         assert_eq!(workspace.panel_location(second), Some((0, 1)));
         assert_eq!(workspace.column(right).unwrap().panels.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn properties_panel_persists_paths_with_workspace() {
+        let dir = temp_dir("props-persist");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut workspace = Workspace::new(&dir);
+        workspace.add_properties_panel(None, vec![file.clone()]);
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&dir);
+        assert!(restored.restore_persistence(&serialized));
+        let panel = restored
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::Properties(_)))
+            .expect("restored properties panel");
+        assert_eq!(panel.kind_name(), "properties");
+        assert_eq!(panel.title(), "Properties (1)");
+        match &panel.content {
+            PanelContent::Properties(properties) => {
+                assert_eq!(properties.paths, vec![file]);
+                assert!(properties.buffer.text().contains("type: file"));
+            }
+            _ => panic!("expected properties panel"),
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
