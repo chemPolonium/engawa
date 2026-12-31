@@ -53,7 +53,8 @@ semantics.
 - [ ] Panel lifecycle consistency: maximize/restore, collapse/expand, closed-panel reopen stack and recent-panel switching
 
 ### 3. Split large modules (incremental)
-- [ ] Split `src/app.rs` into focused modules (event/input, dispatch, focus, workspace, mouse/drag, rendering/overlays, modals/prompts, operations, session)
+- [x] Extract cohesive, testable modules out of the `app.rs`/`panels.rs` monoliths: `FileView` contract (`src/file_view.rs`), operation journal (`src/operation_journal.rs`), operation plan model (`src/operation_plan.rs`), quick picker state/filtering/fuzzy matcher/scanner/geometry (`src/quick_pick.rs`)
+- [ ] Finish splitting `src/app.rs` into focused modules (event/input, dispatch, focus, workspace, mouse/drag, rendering/overlays, modals/prompts, operations, session)
 - [ ] Split `src/panels.rs` by panel family while preserving `LogicalBuffer` reuse (directory, search, fileset, editor, preview, repl, tasks, output, places, help)
 - [ ] Keep tests and public API stable; single crate until boundaries settle
 - [ ] Keep/expand `HeadlessSession` rendered-frame regression tests to guard refactors and picker/plan flows
@@ -160,7 +161,9 @@ reliability including safer conditional undo and persisted operation journal),
 Phase 2 Preview and richer Search, the lightweight `FileView` contract
 (`src/file_view.rs`), and the quick command selector / file locator
 (`more` / `locate`, `src/quick_pick.rs`). Astra's review has been re-read and
-integrated above: next priorities are splitting `app.rs` / `panels.rs` with
-headless regression coverage, separating shared resource state from panel
-presentation, and the Operation Plan panel, then Properties / Disk Usage /
-Compare panels and the shortcut/command-bar/theme polish backlog.
+integrated above. Extracted cohesive modules from `app.rs` (`file_view.rs`,
+`operation_journal.rs`, `operation_plan.rs`, `quick_pick.rs`) as the first
+incremental split step. Next: continue splitting `app.rs`/`panels.rs` with
+headless regression coverage, separate shared resource state from panel
+presentation, and build the Operation Plan panel, then Properties / Disk Usage
+/ Compare panels and the shortcut/command-bar/theme polish backlog.

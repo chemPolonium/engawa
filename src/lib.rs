@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod keymap;
 pub mod layout;
 pub mod operation_journal;
+pub mod operation_plan;
 pub mod panels;
 pub mod pattern;
 pub mod quick_pick;

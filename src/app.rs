@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use canvat::{
@@ -29,10 +28,17 @@ use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::operation_journal::{
     MAX_OPERATIONS, OperationRecord, UndoAction, parse_operations, serialize_operations,
 };
+use crate::operation_plan::{
+    ConfirmationPolicy, ConflictPolicy, FileOperationPlan, OperationKind, PlanEntryState,
+};
 use crate::panels::{
     EditorPanel, HelpPanel, SearchMode, apply_batch_rename, build_batch_rename_pairs,
 };
-use crate::quick_pick::{LOCATE_PATH_LIMIT, LocateEntry, locate_label, spawn_locate_scan};
+use crate::quick_pick::{
+    LOCATE_PATH_LIMIT, QuickPickItem, QuickPickKind, QuickPickState, QuickPickValue,
+    fuzzy_match_indices, quick_pick_input_rect, quick_pick_list_rect, quick_pick_rect,
+    spawn_locate_scan,
+};
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
@@ -246,167 +252,6 @@ enum ModalKeyAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QuickPickKind {
-    Command,
-    Locate,
-}
-
-#[derive(Clone, Debug)]
-enum QuickPickValue {
-    Command(String),
-    Path(PathBuf),
-}
-
-#[derive(Clone, Debug)]
-struct QuickPickItem {
-    label: String,
-    detail: String,
-    value: QuickPickValue,
-    unavailable: Option<String>,
-}
-
-struct QuickPickState {
-    kind: QuickPickKind,
-    title: String,
-    input: LogicalBuffer,
-    context: InvocationContext,
-    items: Vec<QuickPickItem>,
-    filtered: Vec<usize>,
-    selected: usize,
-    loading: bool,
-    capped: bool,
-    error: Option<String>,
-    receiver: Option<Receiver<Vec<LocateEntry>>>,
-    root: Option<PathBuf>,
-}
-
-impl QuickPickState {
-    fn refresh_filtered(&mut self, reset_selection: bool) {
-        let query = self.input.text().trim().to_string();
-        if query.is_empty() {
-            self.filtered = (0..self.items.len()).collect();
-        } else {
-            let needle_lower = query.to_lowercase();
-            let mut scored: Vec<(i32, usize)> = self
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    if let Some((score, _)) = fuzzy_match_indices(&item.label, &query) {
-                        Some((score, index))
-                    } else if item.detail.to_lowercase().contains(&needle_lower) {
-                        Some((10_000, index))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            scored.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-            self.filtered = scored.into_iter().map(|(_, index)| index).collect();
-        }
-        if reset_selection || self.filtered.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = self.selected.min(self.filtered.len() - 1);
-        }
-        self.error = None;
-    }
-
-    fn move_selection(&mut self, delta: i32) {
-        if self.filtered.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let max = self.filtered.len().saturating_sub(1) as i32;
-        self.selected = (self.selected as i32 + delta).clamp(0, max) as usize;
-    }
-
-    fn set_selection(&mut self, index: usize) {
-        if self.filtered.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = index.min(self.filtered.len() - 1);
-        }
-    }
-
-    fn selected_item(&self) -> Option<&QuickPickItem> {
-        let index = *self.filtered.get(self.selected)?;
-        self.items.get(index)
-    }
-
-    fn visible_start(&self, rows: usize) -> usize {
-        if rows == 0 || self.filtered.len() <= rows {
-            return 0;
-        }
-        let max_start = self.filtered.len() - rows;
-        self.selected.saturating_sub(rows / 2).min(max_start)
-    }
-
-    fn poll_scan(&mut self) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
-        let previous_label = self.selected_item().map(|item| item.label.clone());
-        let mut changed = false;
-        let mut disconnected = false;
-        if let Some(receiver) = &self.receiver {
-            loop {
-                match receiver.try_recv() {
-                    Ok(batch) => {
-                        for entry in batch {
-                            if self.items.len() >= LOCATE_PATH_LIMIT {
-                                self.capped = true;
-                                continue;
-                            }
-                            let mut label = locate_label(&root, &entry.path);
-                            if entry.is_dir {
-                                label.push('/');
-                            }
-                            self.items.push(QuickPickItem {
-                                label,
-                                detail: if entry.is_dir {
-                                    "directory".into()
-                                } else {
-                                    "file".into()
-                                },
-                                value: QuickPickValue::Path(entry.path),
-                                unavailable: None,
-                            });
-                            changed = true;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if disconnected {
-            self.receiver = None;
-            self.loading = false;
-            if self.items.len() >= LOCATE_PATH_LIMIT {
-                self.capped = true;
-            }
-        }
-        if changed {
-            // Preserve the highlighted row when the scan streams more results.
-            self.refresh_filtered(false);
-            if let Some(label) = previous_label
-                && let Some(position) = self.filtered.iter().position(|index| {
-                    self.items
-                        .get(*index)
-                        .is_some_and(|item| item.label == label)
-                })
-            {
-                self.selected = position;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandMode {
     Edit,
     Use,
@@ -599,225 +444,6 @@ impl FileScope {
                 "{base} · {} selected item(s) are hidden by the current filter (ignored)",
                 self.hidden_selected.len()
             )
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OperationKind {
-    Copy,
-    Move,
-    Link,
-    Delete,
-}
-
-impl OperationKind {
-    fn verb(self) -> &'static str {
-        match self {
-            OperationKind::Copy => "Copy",
-            OperationKind::Move => "Move",
-            OperationKind::Link => "Link",
-            OperationKind::Delete => "Delete",
-        }
-    }
-
-    fn lower_verb(self) -> &'static str {
-        match self {
-            OperationKind::Copy => "copy",
-            OperationKind::Move => "move",
-            OperationKind::Link => "link",
-            OperationKind::Delete => "delete",
-        }
-    }
-
-    fn destructive(self) -> bool {
-        matches!(self, OperationKind::Move | OperationKind::Delete)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConflictPolicy {
-    Ask,
-    Overwrite,
-    Skip,
-    Fail,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConfirmationPolicy {
-    Never,
-    Danger,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlanEntryState {
-    Pending,
-    Overwrite,
-    Skip,
-}
-
-#[derive(Clone, Debug)]
-struct PlanEntry {
-    source: PathBuf,
-    source_is_dir: bool,
-    source_len: u64,
-    target: Option<PathBuf>,
-    state: PlanEntryState,
-}
-
-#[derive(Clone, Debug)]
-struct FileOperationPlan {
-    kind: OperationKind,
-    entries: Vec<PlanEntry>,
-    target: Option<PathBuf>,
-    conflict_policy: ConflictPolicy,
-    confirmation: ConfirmationPolicy,
-    scope_label: String,
-    source_panel: Option<PanelId>,
-}
-
-impl FileOperationPlan {
-    fn source_snapshot(source: &Path) -> (Option<PathBuf>, bool, u64) {
-        std::fs::metadata(source)
-            .map(|meta| (Some(source.to_path_buf()), meta.is_dir(), meta.len()))
-            .unwrap_or((None, false, 0))
-    }
-
-    fn transfer(
-        kind: OperationKind,
-        sources: Vec<PathBuf>,
-        target: PathBuf,
-        conflict_policy: ConflictPolicy,
-        confirmation: ConfirmationPolicy,
-        scope_label: String,
-        source_panel: Option<PanelId>,
-    ) -> Result<Self, String> {
-        if sources.is_empty() {
-            return Err("no items to operate on".into());
-        }
-        let target_is_dir = target.is_dir();
-        if sources.len() > 1 && !target_is_dir {
-            return Err("destination must be an existing directory for multiple items".into());
-        }
-        let entries = sources
-            .into_iter()
-            .map(|source| {
-                let (snapshot, is_dir, len) = Self::source_snapshot(&source);
-                let final_target = if target_is_dir {
-                    target.join(source.file_name().unwrap_or_default())
-                } else {
-                    target.clone()
-                };
-                PlanEntry {
-                    source: snapshot.unwrap_or(source),
-                    source_is_dir: is_dir,
-                    source_len: len,
-                    target: Some(final_target),
-                    state: PlanEntryState::Pending,
-                }
-            })
-            .collect();
-        Ok(Self {
-            kind,
-            entries,
-            target: Some(target),
-            conflict_policy,
-            confirmation,
-            scope_label,
-            source_panel,
-        })
-    }
-
-    fn delete(
-        sources: Vec<PathBuf>,
-        scope_label: String,
-        source_panel: Option<PanelId>,
-    ) -> Result<Self, String> {
-        if sources.is_empty() {
-            return Err("no items to delete".into());
-        }
-        let entries = sources
-            .into_iter()
-            .map(|source| {
-                let (snapshot, is_dir, len) = Self::source_snapshot(&source);
-                PlanEntry {
-                    source: snapshot.unwrap_or(source),
-                    source_is_dir: is_dir,
-                    source_len: len,
-                    target: None,
-                    state: PlanEntryState::Pending,
-                }
-            })
-            .collect();
-        Ok(Self {
-            kind: OperationKind::Delete,
-            entries,
-            target: None,
-            conflict_policy: ConflictPolicy::Fail,
-            confirmation: ConfirmationPolicy::Danger,
-            scope_label,
-            source_panel,
-        })
-    }
-
-    fn source_paths(&self) -> Vec<PathBuf> {
-        self.entries
-            .iter()
-            .map(|entry| entry.source.clone())
-            .collect()
-    }
-
-    fn pending_conflicts(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.state == PlanEntryState::Pending
-                    && entry.target.as_ref().is_some_and(|target| target.exists())
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    fn confirm_text(&self) -> (String, String) {
-        let count = self.entries.len();
-        let sources = self.source_paths();
-        match self.kind {
-            OperationKind::Delete => {
-                let (title, verb) = if cfg!(windows) {
-                    (format!("Move {count} item(s) to Recycle Bin"), "Recycle")
-                } else {
-                    (format!("Delete {count} item(s)"), "Delete")
-                };
-                let header = format!("{verb} {count} item(s) ({})", self.scope_label);
-                (title, confirm_target_message(&[header], &sources))
-            }
-            OperationKind::Move => {
-                let header = format!("Move {count} item(s) ({})", self.scope_label);
-                let mut lines = vec![header];
-                if let Some(target) = &self.target {
-                    lines.push(format!("To: {}", target.display()));
-                }
-                (
-                    format!("Confirm move of {count} item(s)"),
-                    confirm_target_message(&lines, &sources),
-                )
-            }
-            OperationKind::Copy | OperationKind::Link => {
-                let header = format!(
-                    "{} {count} item(s) ({})",
-                    self.kind.verb(),
-                    self.scope_label
-                );
-                let mut lines = vec![header];
-                if let Some(target) = &self.target {
-                    lines.push(format!("To: {}", target.display()));
-                }
-                (
-                    format!("Confirm {} of {count} item(s)", self.kind.lower_verb()),
-                    confirm_target_message(&lines, &sources),
-                )
-            }
         }
     }
 }
@@ -9688,35 +9314,6 @@ impl EngawaApp {
     }
 }
 
-fn confirm_target_message(header_lines: &[String], paths: &[PathBuf]) -> String {
-    // Confirmation modals render at most four message rows.
-    const MAX_LINES: usize = 4;
-    let mut lines: Vec<String> = header_lines.iter().take(MAX_LINES).cloned().collect();
-    let slots = MAX_LINES.saturating_sub(lines.len());
-    if paths.is_empty() {
-        return lines.join("\n");
-    }
-    if slots == 0 {
-        if let Some(last) = lines.last_mut() {
-            last.push_str(&format!(" · {} item(s)", paths.len()));
-        }
-    } else if paths.len() <= slots {
-        lines.extend(paths.iter().map(|path| path.display().to_string()));
-    } else if slots >= 2 {
-        for path in paths.iter().take(slots - 1) {
-            lines.push(path.display().to_string());
-        }
-        lines.push(format!("… and {} more", paths.len() - (slots - 1)));
-    } else {
-        lines.push(format!(
-            "{} … and {} more",
-            paths[0].display(),
-            paths.len() - 1
-        ));
-    }
-    lines.join("\n")
-}
-
 fn fit_line(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -9739,36 +9336,6 @@ fn modal_geometry(width: u16, height: u16) -> (Rect, Rect) {
     let y = height.saturating_sub(h) / 2;
     let rect = Rect::new(x, y, w, h);
     (rect, rect)
-}
-
-fn quick_pick_rect(width: u16, height: u16) -> Rect {
-    let w = width.saturating_sub(8).clamp(36.min(width), 92).min(width);
-    let h = height
-        .saturating_sub(6)
-        .clamp(9.min(height), 20)
-        .min(height);
-    let x = width.saturating_sub(w) / 2;
-    let y = height.saturating_sub(h) / 2;
-    Rect::new(x, y, w, h)
-}
-
-fn quick_pick_input_rect(rect: Rect) -> Rect {
-    Rect::new(
-        rect.x.saturating_add(4),
-        rect.y.saturating_add(2),
-        rect.w.saturating_sub(6),
-        1,
-    )
-}
-
-fn quick_pick_list_rect(rect: Rect) -> Rect {
-    let rows = rect.h.saturating_sub(6).max(1);
-    Rect::new(
-        rect.x.saturating_add(2),
-        rect.y.saturating_add(4),
-        rect.w.saturating_sub(4),
-        rows,
-    )
 }
 
 fn modal_confirm_rects(width: u16, height: u16) -> (Rect, Rect, Rect) {
@@ -9817,93 +9384,6 @@ fn confirm_button_rects(mrect: Rect, allow_skip: bool) -> (Rect, Option<Rect>, R
 
 fn is_scheme_symbol_char(ch: char) -> bool {
     ch.is_alphanumeric() || "!$%&*+-./:<=>?@^_~".contains(ch)
-}
-
-fn lower_char(ch: char) -> char {
-    ch.to_lowercase().next().unwrap_or(ch)
-}
-
-fn boundary_at(chars: &[char], index: usize) -> bool {
-    if index == 0 || matches!(chars.get(index), Some('_' | '-' | '.' | '/')) {
-        return true;
-    }
-    if index > 0 && matches!(chars.get(index - 1), Some('_' | '-' | '.' | '/')) {
-        return true;
-    }
-    index > 0
-        && chars.get(index - 1).is_some_and(|ch| ch.is_lowercase())
-        && chars.get(index).is_some_and(|ch| ch.is_uppercase())
-}
-
-/// Fuzzy ranking adapted from roxy-can's script editor:
-/// exact prefix matches rank first, then contiguous substrings, then ordered
-/// subsequences with boundary hits and smaller gaps preferred. Lower score is
-/// better; `None` means no match. Returns matched character indices for
-/// highlighting.
-fn fuzzy_match_indices(candidate: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
-    if needle.is_empty() {
-        return Some((0, Vec::new()));
-    }
-    let cand_chars: Vec<char> = candidate.chars().collect();
-    let cand_lower: Vec<char> = cand_chars.iter().map(|ch| lower_char(*ch)).collect();
-    let needle_lower: Vec<char> = needle.chars().map(lower_char).collect();
-    if needle_lower.is_empty() {
-        return Some((0, Vec::new()));
-    }
-    if cand_lower.len() < needle_lower.len() {
-        return None;
-    }
-    if needle_lower.len() == 1 {
-        return (cand_lower[0] == needle_lower[0])
-            .then_some(((cand_lower.len() - 1) as i32, vec![0]));
-    }
-    if cand_lower[..needle_lower.len()] == needle_lower[..] {
-        return Some((
-            (cand_lower.len() - needle_lower.len()) as i32,
-            (0..needle_lower.len()).collect(),
-        ));
-    }
-    if let Some(position) = cand_lower
-        .windows(needle_lower.len())
-        .position(|window| window == needle_lower.as_slice())
-    {
-        let boundary = boundary_at(&cand_chars, position);
-        let score = 100 + position as i32 * 4 + (cand_lower.len() - needle_lower.len()) as i32 * 2
-            - if boundary { 25 } else { 0 };
-        return Some((score, (position..position + needle_lower.len()).collect()));
-    }
-    let mut matched = 0usize;
-    let mut first = None;
-    let mut previous = None;
-    let mut gaps = 0i32;
-    let mut boundary_bonus = 0i32;
-    let mut indices = Vec::with_capacity(needle_lower.len());
-    for (index, &ch) in cand_lower.iter().enumerate() {
-        if matched >= needle_lower.len() {
-            break;
-        }
-        if ch != needle_lower[matched] {
-            continue;
-        }
-        if let Some(prev) = previous {
-            gaps += index.saturating_sub(prev + 1) as i32;
-        } else {
-            first = Some(index);
-        }
-        if boundary_at(&cand_chars, index) {
-            boundary_bonus += 1;
-        }
-        previous = Some(index);
-        indices.push(index);
-        matched += 1;
-    }
-    if matched < needle_lower.len() {
-        return None;
-    }
-    let first = first.unwrap_or(0) as i32;
-    let length_penalty = (cand_lower.len() - needle_lower.len()) as i32 * 2;
-    let score = 300 + first * 4 + gaps * 3 + length_penalty - boundary_bonus * 8;
-    Some((score, indices))
 }
 
 fn repl_input_height(input: &LogicalBuffer, content: Rect) -> u16 {
@@ -14561,7 +14041,7 @@ mod tests {
         let paths: Vec<PathBuf> = (0..5)
             .map(|index| PathBuf::from(format!("item-{index}.txt")))
             .collect();
-        let delete = confirm_target_message(
+        let delete = crate::operation_plan::confirm_target_message(
             &["Delete 5 item(s) (entire File Set (5 file(s)))".into()],
             &paths,
         );
@@ -14572,7 +14052,7 @@ mod tests {
         assert_eq!(lines[2], "item-1.txt");
         assert_eq!(lines[3], "… and 3 more");
 
-        let move_message = confirm_target_message(
+        let move_message = crate::operation_plan::confirm_target_message(
             &[
                 "Move 4 item(s) (4 selected item(s) in Directory)".into(),
                 "To: C:\\dest".into(),
