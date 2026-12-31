@@ -21,6 +21,7 @@ pub enum FsError {
     Conflict(PathBuf),
     NotFound(PathBuf),
     Invalid(String),
+    InsufficientSpace { needed: u64, available: u64 },
     Cancelled,
     Io(String),
 }
@@ -31,6 +32,11 @@ impl fmt::Display for FsError {
             FsError::Conflict(path) => write!(f, "destination already exists: {}", path.display()),
             FsError::NotFound(path) => write!(f, "not found: {}", path.display()),
             FsError::Invalid(msg) => write!(f, "{msg}"),
+            FsError::InsufficientSpace { needed, available } => write!(
+                f,
+                "insufficient disk space: need {} byte(s), {} available",
+                needed, available
+            ),
             FsError::Cancelled => write!(f, "cancelled"),
             FsError::Io(msg) => write!(f, "{msg}"),
         }
@@ -121,6 +127,103 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn normalized_absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolve the longest existing ancestor of `path` canonically and append the
+/// remaining non-existing components lexically.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let absolute = normalized_absolute(path);
+    let mut ancestor = absolute.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name().map(|name| name.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !ancestor.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&ancestor).unwrap_or(ancestor);
+    for component in tail.iter().rev() {
+        resolved.push(component);
+    }
+    resolved
+}
+
+fn component_strings(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+fn path_is_same_or_descendant(path: &Path, ancestor: &Path) -> bool {
+    let path = component_strings(&resolve_existing_prefix(path));
+    let ancestor = component_strings(&resolve_existing_prefix(ancestor));
+    !ancestor.is_empty() && path.len() >= ancestor.len() && path[..ancestor.len()] == ancestor[..]
+}
+
+/// Return free bytes available to the current user for the volume containing
+/// `path`. Returns `None` when the platform does not expose this information.
+pub fn available_space(path: &Path) -> Option<u64> {
+    let mut probe = normalized_absolute(path);
+    if probe.is_file()
+        && let Some(parent) = probe.parent()
+    {
+        probe = parent.to_path_buf();
+    }
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available: *mut u64,
+                total_bytes: *mut u64,
+                total_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 { Some(available) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Check that the destination volume has room for `needed` bytes.
+pub fn check_disk_space(target: &Path, needed: u64) -> Result<(), FsError> {
+    if needed == 0 {
+        return Ok(());
+    }
+    if let Some(available) = available_space(target)
+        && needed > available
+    {
+        return Err(FsError::InsufficientSpace { needed, available });
+    }
+    Ok(())
+}
+
 /// Check whether a copy/move source and destination conflict.
 pub fn check_destination_conflict(
     src: &Path,
@@ -135,6 +238,15 @@ pub fn check_destination_conflict(
         return Err(FsError::Invalid(format!(
             "source and destination are the same: {}",
             src.display()
+        )));
+    }
+    if fs::symlink_metadata(src).is_ok_and(|meta| meta.is_dir())
+        && path_is_same_or_descendant(&dest, src)
+    {
+        return Err(FsError::Invalid(format!(
+            "cannot copy or move directory {} into itself or its subdirectory {}",
+            src.display(),
+            dest.display()
         )));
     }
     if dest.exists() && !overwrite {
@@ -252,10 +364,81 @@ pub fn copy_file_with_progress(
         let _ = fs::remove_file(dst);
         return Err(err);
     }
+    let verified = fs::metadata(dst).map(|meta| meta.len()).unwrap_or(copied);
+    if verified != copied {
+        let _ = fs::remove_file(dst);
+        return Err(FsError::Io(format!(
+            "verification failed after copying {} -> {}: wrote {copied} byte(s), destination has {verified}",
+            src.display(),
+            dst.display()
+        )));
+    }
     Ok(copied)
 }
 
+fn is_symlink_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn remove_link_at(path: &Path) -> Result<(), FsError> {
+    if fs::remove_file(path).is_err() {
+        fs::remove_dir(path)?;
+    }
+    Ok(())
+}
+
+fn copy_symlink(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    control: &TaskControl,
+) -> Result<(), FsError> {
+    control.wait_if_paused()?;
+    if fs::symlink_metadata(dst).is_ok() {
+        if !overwrite {
+            return Err(FsError::Conflict(dst.to_path_buf()));
+        }
+        let dst_meta = fs::symlink_metadata(dst)?;
+        if dst_meta.is_dir() && !is_symlink_meta(&dst_meta) {
+            return Err(FsError::Invalid(format!(
+                "refusing to replace directory {} with a symbolic link",
+                dst.display()
+            )));
+        }
+        remove_link_at(dst)?;
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let target = fs::read_link(src)?;
+    let result = {
+        #[cfg(windows)]
+        {
+            let target_is_dir = fs::metadata(src).map(|meta| meta.is_dir()).unwrap_or(false);
+            if target_is_dir {
+                std::os::windows::fs::symlink_dir(&target, dst)
+            } else {
+                std::os::windows::fs::symlink_file(&target, dst)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(&target, dst)
+        }
+    };
+    result.map_err(|err| {
+        FsError::Io(format!(
+            "recreate symbolic link/junction {} -> {}: {err}",
+            src.display(),
+            dst.display()
+        ))
+    })
+}
+
 /// Recursively copy a file or directory tree with progress and cancellation.
+/// Symbolic links and junctions are copied as links rather than followed.
 pub fn copy_path_with_progress(
     src: &Path,
     dst: &Path,
@@ -265,6 +448,9 @@ pub fn copy_path_with_progress(
 ) -> Result<(), FsError> {
     control.wait_if_paused()?;
     let meta = fs::symlink_metadata(src).map_err(|_| FsError::NotFound(src.to_path_buf()))?;
+    if is_symlink_meta(&meta) {
+        return copy_symlink(src, dst, overwrite, control);
+    }
     if meta.is_file() {
         copy_file_with_progress(src, dst, overwrite, control, progress)?;
         return Ok(());
@@ -297,6 +483,62 @@ pub fn copy_path_with_progress(
     )))
 }
 
+/// Verify that every file/link represented by `src` exists at `dst` with the
+/// same size/type. Used before deleting a move source and after copies.
+pub fn verify_copied_path(src: &Path, dst: &Path, control: &TaskControl) -> Result<(), FsError> {
+    control.check_cancelled()?;
+    let meta = fs::symlink_metadata(src).map_err(|_| FsError::NotFound(src.to_path_buf()))?;
+    let dest_meta = fs::symlink_metadata(dst).map_err(|_| {
+        FsError::Io(format!(
+            "verification failed: missing destination {}",
+            dst.display()
+        ))
+    })?;
+    if is_symlink_meta(&meta) {
+        if !is_symlink_meta(&dest_meta) {
+            return Err(FsError::Io(format!(
+                "verification failed: {} is not a link",
+                dst.display()
+            )));
+        }
+        let src_target = fs::read_link(src)?;
+        let dst_target = fs::read_link(dst)?;
+        if src_target != dst_target {
+            return Err(FsError::Io(format!(
+                "verification failed: link target differs for {}",
+                dst.display()
+            )));
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        if !dest_meta.is_file() || dest_meta.len() != meta.len() {
+            return Err(FsError::Io(format!(
+                "verification failed: size mismatch for {}",
+                dst.display()
+            )));
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if !dest_meta.is_dir() || is_symlink_meta(&dest_meta) {
+            return Err(FsError::Io(format!(
+                "verification failed: {} is not a directory",
+                dst.display()
+            )));
+        }
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            verify_copied_path(&entry.path(), &dst.join(entry.file_name()), control)?;
+        }
+        return Ok(());
+    }
+    Err(FsError::Invalid(format!(
+        "unsupported file type: {}",
+        src.display()
+    )))
+}
+
 fn remove_tree_with_progress(
     path: &Path,
     control: &TaskControl,
@@ -304,6 +546,11 @@ fn remove_tree_with_progress(
 ) -> Result<(), FsError> {
     control.wait_if_paused()?;
     let meta = fs::symlink_metadata(path).map_err(|_| FsError::NotFound(path.to_path_buf()))?;
+    if is_symlink_meta(&meta) {
+        remove_link_at(path)?;
+        *removed += 1;
+        return Ok(());
+    }
     if meta.is_dir() {
         let entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
         for entry in entries {
@@ -903,6 +1150,86 @@ mod tests {
         delete_path_with_progress(&dst, &control, &mut |n| removed = n).unwrap();
         assert!(removed >= 4);
         assert!(!dst.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_same_path_and_directory_into_descendant() {
+        let dir = temp_dir("self-copy");
+        let folder = dir.join("folder");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        let file = folder.join("a.txt");
+        fs::write(&file, b"x").unwrap();
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        let err = check_destination_conflict(&file, &file, true).unwrap_err();
+        assert!(
+            matches!(err, FsError::Invalid(ref message) if message.contains("same")),
+            "{err:?}"
+        );
+        let nested = folder.join("sub").join("nested");
+        let err = check_destination_conflict(&folder, &nested, true).unwrap_err();
+        assert!(
+            matches!(err, FsError::Invalid(ref message) if message.contains("into itself")),
+            "{err:?}"
+        );
+        // A sibling with a shared name prefix is not a descendant.
+        let sibling = dir.join("folder-other");
+        assert!(check_destination_conflict(&folder, &sibling, true).is_ok());
+        copy_path_with_progress(&folder, &sibling, false, &control, &mut progress).unwrap();
+        verify_copied_path(&folder, &sibling, &control).unwrap();
+        fs::write(sibling.join("a.txt"), b"changed").unwrap();
+        let err = verify_copied_path(&folder, &sibling, &control).unwrap_err();
+        assert!(matches!(err, FsError::Io(_)), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_space_check_reports_insufficient_capacity() {
+        let dir = temp_dir("space");
+        if available_space(&dir).is_some() {
+            let err = check_disk_space(&dir, u64::MAX).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FsError::InsufficientSpace {
+                        needed: u64::MAX,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("insufficient disk space"));
+        }
+        assert!(check_disk_space(&dir, 0).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_delete_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("inside.txt"), b"inside").unwrap();
+        let link = dir.join("link");
+        symlink(&target_dir, &link).unwrap();
+        let copied_link = dir.join("copied-link");
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        copy_path_with_progress(&link, &copied_link, false, &control, &mut progress).unwrap();
+        assert!(
+            fs::symlink_metadata(&copied_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&copied_link).unwrap(), target_dir);
+        verify_copied_path(&link, &copied_link, &control).unwrap();
+        delete_path_with_progress(&copied_link, &control, &mut |_| {}).unwrap();
+        assert!(!copied_link.exists());
+        assert!(target_dir.join("inside.txt").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

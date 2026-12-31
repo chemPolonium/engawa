@@ -240,6 +240,8 @@ enum ModalKeyAction {
     SubmitPrompt,
     SubmitConfirm,
     SubmitConfirmSkip,
+    SubmitConfirmOverwriteAll,
+    SubmitConfirmSkipAll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4607,6 +4609,31 @@ impl EngawaApp {
         }
     }
 
+    fn submit_confirm_all(&mut self, skip_existing: bool) {
+        let Some(Modal::Confirm {
+            purpose:
+                ConfirmPurpose::ResolveConflict {
+                    mut plan,
+                    conflicts,
+                    ..
+                },
+            ..
+        }) = self.modal.take()
+        else {
+            return;
+        };
+        for &index in &conflicts {
+            if let Some(entry) = plan.entries.get_mut(index) {
+                entry.state = if skip_existing {
+                    PlanEntryState::Skip
+                } else {
+                    PlanEntryState::Overwrite
+                };
+            }
+        }
+        self.dispatch_operation_plan(plan);
+    }
+
     fn submit_confirm(&mut self, ctx: &mut dyn AppContext, skip_existing: bool) {
         let Some(Modal::Confirm { purpose, .. }) = self.modal.take() else {
             return;
@@ -5254,18 +5281,37 @@ impl EngawaApp {
                     ModalKeyAction::None
                 }
             },
-            Modal::Confirm { allow_skip, .. } => match key.key {
-                Key::Esc => ModalKeyAction::Cancel,
-                Key::Enter => ModalKeyAction::SubmitConfirm,
-                Key::Char('y') | Key::Char('Y') if !key.ctrl && !key.alt => {
-                    ModalKeyAction::SubmitConfirm
+            Modal::Confirm {
+                allow_skip,
+                purpose,
+                ..
+            } => {
+                let batch_conflict = *allow_skip
+                    && matches!(
+                        purpose,
+                        ConfirmPurpose::ResolveConflict { conflicts, .. } if conflicts.len() > 1
+                    );
+                match key.key {
+                    Key::Esc => ModalKeyAction::Cancel,
+                    Key::Enter => ModalKeyAction::SubmitConfirm,
+                    Key::Char('y') | Key::Char('Y') if !key.ctrl && !key.alt => {
+                        ModalKeyAction::SubmitConfirm
+                    }
+                    Key::Char('s') | Key::Char('S') if *allow_skip && !key.ctrl && !key.alt => {
+                        ModalKeyAction::SubmitConfirmSkip
+                    }
+                    Key::Char('o') | Key::Char('O') if batch_conflict && !key.ctrl && !key.alt => {
+                        ModalKeyAction::SubmitConfirmOverwriteAll
+                    }
+                    Key::Char('k') | Key::Char('K') if batch_conflict && !key.ctrl && !key.alt => {
+                        ModalKeyAction::SubmitConfirmSkipAll
+                    }
+                    Key::Char('n') | Key::Char('N') if !key.ctrl && !key.alt => {
+                        ModalKeyAction::Cancel
+                    }
+                    _ => ModalKeyAction::None,
                 }
-                Key::Char('s') | Key::Char('S') if *allow_skip && !key.ctrl && !key.alt => {
-                    ModalKeyAction::SubmitConfirmSkip
-                }
-                Key::Char('n') | Key::Char('N') if !key.ctrl && !key.alt => ModalKeyAction::Cancel,
-                _ => ModalKeyAction::None,
-            },
+            }
         }
     }
 
@@ -5451,6 +5497,8 @@ impl EngawaApp {
                 ModalKeyAction::SubmitPrompt => self.submit_prompt(ctx),
                 ModalKeyAction::SubmitConfirm => self.submit_confirm(ctx, false),
                 ModalKeyAction::SubmitConfirmSkip => self.submit_confirm(ctx, true),
+                ModalKeyAction::SubmitConfirmOverwriteAll => self.submit_confirm_all(false),
+                ModalKeyAction::SubmitConfirmSkipAll => self.submit_confirm_all(true),
                 ModalKeyAction::None => {}
             }
             return;
@@ -8665,14 +8713,24 @@ impl EngawaApp {
                 "Cancel",
                 Style::new().fg(p.text).bg(p.secondary),
             );
+            let batch_conflict = matches!(
+                self.modal.as_ref(),
+                Some(Modal::Confirm {
+                    purpose: ConfirmPurpose::ResolveConflict { conflicts, .. },
+                    ..
+                }) if conflicts.len() > 1
+            );
+            let hint = if batch_conflict {
+                "Enter = Overwrite · S = Skip · O = Overwrite all · K = Skip all · Esc = Cancel"
+            } else if allow_skip {
+                "Enter = Overwrite · S = Skip (per file) · Esc = Cancel"
+            } else {
+                "Enter = Yes · Esc = Cancel"
+            };
             view.print(
                 mrect.x.saturating_add(2),
                 mrect.y.saturating_add(8),
-                if allow_skip {
-                    "Enter = Overwrite · S = Skip (per file) · Esc = Cancel"
-                } else {
-                    "Enter = Yes · Esc = Cancel"
-                },
+                hint,
                 Style::new().fg(p.muted),
             );
         }
@@ -12422,6 +12480,74 @@ mod tests {
         app.handle_mouse(&mut ctx, test_mouse(1, 0, MouseKind::Move));
         let hint = app.hover_hint.clone().expect("command hover hint");
         assert!(hint.contains("help — List commands"), "{hint}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn conflict_modal_supports_overwrite_all_and_skip_all() {
+        let base = temp_base("conflict-all");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let first = src.join("first.txt");
+        let second = src.join("second.txt");
+        let fresh = src.join("fresh.txt");
+        std::fs::write(&first, b"new-first").unwrap();
+        std::fs::write(&second, b"new-second").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(dst.join("first.txt"), b"old-first").unwrap();
+        std::fs::write(dst.join("second.txt"), b"old-second").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&src);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let sources = vec![first.clone(), second.clone(), fresh.clone()];
+
+        // K skips every conflicting file while still copying non-conflicting
+        // files from the same plan.
+        app.request_transfer(sources.clone(), dst.clone(), false);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                purpose: ConfirmPurpose::ResolveConflict { .. },
+                ..
+            })
+        ));
+        app.handle_key(&mut ctx, test_key(Key::Char('k')));
+        assert!(app.modal.is_none());
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 1, "only the fresh file should be copied");
+        let rec = app
+            .tasks
+            .wait_for(tasks[0].id, std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        assert_eq!(std::fs::read(dst.join("first.txt")).unwrap(), b"old-first");
+        assert_eq!(
+            std::fs::read(dst.join("second.txt")).unwrap(),
+            b"old-second"
+        );
+        assert_eq!(std::fs::read(dst.join("fresh.txt")).unwrap(), b"fresh");
+
+        // O overwrites all conflicts and copies the non-conflicting file.
+        app.tasks.clear_finished();
+        app.request_transfer(sources, dst.clone(), false);
+        app.handle_key(&mut ctx, test_key(Key::Char('o')));
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 3);
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        assert_eq!(std::fs::read(dst.join("first.txt")).unwrap(), b"new-first");
+        assert_eq!(
+            std::fs::read(dst.join("second.txt")).unwrap(),
+            b"new-second"
+        );
+        assert_eq!(std::fs::read(dst.join("fresh.txt")).unwrap(), b"fresh");
         let _ = std::fs::remove_dir_all(base);
     }
 

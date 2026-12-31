@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use canvat::RepaintHandle;
 
 use crate::fs_ops::{
-    CompareResult, FsError, TaskControl, check_destination_conflict, compare_files_with_progress,
-    copy_path_with_progress, count_entries, delete_path_with_progress, hash_file_with_progress,
-    move_to_recycle_bin, search_content_with_progress, search_name_with_progress, total_size,
+    CompareResult, FsError, TaskControl, check_destination_conflict, check_disk_space,
+    compare_files_with_progress, copy_path_with_progress, count_entries, delete_path_with_progress,
+    hash_file_with_progress, move_to_recycle_bin, search_content_with_progress,
+    search_name_with_progress, total_size, verify_copied_path,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,14 +354,26 @@ impl TaskManager {
         let src_worker = src.clone();
         let dest_worker = dest.clone();
         self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
-            if total == 0 && src_worker.is_dir() {
-                let total = total_size(&src_worker).unwrap_or(0);
-                progress(0, Some(total));
-            }
+            let required = if src_worker.is_dir() {
+                let size = if total == 0 {
+                    total_size(&src_worker).unwrap_or(0)
+                } else {
+                    total
+                };
+                progress(0, Some(size));
+                size
+            } else {
+                total
+            };
+            let existing = std::fs::metadata(&dest_worker)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            check_disk_space(&dest_worker, required.saturating_sub(existing))?;
             copy_path_with_progress(&src_worker, &dest_worker, overwrite, ctrl, &mut |done| {
                 progress(done, None)
             })?;
-            Ok(format!("copied to {}", dest_worker.display()))
+            verify_copied_path(&src_worker, &dest_worker, ctrl)?;
+            Ok(format!("copied and verified {}", dest_worker.display()))
         });
         self.notify();
         Ok(id)
@@ -388,7 +401,8 @@ impl TaskManager {
         let dest_worker = dest.clone();
         self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
             // Same-volume moves can be an instant rename when the destination
-            // does not exist yet. Fall back to copy + delete otherwise.
+            // does not exist yet. Otherwise copy, verify, and only then delete
+            // the source so a failed cross-volume move never loses the source.
             if !src_worker.is_dir() || !dest_worker.exists() {
                 if let Err(err) = std::fs::rename(&src_worker, &dest_worker) {
                     if dest_worker.exists() && !overwrite {
@@ -401,15 +415,27 @@ impl TaskManager {
                     return Ok(format!("moved to {}", dest_worker.display()));
                 }
             }
-            if total == 0 && src_worker.is_dir() {
-                let total = total_size(&src_worker).unwrap_or(0);
-                progress(0, Some(total));
-            }
+            let required = if src_worker.is_dir() {
+                let size = if total == 0 {
+                    total_size(&src_worker).unwrap_or(0)
+                } else {
+                    total
+                };
+                progress(0, Some(size));
+                size
+            } else {
+                total
+            };
+            let existing = std::fs::metadata(&dest_worker)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            check_disk_space(&dest_worker, required.saturating_sub(existing))?;
             copy_path_with_progress(&src_worker, &dest_worker, overwrite, ctrl, &mut |done| {
                 progress(done, None)
             })?;
+            verify_copied_path(&src_worker, &dest_worker, ctrl)?;
             delete_path_with_progress(&src_worker, ctrl, &mut |_| {})?;
-            Ok(format!("moved to {}", dest_worker.display()))
+            Ok(format!("moved and verified {}", dest_worker.display()))
         });
         self.notify();
         Ok(id)
@@ -1009,6 +1035,56 @@ mod tests {
         let first_done = manager.wait_for(first, Duration::from_secs(15)).unwrap();
         assert_eq!(first_done.status, TaskStatus::Done);
         assert_eq!(manager.get(second).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn failed_move_preserves_source_and_self_copy_is_rejected() {
+        let dir = temp_dir("safe-move");
+        let src = dir.join("source.txt");
+        fs::write(&src, b"precious").unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let manager = TaskManager::new();
+        let id = manager
+            .spawn_move(src.clone(), blocker.join("nested.txt"), false)
+            .unwrap();
+        let rec = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert!(src.exists(), "failed move must preserve source");
+        assert_eq!(fs::read(&src).unwrap(), b"precious");
+
+        // Copying/moving a directory into its own descendant is rejected
+        // before a task is spawned.
+        let folder = dir.join("folder");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        let err = manager
+            .spawn_copy(folder.clone(), folder.join("sub").join("copy"), false)
+            .unwrap_err();
+        assert!(err.contains("into itself"), "{err}");
+        assert_eq!(manager.snapshot().len(), 1, "no new task for rejected path");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_copy_task_verifies_complete_tree() {
+        let dir = temp_dir("tree-copy");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        fs::write(src.join("sub").join("b.txt"), b"bb").unwrap();
+        let manager = TaskManager::new();
+        let id = manager.spawn_copy(src.clone(), dst.clone(), false).unwrap();
+        let rec = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        assert!(
+            rec.message
+                .as_deref()
+                .is_some_and(|m| m.contains("verified"))
+        );
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"bb");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

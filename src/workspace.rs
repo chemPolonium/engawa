@@ -904,19 +904,24 @@ impl Workspace {
 
     pub fn refresh_directories(&mut self) {
         for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
-            if let PanelContent::Directory(dir) = &mut panel.content {
-                dir.refresh();
+            match &mut panel.content {
+                PanelContent::Directory(dir) => dir.refresh(),
+                PanelContent::FileSet(file_set) => {
+                    file_set.refresh_existence();
+                }
+                _ => {}
             }
         }
     }
 
-    /// Poll directory panels for external filesystem changes and refresh the
-    /// ones whose directory timestamp changed.
+    /// Poll directory and File Set panels for external filesystem changes.
     pub fn poll_directory_watches(&mut self) -> bool {
         let mut changed = false;
         for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
-            if let PanelContent::Directory(dir) = &mut panel.content {
-                changed |= dir.refresh_if_changed();
+            match &mut panel.content {
+                PanelContent::Directory(dir) => changed |= dir.refresh_if_changed(),
+                PanelContent::FileSet(file_set) => changed |= file_set.refresh_existence(),
+                _ => {}
             }
         }
         changed

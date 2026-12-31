@@ -294,6 +294,7 @@ pub struct DirectoryPanel {
     pending_load: Option<Receiver<LoadEvent>>,
     repaint: Option<RepaintHandle>,
     watch_stamp: Option<std::time::SystemTime>,
+    watch_signature: Option<Vec<(PathBuf, u64, u64)>>,
     pub edit: Option<DirectoryEdit>,
     pub buffer: LogicalBuffer,
 }
@@ -331,6 +332,7 @@ impl DirectoryPanel {
             pending_load: None,
             repaint: None,
             watch_stamp: None,
+            watch_signature: None,
             edit: None,
             buffer,
         };
@@ -525,8 +527,35 @@ impl DirectoryPanel {
         self.apply_view_with_position(Some(restore));
     }
 
-    /// Poll whether the directory's metadata timestamp changed since the last
-    /// load. Used by the app's lightweight auto-refresh timer.
+    fn compute_watch_signature(&self) -> Option<Vec<(PathBuf, u64, u64)>> {
+        // Avoid rescanning metadata every 750 ms for huge directories; rely on
+        // the directory timestamp there instead.
+        if self.entries.len() > 1024 {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .map(|entry| {
+                    let meta = std::fs::symlink_metadata(&entry.path).ok();
+                    let len = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+                    let modified = meta
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    (entry.path.clone(), len, modified)
+                })
+                .collect(),
+        )
+    }
+
+    fn refresh_watch_signature(&mut self) {
+        self.watch_signature = self.compute_watch_signature();
+    }
+
+    /// Poll whether the directory listing or any visible entry's metadata
+    /// changed since the last load. Used by the app's auto-refresh timer.
     pub fn refresh_if_changed(&mut self) -> bool {
         if self.is_editing() || self.loading || self.pending_load.is_some() {
             return false;
@@ -534,7 +563,12 @@ impl DirectoryPanel {
         let current = std::fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
             .ok();
-        if current.is_some() && current != self.watch_stamp {
+        let dir_changed = current.is_some() && current != self.watch_stamp;
+        let entries_changed = self
+            .compute_watch_signature()
+            .zip(self.watch_signature.as_ref())
+            .is_some_and(|(current, cached)| &current != cached);
+        if dir_changed || entries_changed {
             self.refresh();
             return true;
         }
@@ -946,6 +980,7 @@ impl DirectoryPanel {
             self.selected.retain(|index| *index < len);
             self.rebuild_buffer();
         }
+        self.refresh_watch_signature();
     }
 
     fn navigate_to(
@@ -2763,6 +2798,7 @@ pub struct FileSetPanel {
     pub selected: BTreeSet<usize>,
     pub anchor: Option<usize>,
     hovered: Option<usize>,
+    watch_states: Vec<bool>,
     pub buffer: LogicalBuffer,
 }
 
@@ -2787,6 +2823,7 @@ impl FileSetPanel {
             selected: BTreeSet::new(),
             anchor: None,
             hovered: None,
+            watch_states: Vec::new(),
             buffer,
         };
         panel.add_paths(paths);
@@ -3124,7 +3161,20 @@ impl FileSetPanel {
         }
     }
 
+    /// Refresh missing-path styling when files outside Engawa disappear or
+    /// reappear. Returns true when any path's existence changed.
+    pub fn refresh_existence(&mut self) -> bool {
+        let current: Vec<bool> = self.paths.iter().map(|path| path.exists()).collect();
+        if current == self.watch_states {
+            return false;
+        }
+        self.watch_states = current;
+        self.rebuild();
+        true
+    }
+
     pub fn rebuild(&mut self) {
+        self.watch_states = self.paths.iter().map(|path| path.exists()).collect();
         let p = palette().palette;
         let mut text = String::new();
         let mut spans = Vec::new();
@@ -4002,6 +4052,39 @@ mod tests {
         assert_eq!(search.selected_paths(), vec![c]);
         assert_eq!(search.select_all(), 3);
         assert_eq!(search.selected_paths().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_watch_detects_existing_file_metadata_changes() {
+        let dir = temp_dir("watch-entry");
+        let file = dir.join("data.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let mut panel = DirectoryPanel::open(&dir);
+        assert!(!panel.refresh_if_changed());
+        // Modifying an existing file's contents/length may not change the
+        // directory timestamp on every platform, so entry metadata is watched.
+        std::fs::write(&file, b"much longer contents").unwrap();
+        assert!(panel.refresh_if_changed());
+        assert_eq!(panel.entries[0].size, 20);
+        assert!(!panel.refresh_if_changed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_set_watch_detects_external_existence_changes() {
+        let dir = temp_dir("watch-fileset");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut set = FileSetPanel::from_paths([a.clone(), b.clone()]);
+        assert!(!set.refresh_existence());
+        std::fs::remove_file(&b).unwrap();
+        assert!(set.refresh_existence());
+        assert!(!set.refresh_existence());
+        std::fs::write(&b, b"back").unwrap();
+        assert!(set.refresh_existence());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

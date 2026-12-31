@@ -40,15 +40,17 @@ shared command/dispatch/operation pipeline.
 - [ ] Keep tests and public API stable; single crate until boundaries settle
 
 ### 4. File operation reliability
-- [ ] Check free disk space before copy/move when estimate is available
-- [ ] Cross-volume move failure preserves source (copy-then-delete only after verified copy)
-- [ ] Detect same source/destination and copying a directory into its own descendant
-- [ ] Handle symlinks/junctions explicitly (do not follow unexpectedly)
-- [ ] Detailed partial-failure results per file in Tasks / Operation Plan
-- [ ] Batch conflict handling UI (apply overwrite/skip to all)
-- [ ] External-modification consistency (filesystem change events / refresh)
-- [ ] Optional post-copy verification; safer conditional undo for move/copy
+- [x] Check free disk space before copy/move when estimate is available (`GetDiskFreeSpaceExW` on Windows)
+- [x] Cross-volume move failure preserves source (copy → verify → only then delete source)
+- [x] Detect same source/destination and copying/moving a directory into its own descendant
+- [x] Handle symlinks/junctions explicitly in copy/delete/verify (copy links as links, never follow/delete target)
+- [x] Per-source task records and contextual failure messages; plan entries carry source snapshot metadata
+- [x] Batch conflict handling UI (`O` = overwrite all, `K` = skip all remaining conflicts)
+- [x] External-modification consistency: directory entry metadata signature polling (files up to 1024 entries) + File Set existence polling + refresh after task completion
+- [x] Post-copy verification (written byte length, recursive destination tree/link verification)
+- [ ] Safer conditional undo for move/copy (refuse if target changed)
 - [ ] Operation Plan panel for complex plans (review/edit/skip before apply)
+- [ ] Task retry / details / remaining-time / speed / disk-aware scheduling
 
 ### 5. Mouse & interaction consistency
 - [ ] Decide/preset left-drag semantics (current left=move vs copy-first preset), configurable via Scheme
