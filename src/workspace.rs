@@ -1155,6 +1155,9 @@ impl Workspace {
                             .map(|id| id.0.to_string())
                             .unwrap_or_default(),
                     ),
+                    PanelContent::OperationPlan(plan) => {
+                        (String::new(), String::new(), plan.persistence_state())
+                    }
                     PanelContent::Terminal(terminal) => (
                         terminal.cwd().display().to_string(),
                         terminal.command_line().to_string(),
@@ -1383,6 +1386,10 @@ impl Workspace {
                             &restored_favorites,
                             &restored_recent,
                         )),
+                        "operation-plan" => match OperationPlanPanel::from_persistence(&third) {
+                            Some(plan) => PanelContent::OperationPlan(plan),
+                            None => continue,
+                        },
                         "terminal" => {
                             let command = if second.trim().is_empty() {
                                 None
@@ -1883,6 +1890,69 @@ mod tests {
         assert_eq!(workspace.panel_location(first), Some((0, 0)));
         assert_eq!(workspace.panel_location(second), Some((0, 1)));
         assert_eq!(workspace.column(right).unwrap().panels.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn operation_plan_panel_persists_review_state_with_workspace() {
+        let dir = temp_dir("plan-persist");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let one = dir.join("one.txt");
+        let two = dir.join("two.txt");
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        std::fs::write(dst.join("two.txt"), b"old-two").unwrap();
+        let plan = crate::operation_plan::FileOperationPlan::transfer(
+            crate::operation_plan::OperationKind::Copy,
+            vec![one, two],
+            dst,
+            crate::operation_plan::ConflictPolicy::Ask,
+            crate::operation_plan::ConfirmationPolicy::Never,
+            "2 selected item(s)".into(),
+            None,
+        )
+        .unwrap();
+        let mut workspace = Workspace::new(&dir);
+        let panel_id = workspace.add_operation_plan_panel(None, plan);
+        if let Some(panel) = workspace.panel_mut(panel_id)
+            && let PanelContent::OperationPlan(plan_panel) = &mut panel.content
+        {
+            plan_panel.click_row(0, false, false);
+            plan_panel.click_row(1, true, false);
+            plan_panel.toggle_skip().unwrap();
+            plan_panel.toggle_skip().unwrap();
+            plan_panel.click_row(1, false, false);
+            plan_panel.toggle_skip().unwrap();
+        }
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&dir);
+        assert!(restored.restore_persistence(&serialized));
+        let plan_panel = restored
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::OperationPlan(_)))
+            .expect("restored operation plan panel");
+        assert_eq!(plan_panel.kind_name(), "operation-plan");
+        assert_eq!(plan_panel.title(), "Plan Copy (2)");
+        match &plan_panel.content {
+            PanelContent::OperationPlan(plan) => {
+                assert_eq!(plan.plan.kind, crate::operation_plan::OperationKind::Copy);
+                assert_eq!(plan.plan.entries.len(), 2);
+                assert_eq!(plan.cursor, 1);
+                assert_eq!(
+                    plan.plan.entries[0].state,
+                    crate::operation_plan::PlanEntryState::Pending
+                );
+                assert_eq!(
+                    plan.plan.entries[1].state,
+                    crate::operation_plan::PlanEntryState::Skip
+                );
+                assert!(plan.buffer.text().contains("skipped: 1"));
+            }
+            _ => panic!("expected operation plan panel"),
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2801,25 +2801,19 @@ impl EngawaApp {
                 let pid = self.operation_plan_panel_for_action(context)?;
                 let message = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content)
                 {
-                    Some(PanelContent::OperationPlan(plan)) => {
-                        let kind = plan.toggle_skip()?;
-                        format!("Plan entry {}: {kind}", plan.cursor + 1)
-                    }
+                    Some(PanelContent::OperationPlan(plan)) => plan.toggle_skip()?,
                     _ => return Err("operation plan panel no longer exists".into()),
                 };
-                self.set_status(message);
+                self.set_status(format!("Operation plan: {message}"));
             }
             "overwrite" => {
                 let pid = self.operation_plan_panel_for_action(context)?;
                 let message = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content)
                 {
-                    Some(PanelContent::OperationPlan(plan)) => {
-                        let kind = plan.toggle_overwrite()?;
-                        format!("Plan entry {}: {kind}", plan.cursor + 1)
-                    }
+                    Some(PanelContent::OperationPlan(plan)) => plan.toggle_overwrite()?,
                     _ => return Err("operation plan panel no longer exists".into()),
                 };
-                self.set_status(message);
+                self.set_status(format!("Operation plan: {message}"));
             }
             "rename" => {
                 let pid = self.operation_plan_panel_for_action(context)?;
@@ -6542,6 +6536,8 @@ impl EngawaApp {
                         let max = plan.len().saturating_sub(1);
                         plan.set_cursor(max);
                     }
+                    Key::Char(' ') if !key.ctrl && !key.alt => plan.toggle_cursor_selection(),
+                    Key::Esc if !key.ctrl && !key.alt => plan.clear_selection(),
                     _ => {}
                 },
                 PanelContent::Terminal(_) => {}
@@ -8462,7 +8458,7 @@ impl EngawaApp {
                         && let Some(HotspotAction::OperationPlanRow(index)) =
                             plan.buffer.hotspot_at(m.x, m.y)
                     {
-                        plan.set_cursor(index);
+                        plan.click_row(index, m.ctrl, m.shift);
                     }
                 }
                 PanelContent::Places(places) => {

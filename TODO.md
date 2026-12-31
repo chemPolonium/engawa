@@ -71,6 +71,7 @@ semantics.
 - [x] Post-copy verification (written byte length, recursive destination tree/link verification)
 - [x] Safer conditional undo for move/copy: refuse if destination/content changed or source path occupied; non-overwriting copy/move tasks attach destination fingerprints; a persisted operation journal (`src/operation_journal.rs`) restores undo metadata across sessions
 - [x] Operation Plan panel (★★★★★) for complex (multi-entry) plans: review source/target paths and states, `skip` entries, `overwrite` conflicts, `rename`/retarget entries, show estimated bytes and irreversible warnings; commands `apply skip overwrite rename cancel`; simple single-entry plans keep the compact modal flows
+- [x] Operation Plan bulk selection (Space / Ctrl-click / Shift-click) for skip/overwrite actions and persisted draft plans with cursor/selection/entry states across layout restore
 - [ ] Task improvements: retry / retry failed files only, task details and per-task logs, remaining time, live speed, completed file count, open source/destination directory, reorder queue, priorities, bandwidth limit, resumable large-file copy, disk/resource-aware concurrency scheduling
 
 ### 5. Mouse & interaction consistency
@@ -100,7 +101,7 @@ semantics.
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
 - [x] Persisted operation journal and safe conditional undo for rename and non-overwriting copy/move tasks
 - [ ] History panel unifying recent directories/files/commands/closed panels/operations; operation log filtering and skip/retry controls
-- [ ] Task details/retry/ETA/speed UI; Operation Plan polish (bulk selection/actions, persisted draft plans, deeper conflict review) (see Phase 1 reliability)
+- [ ] Task details/retry/ETA/speed UI; Operation Plan polish (deeper inline conflict review, bulk retarget workflows) (see Phase 1 reliability)
 - [ ] Command bars:
   - [ ] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation
   - [ ] Local command-bar edit mode (`Ctrl+E` current bar, double-click blank bar, `Enter` apply, `Esc` revert) plus `Ctrl+Shift+E` global edit
@@ -166,8 +167,8 @@ Phase 2 Preview and richer Search, the lightweight `FileView` contract
 integrated above. Extracted cohesive modules from `app.rs` (`file_view.rs`,
 `operation_journal.rs`, `operation_plan.rs`, `quick_pick.rs`) as the first
 incremental split step. Disk Usage was deliberately dropped for expected
-performance risk (ignore Astra's suggestion for that item). Next: continue
+performance risk (ignore Astra's suggestion for that item). Operation Plan
+panel now supports bulk selection/actions and persisted drafts. Next: continue
 splitting `app.rs`/`panels.rs` with headless regression coverage, separate
-shared resource state from panel presentation, and extend the Operation Plan
-panel (bulk actions/persisted drafts), then Properties / Compare panels and
-the shortcut/command-bar/theme polish backlog.
+shared resource state from panel presentation, then Properties / Compare
+panels and the shortcut/command-bar/theme polish backlog.

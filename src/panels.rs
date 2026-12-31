@@ -3116,6 +3116,8 @@ impl HelpPanel {
 pub struct OperationPlanPanel {
     pub plan: FileOperationPlan,
     pub cursor: usize,
+    pub selected: BTreeSet<usize>,
+    anchor: Option<usize>,
     pub buffer: LogicalBuffer,
     result_start_row: usize,
 }
@@ -3128,11 +3130,85 @@ impl OperationPlanPanel {
         let mut panel = Self {
             plan,
             cursor: 0,
+            selected: BTreeSet::new(),
+            anchor: None,
             buffer,
             result_start_row: 0,
         };
         panel.rebuild();
         panel
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    fn action_indices(&self) -> Vec<usize> {
+        if self.selected.is_empty() {
+            if self.cursor < self.plan.entries.len() {
+                vec![self.cursor]
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.selected
+                .iter()
+                .copied()
+                .filter(|index| *index < self.plan.entries.len())
+                .collect()
+        }
+    }
+
+    pub fn click_row(&mut self, row: usize, ctrl: bool, shift: bool) {
+        if row >= self.plan.entries.len() {
+            return;
+        }
+        if shift && let Some(anchor) = self.anchor {
+            let (lo, hi) = if anchor <= row {
+                (anchor, row)
+            } else {
+                (row, anchor)
+            };
+            if !ctrl {
+                self.selected.clear();
+            }
+            for index in lo..=hi {
+                self.selected.insert(index);
+            }
+            self.cursor = row;
+        } else if ctrl {
+            if !self.selected.remove(&row) {
+                self.selected.insert(row);
+            }
+            self.cursor = row;
+            self.anchor = Some(row);
+        } else {
+            self.selected.clear();
+            self.selected.insert(row);
+            self.cursor = row;
+            self.anchor = Some(row);
+        }
+        self.rebuild();
+        self.ensure_cursor_visible(self.buffer.last_content_height());
+    }
+
+    pub fn toggle_cursor_selection(&mut self) {
+        if self.cursor >= self.plan.entries.len() {
+            return;
+        }
+        if !self.selected.remove(&self.cursor) {
+            self.selected.insert(self.cursor);
+        }
+        self.anchor = Some(self.cursor);
+        self.rebuild();
+    }
+
+    pub fn clear_selection(&mut self) {
+        if !self.selected.is_empty() || self.anchor.is_some() {
+            self.selected.clear();
+            self.anchor = None;
+            self.rebuild();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -3175,39 +3251,69 @@ impl OperationPlanPanel {
         }
     }
 
-    pub fn toggle_skip(&mut self) -> Result<&'static str, String> {
-        let Some(entry) = self.plan.entries.get_mut(self.cursor) else {
+    pub fn toggle_skip(&mut self) -> Result<String, String> {
+        let indices = self.action_indices();
+        if indices.is_empty() {
             return Err("no plan entry selected".into());
-        };
-        if entry.state == PlanEntryState::Skip {
-            entry.state = PlanEntryState::Pending;
-            self.rebuild();
-            Ok("included")
-        } else {
-            entry.state = PlanEntryState::Skip;
-            self.rebuild();
-            Ok("skipped")
         }
+        let all_skipped = indices
+            .iter()
+            .all(|index| self.plan.entries[*index].state == PlanEntryState::Skip);
+        let state = if all_skipped {
+            PlanEntryState::Pending
+        } else {
+            PlanEntryState::Skip
+        };
+        for index in &indices {
+            self.plan.entries[*index].state = state;
+        }
+        self.rebuild();
+        Ok(format!(
+            "{} {} entry(ies)",
+            if state == PlanEntryState::Skip {
+                "skipped"
+            } else {
+                "included"
+            },
+            indices.len()
+        ))
     }
 
-    pub fn toggle_overwrite(&mut self) -> Result<&'static str, String> {
+    pub fn toggle_overwrite(&mut self) -> Result<String, String> {
         if self.plan.kind == OperationKind::Delete {
             return Err("delete entries have no overwrite target".into());
         }
-        let Some(entry) = self.plan.entries.get_mut(self.cursor) else {
+        let indices = self.action_indices();
+        if indices.is_empty() {
             return Err("no plan entry selected".into());
-        };
-        if entry.state == PlanEntryState::Overwrite {
-            entry.state = PlanEntryState::Pending;
+        }
+        let all_overwrite = indices
+            .iter()
+            .all(|index| self.plan.entries[*index].state == PlanEntryState::Overwrite);
+        if !all_overwrite {
+            for index in &indices {
+                let entry = &self.plan.entries[*index];
+                if entry.target.as_ref().is_none_or(|target| !target.exists()) {
+                    return Err(format!(
+                        "plan entry {} has no existing target to overwrite",
+                        index + 1
+                    ));
+                }
+            }
+            for index in &indices {
+                self.plan.entries[*index].state = PlanEntryState::Overwrite;
+            }
             self.rebuild();
-            return Ok("overwrite cleared");
+            return Ok(format!("marked {} entry(ies) for overwrite", indices.len()));
         }
-        if entry.target.as_ref().is_none_or(|target| !target.exists()) {
-            return Err("cursor entry has no existing target to overwrite".into());
+        for index in &indices {
+            self.plan.entries[*index].state = PlanEntryState::Pending;
         }
-        entry.state = PlanEntryState::Overwrite;
         self.rebuild();
-        Ok("marked for overwrite")
+        Ok(format!(
+            "overwrite cleared for {} entry(ies)",
+            indices.len()
+        ))
     }
 
     pub fn set_target(&mut self, index: usize, target: PathBuf) -> Result<(), String> {
@@ -3221,6 +3327,193 @@ impl OperationPlanPanel {
         entry.state = PlanEntryState::Pending;
         self.rebuild();
         Ok(())
+    }
+
+    pub fn persistence_state(&self) -> String {
+        let encode_path = |path: &Path| crate::workspace::hex_encode(&path.display().to_string());
+        let kind = match self.plan.kind {
+            OperationKind::Copy => "copy",
+            OperationKind::Move => "move",
+            OperationKind::Link => "link",
+            OperationKind::Delete => "delete",
+        };
+        let conflict = match self.plan.conflict_policy {
+            crate::operation_plan::ConflictPolicy::Ask => "ask",
+            crate::operation_plan::ConflictPolicy::Overwrite => "overwrite",
+            crate::operation_plan::ConflictPolicy::Skip => "skip",
+            crate::operation_plan::ConflictPolicy::Fail => "fail",
+        };
+        let confirmation = match self.plan.confirmation {
+            crate::operation_plan::ConfirmationPolicy::Never => "never",
+            crate::operation_plan::ConfirmationPolicy::Danger => "danger",
+        };
+        let mut lines = vec![
+            "v1".to_string(),
+            format!("kind\t{kind}"),
+            format!("conflict\t{conflict}"),
+            format!("confirm\t{confirmation}"),
+            format!(
+                "scope\t{}",
+                crate::workspace::hex_encode(&self.plan.scope_label)
+            ),
+            format!(
+                "target\t{}",
+                self.plan
+                    .target
+                    .as_ref()
+                    .map(|path| encode_path(path))
+                    .unwrap_or_default()
+            ),
+            format!("cursor\t{}", self.cursor),
+            format!(
+                "selected\t{}",
+                self.selected
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        for entry in &self.plan.entries {
+            let state = match entry.state {
+                PlanEntryState::Pending => "pending",
+                PlanEntryState::Overwrite => "overwrite",
+                PlanEntryState::Skip => "skip",
+            };
+            lines.push(format!(
+                "entry\t{}\t{}\t{}\t{}\t{}",
+                encode_path(&entry.source),
+                u8::from(entry.source_is_dir),
+                entry.source_len,
+                entry
+                    .target
+                    .as_ref()
+                    .map(|path| encode_path(path))
+                    .unwrap_or_default(),
+                state
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn from_persistence(data: &str) -> Option<Self> {
+        let mut lines = data.lines();
+        if lines.next() != Some("v1") {
+            return None;
+        }
+        let mut kind = None;
+        let mut conflict = None;
+        let mut confirmation = None;
+        let mut scope_label = String::new();
+        let mut target = None;
+        let mut cursor = 0usize;
+        let mut selected = BTreeSet::new();
+        let mut entries = Vec::new();
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.first().copied() {
+                Some("kind") => {
+                    kind = match fields.get(1).copied() {
+                        Some("copy") => Some(OperationKind::Copy),
+                        Some("move") => Some(OperationKind::Move),
+                        Some("link") => Some(OperationKind::Link),
+                        Some("delete") => Some(OperationKind::Delete),
+                        _ => return None,
+                    };
+                }
+                Some("conflict") => {
+                    conflict = match fields.get(1).copied() {
+                        Some("ask") => Some(crate::operation_plan::ConflictPolicy::Ask),
+                        Some("overwrite") => Some(crate::operation_plan::ConflictPolicy::Overwrite),
+                        Some("skip") => Some(crate::operation_plan::ConflictPolicy::Skip),
+                        Some("fail") => Some(crate::operation_plan::ConflictPolicy::Fail),
+                        _ => return None,
+                    };
+                }
+                Some("confirm") => {
+                    confirmation = match fields.get(1).copied() {
+                        Some("never") => Some(crate::operation_plan::ConfirmationPolicy::Never),
+                        Some("danger") => Some(crate::operation_plan::ConfirmationPolicy::Danger),
+                        _ => return None,
+                    };
+                }
+                Some("scope") => {
+                    scope_label = crate::workspace::hex_decode(fields.get(1)?)?;
+                }
+                Some("target") => {
+                    let raw = crate::workspace::hex_decode(fields.get(1)?)?;
+                    target = if raw.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(raw))
+                    };
+                }
+                Some("cursor") => {
+                    cursor = fields.get(1)?.parse().ok()?;
+                }
+                Some("selected") => {
+                    let raw = fields.get(1).copied().unwrap_or("");
+                    if !raw.is_empty() {
+                        for item in raw.split(',') {
+                            selected.insert(item.parse::<usize>().ok()?);
+                        }
+                    }
+                }
+                Some("entry") => {
+                    if fields.len() < 6 {
+                        return None;
+                    }
+                    let source = PathBuf::from(crate::workspace::hex_decode(fields[1])?);
+                    let source_is_dir = fields[2] == "1";
+                    let source_len = fields[3].parse::<u64>().ok()?;
+                    let target_raw = crate::workspace::hex_decode(fields[4])?;
+                    let target = if target_raw.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(target_raw))
+                    };
+                    let state = match fields[5] {
+                        "pending" => PlanEntryState::Pending,
+                        "overwrite" => PlanEntryState::Overwrite,
+                        "skip" => PlanEntryState::Skip,
+                        _ => return None,
+                    };
+                    entries.push(PlanEntry {
+                        source,
+                        source_is_dir,
+                        source_len,
+                        target,
+                        state,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let plan = FileOperationPlan {
+            kind: kind?,
+            entries,
+            target,
+            conflict_policy: conflict?,
+            confirmation: confirmation?,
+            scope_label,
+            source_panel: None,
+        };
+        let len = plan.entries.len();
+        let cursor = if len == 0 { 0 } else { cursor.min(len - 1) };
+        selected.retain(|index| *index < len);
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
+        buffer.set_show_scrollbar(true);
+        let mut panel = Self {
+            plan,
+            cursor,
+            selected,
+            anchor: None,
+            buffer,
+            result_start_row: 0,
+        };
+        panel.rebuild();
+        Some(panel)
     }
 
     pub fn rebuild(&mut self) {
@@ -3251,11 +3544,12 @@ impl OperationPlanPanel {
             text.push_str(&format!("target: {}\n", target.display()));
         }
         text.push_str(&format!(
-            "estimated: {} · conflict(s): {} · skipped: {} · overwritten: {}\n",
+            "estimated: {} · conflict(s): {} · skipped: {} · overwritten: {} · selected: {}\n",
             format_size(self.plan.estimated_bytes()),
             conflicts,
             skipped,
-            overwritten
+            overwritten,
+            self.selected.len()
         ));
         text.push_str(if self.plan.kind.destructive() {
             "warning: irreversible move/delete — review entries before apply\n"
@@ -3302,6 +3596,8 @@ impl OperationPlanPanel {
             let line_end = text.chars().count().saturating_sub(1);
             let style = if index == self.cursor {
                 Style::new().fg(p.strong).bg(p.panel_alt).bold()
+            } else if self.selected.contains(&index) {
+                Style::new().fg(p.strong).bg(p.selection_row).bold()
             } else {
                 match (entry.state, state) {
                     (PlanEntryState::Skip, _) => Style::new().fg(p.muted),
@@ -5710,6 +6006,95 @@ mod tests {
         repl.input.set_text("y".repeat(30));
         assert!(repl.output.wrapped_line_count(10) > 1);
         assert!(repl.input.wrapped_line_count(10) > 1);
+    }
+
+    #[test]
+    fn operation_plan_panel_bulk_selection_actions_and_persistence() {
+        let dir = temp_dir("plan-panel");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let one = dir.join("one.txt");
+        let two = dir.join("two.txt");
+        let three = dir.join("three.txt");
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        std::fs::write(&three, b"three").unwrap();
+        std::fs::write(dst.join("one.txt"), b"old-one").unwrap();
+        std::fs::write(dst.join("two.txt"), b"old-two").unwrap();
+        let plan = FileOperationPlan::transfer(
+            OperationKind::Copy,
+            vec![one, two, three],
+            dst,
+            crate::operation_plan::ConflictPolicy::Ask,
+            crate::operation_plan::ConfirmationPolicy::Never,
+            "3 selected item(s)".into(),
+            None,
+        )
+        .unwrap();
+        let mut panel = OperationPlanPanel::new(plan);
+        assert_eq!(panel.len(), 3);
+        assert_eq!(panel.selected_count(), 0);
+        let body = panel.buffer.text().to_string();
+        assert!(body.contains("conflict(s): 2"), "{body}");
+        assert!(body.contains("selected: 0"), "{body}");
+
+        // Click selects; Ctrl-click toggles; bulk skip applies to selection.
+        panel.click_row(0, false, false);
+        assert_eq!(panel.selected_count(), 1);
+        panel.click_row(2, true, false);
+        assert_eq!(panel.selected_count(), 2);
+        let message = panel.toggle_skip().unwrap();
+        assert!(message.contains("skipped 2"), "{message}");
+        assert_eq!(panel.plan.entries[0].state, PlanEntryState::Skip);
+        assert_eq!(panel.plan.entries[1].state, PlanEntryState::Pending);
+        assert_eq!(panel.plan.entries[2].state, PlanEntryState::Skip);
+        assert!(panel.buffer.text().contains("skipped: 2"));
+        let message = panel.toggle_skip().unwrap();
+        assert!(message.contains("included 2"), "{message}");
+        assert!(
+            panel
+                .plan
+                .entries
+                .iter()
+                .all(|entry| entry.state == PlanEntryState::Pending)
+        );
+
+        // Bulk overwrite requires all selected entries to have existing targets.
+        panel.click_row(0, false, false);
+        panel.click_row(1, true, false);
+        let message = panel.toggle_overwrite().unwrap();
+        assert!(message.contains("marked 2"), "{message}");
+        assert_eq!(panel.plan.entries[0].state, PlanEntryState::Overwrite);
+        assert_eq!(panel.plan.entries[1].state, PlanEntryState::Overwrite);
+        let message = panel.toggle_overwrite().unwrap();
+        assert!(message.contains("cleared"), "{message}");
+        panel.click_row(2, false, false);
+        let err = panel.toggle_overwrite().unwrap_err();
+        assert!(err.contains("no existing target"), "{err}");
+
+        // Shift-click range selection and Space toggle helpers.
+        panel.click_row(0, false, false);
+        panel.click_row(1, true, true);
+        assert_eq!(panel.selected_count(), 2);
+        panel.toggle_cursor_selection();
+        assert_eq!(panel.selected_count(), 1);
+        panel.clear_selection();
+        assert_eq!(panel.selected_count(), 0);
+
+        // Persistence roundtrip keeps plan entries, cursor, and selection.
+        panel.click_row(1, false, false);
+        panel.click_row(2, true, false);
+        let _ = panel.toggle_skip();
+        let state = panel.persistence_state();
+        let restored = OperationPlanPanel::from_persistence(&state).unwrap();
+        assert_eq!(restored.plan.kind, OperationKind::Copy);
+        assert_eq!(restored.plan.entries.len(), 3);
+        assert_eq!(restored.cursor, 2);
+        assert_eq!(restored.selected, panel.selected);
+        assert_eq!(restored.plan.entries[1].state, PlanEntryState::Skip);
+        assert_eq!(restored.plan.entries[2].state, PlanEntryState::Skip);
+        assert!(restored.buffer.text().contains("skipped: 2"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
