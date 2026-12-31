@@ -67,7 +67,7 @@ semantics.
 - [x] Batch conflict handling UI (`O` = overwrite all, `K` = skip all remaining conflicts)
 - [x] External-modification consistency: directory entry metadata signature polling (files up to 1024 entries) + File Set existence polling + refresh after task completion
 - [x] Post-copy verification (written byte length, recursive destination tree/link verification)
-- [ ] Safer conditional undo for move/copy: refuse if destination/content changed; keep a recoverable operation journal with persisted undo metadata
+- [x] Safer conditional undo for move/copy: refuse if destination/content changed or source path occupied; non-overwriting copy/move tasks attach destination fingerprints; a persisted operation journal (`src/operation_journal.rs`) restores undo metadata across sessions
 - [ ] Operation Plan panel (★★★★★) for complex plans: review target paths, exclude entries, resolve conflicts, edit targets, show expected space and irreversible steps; commands `apply skip overwrite rename cancel`
 - [ ] Task improvements: retry / retry failed files only, task details and per-task logs, remaining time, live speed, completed file count, open source/destination directory, reorder queue, priorities, bandwidth limit, resumable large-file copy, disk/resource-aware concurrency scheduling
 
@@ -96,7 +96,8 @@ semantics.
 - [ ] Disk Usage panel: tree with proportional usage bars, drill-down, refresh, size sort, collect large files
 - [ ] Archive browsing: ZIP initially (browse/preview/extract/add/delete/create), optional 7-Zip integration
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
-- [ ] Operation log/undo improvements: persist operation journal, safe conditional undo, history panel unifying recent directories/files/commands/closed panels/operations
+- [x] Persisted operation journal and safe conditional undo for rename and non-overwriting copy/move tasks
+- [ ] History panel unifying recent directories/files/commands/closed panels/operations; operation log filtering and skip/retry controls
 - [ ] Task details/retry/ETA/speed UI and Operation Plan/conflict panel integration (see Phase 1 reliability)
 - [ ] Command bars:
   - [ ] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation
@@ -155,10 +156,11 @@ semantics.
 ## Current focus
 
 Completed Phase 1 slices 1–2 (dispatch/keymap/availability and file-operation
-reliability), Phase 2 Preview and richer Search, the lightweight `FileView`
-contract (`src/file_view.rs`), and the quick command selector / file locator
+reliability including safer conditional undo and persisted operation journal),
+Phase 2 Preview and richer Search, the lightweight `FileView` contract
+(`src/file_view.rs`), and the quick command selector / file locator
 (`more` / `locate`, `src/quick_pick.rs`). Astra's review has been re-read and
 integrated above: next priorities are splitting `app.rs` / `panels.rs` with
 headless regression coverage, separating shared resource state from panel
-presentation, the Operation Plan panel and safer undo, then Properties /
-Disk Usage / Compare panels and the shortcut/command-bar/theme polish backlog.
+presentation, and the Operation Plan panel, then Properties / Disk Usage /
+Compare panels and the shortcut/command-bar/theme polish backlog.

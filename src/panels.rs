@@ -5511,6 +5511,7 @@ mod tests {
             unit: TaskUnit::Bytes,
             message: None,
             control,
+            undo: None,
         };
         panel.update(&[task]);
         let text = panel.buffer.text().to_string();
@@ -5595,6 +5596,7 @@ mod tests {
             unit: TaskUnit::Items,
             message: None,
             control: control.clone(),
+            undo: None,
         };
         let mut panel = TasksPanel::new();
         panel.update(&[make(1), make(2)]);

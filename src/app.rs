@@ -19,10 +19,16 @@ use crate::dispatch::{
     metadata_for,
 };
 use crate::file_view::{FileView, FileViewKind, FileViewOpenTarget};
-use crate::fs_ops::{SearchHit, SearchOptions};
+use crate::fs_ops::{
+    SearchHit, SearchOptions, TaskControl, copy_path_with_progress, delete_path_with_progress,
+    fingerprint_path, verify_copied_path,
+};
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::keymap::{KeyChord, KeyScope, Keymap};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
+use crate::operation_journal::{
+    MAX_OPERATIONS, OperationRecord, UndoAction, parse_operations, serialize_operations,
+};
 use crate::panels::{
     EditorPanel, HelpPanel, SearchMode, apply_batch_rename, build_batch_rename_pairs,
 };
@@ -30,7 +36,7 @@ use crate::quick_pick::{LOCATE_PATH_LIMIT, LocateEntry, locate_label, spawn_loca
 use crate::scheme::{
     HostPayload, HostReply, HostRequest, SchemeEvent, SchemeRuntime, builtin_names,
 };
-use crate::tasks::{TaskKind, TaskManager, TaskStatus};
+use crate::tasks::{TaskKind, TaskManager, TaskStatus, TaskUndo};
 use crate::terminal::default_shell_command;
 use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
 
@@ -205,21 +211,6 @@ struct ScrollDragState {
     target: ScrollTarget,
     grab: f32,
     start_row: usize,
-}
-
-#[derive(Clone)]
-enum UndoAction {
-    Rename {
-        /// Forward mapping `old -> new` from the completed operation.
-        pairs: Vec<(PathBuf, PathBuf)>,
-    },
-}
-
-#[derive(Clone)]
-struct OperationRecord {
-    description: String,
-    undo: Option<UndoAction>,
-    undone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -923,6 +914,7 @@ pub struct EngawaApp {
     last_autosave: Option<std::time::Instant>,
     last_watch_poll: Option<std::time::Instant>,
     operations: Vec<OperationRecord>,
+    last_saved_operations: Option<String>,
     keymap: Keymap,
     last_action: Option<ActionRequest>,
     last_snapshot_width: u16,
@@ -980,6 +972,7 @@ impl EngawaApp {
             last_autosave: None,
             last_watch_poll: None,
             operations: Vec::new(),
+            last_saved_operations: None,
             keymap: Keymap::new(),
             last_action: None,
             last_snapshot_width: 0,
@@ -1007,13 +1000,17 @@ impl EngawaApp {
         {
             return;
         }
-        let Some(data) = self.last_saved_layout.as_deref() else {
+        if self.last_saved_layout.is_none() && self.last_saved_operations.is_none() {
             self.pending_autosave = false;
             return;
-        };
-        let encoded = crate::workspace::hex_encode(data);
+        }
         let mut persisted = canvat::PersistedState::load(&path);
-        persisted.set_value("layout", encoded);
+        if let Some(data) = self.last_saved_layout.as_deref() {
+            persisted.set_value("layout", crate::workspace::hex_encode(data));
+        }
+        if let Some(data) = self.last_saved_operations.as_deref() {
+            persisted.set_value("operations", crate::workspace::hex_encode(data));
+        }
         if persisted.save(&path).is_ok() {
             self.pending_autosave = false;
             self.last_autosave = Some(now);
@@ -1062,8 +1059,18 @@ impl EngawaApp {
             undo,
             undone: false,
         });
-        if self.operations.len() > 500 {
+        if self.operations.len() > MAX_OPERATIONS {
             self.operations.remove(0);
+        }
+    }
+
+    fn persist_operation_journal(&mut self, ctx: &mut dyn AppContext) {
+        let data = serialize_operations(&self.operations);
+        if self.last_saved_operations.as_deref() != Some(data.as_str()) {
+            ctx.set_state_value("operations", crate::workspace::hex_encode(&data));
+            self.last_saved_operations = Some(data);
+            self.pending_autosave = true;
+            self.flush_autosave(false);
         }
     }
 
@@ -1118,12 +1125,97 @@ impl EngawaApp {
                 apply_batch_rename(&reverse).map_err(|err| format!("undo failed: {err}"))?;
                 self.workspace.refresh_directories();
                 self.workspace.remap_file_set_paths(&reverse);
-                self.operations[index].undone = true;
-                let description = self.operations[index].description.clone();
-                self.set_status(format!("Undid: {description}"));
-                Ok(())
+            }
+            UndoAction::Copy {
+                source: _,
+                destination,
+                destination_fingerprint,
+            } => {
+                if !destination.exists() {
+                    return Err(format!(
+                        "cannot undo copy: {} is missing",
+                        destination.display()
+                    ));
+                }
+                let current = fingerprint_path(&destination)
+                    .map_err(|err| format!("cannot undo copy: {err}"))?;
+                if current != destination_fingerprint {
+                    return Err(format!(
+                        "cannot undo copy: {} changed since it was copied",
+                        destination.display()
+                    ));
+                }
+                let control = TaskControl::new();
+                delete_path_with_progress(&destination, &control, &mut |_| {})
+                    .map_err(|err| format!("undo copy failed: {err}"))?;
+                self.workspace.refresh_directories();
+            }
+            UndoAction::Move {
+                source,
+                destination,
+                destination_fingerprint,
+            } => {
+                if !destination.exists() {
+                    return Err(format!(
+                        "cannot undo move: {} is missing",
+                        destination.display()
+                    ));
+                }
+                if source.exists() {
+                    return Err(format!(
+                        "cannot undo move: {} already exists",
+                        source.display()
+                    ));
+                }
+                let current = fingerprint_path(&destination)
+                    .map_err(|err| format!("cannot undo move: {err}"))?;
+                if current != destination_fingerprint {
+                    return Err(format!(
+                        "cannot undo move: {} changed since it was moved",
+                        destination.display()
+                    ));
+                }
+                self.undo_move_path(&destination, &source)?;
+                self.workspace.refresh_directories();
+                self.workspace
+                    .remap_file_set_paths(&[(destination, source)]);
             }
         }
+        self.operations[index].undone = true;
+        let description = self.operations[index].description.clone();
+        self.set_status(format!("Undid: {description}"));
+        Ok(())
+    }
+
+    fn undo_move_path(&self, from: &Path, to: &Path) -> Result<(), String> {
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            return Err(format!(
+                "cannot undo move: original directory does not exist: {}",
+                parent.display()
+            ));
+        }
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        let control = TaskControl::new();
+        let mut progress = |_| {};
+        if let Err(err) = copy_path_with_progress(from, to, false, &control, &mut progress) {
+            return Err(format!("undo move failed: {err}"));
+        }
+        if let Err(err) = verify_copied_path(from, to, &control) {
+            let _ = delete_path_with_progress(to, &control, &mut |_| {});
+            return Err(format!("undo move verification failed: {err}"));
+        }
+        if let Err(err) = delete_path_with_progress(from, &control, &mut |_| {}) {
+            return Err(format!(
+                "undo move copied the data back but could not remove {}: {err}",
+                from.display()
+            ));
+        }
+        Ok(())
     }
 
     fn layout(&self, ctx: &dyn AppContext) -> WorkspaceLayout {
@@ -1393,10 +1485,9 @@ impl EngawaApp {
         let mut finished_processes: Vec<crate::tasks::TaskRecord> = Vec::new();
         for record in &snapshot {
             let prev = self.last_task_status.insert(record.id, record.status);
-            if let Some(prev) = prev
-                && !prev.finished()
-                && record.status.finished()
-            {
+            let became_finished =
+                record.status.finished() && prev.is_none_or(|previous| !previous.finished());
+            if became_finished {
                 task_finished = true;
                 if record.kind == TaskKind::Process {
                     finished_processes.push(record.clone());
@@ -1436,8 +1527,32 @@ impl EngawaApp {
                     ),
                     _ => String::new(),
                 };
+                let undo = if record.status == TaskStatus::Done {
+                    record.undo.as_ref().map(|intent| match intent {
+                        TaskUndo::Copy {
+                            source,
+                            destination,
+                            destination_fingerprint,
+                        } => UndoAction::Copy {
+                            source: source.clone(),
+                            destination: destination.clone(),
+                            destination_fingerprint: destination_fingerprint.clone(),
+                        },
+                        TaskUndo::Move {
+                            source,
+                            destination,
+                            destination_fingerprint,
+                        } => UndoAction::Move {
+                            source: source.clone(),
+                            destination: destination.clone(),
+                            destination_fingerprint: destination_fingerprint.clone(),
+                        },
+                    })
+                } else {
+                    None
+                };
                 if !log_line.is_empty() {
-                    self.record_operation(log_line, None);
+                    self.record_operation(log_line, undo);
                 }
             }
         }
@@ -10262,6 +10377,12 @@ impl EngawaApp {
             {
                 self.last_saved_layout = Some(data);
             }
+            if let Some(encoded) = ctx.state_value("operations")
+                && let Some(data) = crate::workspace::hex_decode(&encoded)
+            {
+                self.operations = parse_operations(&data);
+                self.last_saved_operations = Some(data);
+            }
             self.workspace.set_repaint_handle(handle);
             self.refresh_command_annotations();
         }
@@ -10306,6 +10427,7 @@ impl EngawaApp {
         self.flush_pending_clipboards(ctx);
         self.refresh_command_annotations();
         self.persist_layout(ctx);
+        self.persist_operation_journal(ctx);
     }
 
     pub fn new_headless(start_dir: impl AsRef<Path>) -> Self {
@@ -10350,6 +10472,7 @@ impl EngawaApp {
             last_autosave: None,
             last_watch_poll: None,
             operations: Vec::new(),
+            last_saved_operations: None,
             keymap: Keymap::new(),
             last_action: None,
             last_snapshot_width: 120,
@@ -11894,6 +12017,138 @@ mod tests {
             }
             _ => panic!("expected operation log output panel"),
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn safe_undo_reverses_copy_and_move_only_when_destinations_are_unchanged() {
+        let base = temp_base("conditional-undo");
+        let source_dir = base.join("src");
+        let dest_dir = base.join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source = source_dir.join("source.txt");
+        let copy_dest = dest_dir.join("source.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        let context = app.workspace.context_for_panel(pid).unwrap();
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let wait_all = |app: &EngawaApp| {
+            for task in app.tasks.snapshot() {
+                if !task.status.finished() {
+                    let rec = app
+                        .tasks
+                        .wait_for(task.id, std::time::Duration::from_secs(10))
+                        .unwrap();
+                    assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+                }
+            }
+        };
+
+        // Copy -> task completes -> undo deletes only the untouched copy.
+        app.finish_copy_prompt(vec![source.clone()], dest_dir.clone(), false);
+        wait_all(&app);
+        app.handle_event(&mut ctx, Event::Tick);
+        assert!(
+            app.operations
+                .last()
+                .is_some_and(|record| matches!(record.undo, Some(UndoAction::Copy { .. }))),
+            "{:?}",
+            app.operations
+        );
+        app.execute_action("undo", &context).unwrap();
+        assert!(!copy_dest.exists());
+        assert!(source.exists());
+        assert!(app.status.contains("Undid"), "{}", app.status);
+        let err = app.execute_action("undo", &context).unwrap_err();
+        assert!(err.contains("nothing to undo"), "{err}");
+
+        // A changed copy is refused instead of deleting user-modified data.
+        app.finish_copy_prompt(vec![source.clone()], dest_dir.clone(), false);
+        wait_all(&app);
+        app.handle_event(&mut ctx, Event::Tick);
+        std::fs::write(&copy_dest, b"PAYLOAD").unwrap();
+        let err = app.execute_action("undo", &context).unwrap_err();
+        assert!(err.contains("changed since it was copied"), "{err}");
+        assert!(copy_dest.exists());
+
+        // Move -> undo moves the unchanged destination back to its source.
+        let move_source = source_dir.join("move.txt");
+        let move_dest = dest_dir.join("move.txt");
+        std::fs::write(&move_source, b"move payload").unwrap();
+        app.finish_copy_prompt(vec![move_source.clone()], dest_dir.clone(), true);
+        app.submit_confirm(&mut ctx, false);
+        wait_all(&app);
+        app.handle_event(&mut ctx, Event::Tick);
+        assert!(move_dest.exists() && !move_source.exists());
+        app.execute_action("undo", &context).unwrap();
+        assert!(move_source.exists() && !move_dest.exists());
+        assert_eq!(std::fs::read(&move_source).unwrap(), b"move payload");
+
+        // A changed moved destination is refused and left in place.
+        app.finish_copy_prompt(vec![move_source.clone()], dest_dir.clone(), true);
+        app.submit_confirm(&mut ctx, false);
+        wait_all(&app);
+        app.handle_event(&mut ctx, Event::Tick);
+        std::fs::write(&move_dest, b"changed destination").unwrap();
+        let err = app.execute_action("undo", &context).unwrap_err();
+        assert!(err.contains("changed since it was moved"), "{err}");
+        assert!(move_dest.exists() && !move_source.exists());
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn operation_journal_persists_and_safe_undo_works_after_reload() {
+        let base = temp_base("journal-persist");
+        let source_dir = base.join("src");
+        let dest_dir = base.join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source = source_dir.join("copy.txt");
+        let copy_dest = dest_dir.join("copy.txt");
+        std::fs::write(&source, b"persisted payload").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        app.finish_copy_prompt(vec![source.clone()], dest_dir.clone(), false);
+        for task in app.tasks.snapshot() {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done);
+        }
+        app.handle_event(&mut ctx, Event::Tick);
+        let encoded = ctx
+            .state_values
+            .get("operations")
+            .cloned()
+            .expect("operation journal persisted to context state");
+        assert!(copy_dest.exists());
+
+        let mut reloaded = EngawaApp::new_headless(&base);
+        let mut reload_ctx = crate::headless::HeadlessContext::new(120, 34);
+        reload_ctx
+            .state_values
+            .insert("operations".to_string(), encoded);
+        reloaded.handle_event(&mut reload_ctx, Event::Tick);
+        assert!(
+            reloaded
+                .operations
+                .iter()
+                .any(|record| matches!(record.undo, Some(UndoAction::Copy { .. }))),
+            "{:?}",
+            reloaded.operations
+        );
+        reloaded
+            .execute_action("undo", &InvocationContext::Global)
+            .unwrap();
+        assert!(!copy_dest.exists());
+        assert!(source.exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 

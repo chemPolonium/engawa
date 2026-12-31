@@ -16,7 +16,7 @@ use canvat::RepaintHandle;
 use crate::fs_ops::{
     CompareResult, FsError, SearchHit, SearchOptions, TaskControl, check_destination_conflict,
     check_disk_space, compare_files_with_progress, copy_path_with_progress, count_entries,
-    delete_path_with_progress, hash_file_with_progress, move_to_recycle_bin,
+    delete_path_with_progress, fingerprint_path, hash_file_with_progress, move_to_recycle_bin,
     search_content_with_options, search_match_span, search_name_with_options, total_size,
     verify_copied_path,
 };
@@ -79,6 +79,23 @@ impl TaskStatus {
     }
 }
 
+/// Undo metadata attached to a completed copy/move task. Undo is only offered
+/// when the destination did not exist before the task (overwrites cannot be
+/// safely reversed) and the destination fingerprint was captured on success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskUndo {
+    Copy {
+        source: PathBuf,
+        destination: PathBuf,
+        destination_fingerprint: String,
+    },
+    Move {
+        source: PathBuf,
+        destination: PathBuf,
+        destination_fingerprint: String,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskRecord {
     pub id: u64,
@@ -90,6 +107,7 @@ pub struct TaskRecord {
     pub unit: TaskUnit,
     pub message: Option<String>,
     pub control: TaskControl,
+    pub undo: Option<TaskUndo>,
 }
 
 impl TaskRecord {
@@ -294,8 +312,13 @@ impl TaskManager {
             unit,
             message: None,
             control: control.clone(),
+            undo: None,
         });
         (id, control)
+    }
+
+    fn set_task_undo(&self, id: u64, undo: TaskUndo) {
+        self.update(id, |task| task.undo = Some(undo));
     }
 
     fn update(&self, id: u64, f: impl FnOnce(&mut TaskRecord)) {
@@ -444,9 +467,10 @@ impl TaskManager {
             .unwrap_or_else(|| src.display().to_string());
         let label = format!("copy {name} -> {}", dest.display());
         let (id, control) = self.create_task(TaskKind::Copy, label, total, TaskUnit::Bytes);
+        let dest_existed = dest.exists();
         let src_worker = src.clone();
         let dest_worker = dest.clone();
-        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+        self.spawn_worker(id, control, move |m, task_id, ctrl, progress| {
             let required = if src_worker.is_dir() {
                 let size = if total == 0 {
                     total_size(&src_worker).unwrap_or(0)
@@ -466,6 +490,16 @@ impl TaskManager {
                 progress(done, None)
             })?;
             verify_copied_path(&src_worker, &dest_worker, ctrl)?;
+            if !dest_existed && let Ok(destination_fingerprint) = fingerprint_path(&dest_worker) {
+                m.set_task_undo(
+                    task_id,
+                    TaskUndo::Copy {
+                        source: src_worker.clone(),
+                        destination: dest_worker.clone(),
+                        destination_fingerprint,
+                    },
+                );
+            }
             Ok(format!("copied and verified {}", dest_worker.display()))
         });
         self.notify();
@@ -490,9 +524,10 @@ impl TaskManager {
             .unwrap_or_else(|| src.display().to_string());
         let label = format!("move {name} -> {}", dest.display());
         let (id, control) = self.create_task(TaskKind::Move, label, total, TaskUnit::Bytes);
+        let dest_existed = dest.exists();
         let src_worker = src.clone();
         let dest_worker = dest.clone();
-        self.spawn_worker(id, control, move |_m, _id, ctrl, progress| {
+        self.spawn_worker(id, control, move |m, task_id, ctrl, progress| {
             // Same-volume moves can be an instant rename when the destination
             // does not exist yet. Otherwise copy, verify, and only then delete
             // the source so a failed cross-volume move never loses the source.
@@ -505,6 +540,18 @@ impl TaskManager {
                 } else {
                     let total = total_size(&dest_worker).unwrap_or(0);
                     progress(total, Some(total.max(1)));
+                    if !dest_existed
+                        && let Ok(destination_fingerprint) = fingerprint_path(&dest_worker)
+                    {
+                        m.set_task_undo(
+                            task_id,
+                            TaskUndo::Move {
+                                source: src_worker.clone(),
+                                destination: dest_worker.clone(),
+                                destination_fingerprint,
+                            },
+                        );
+                    }
                     return Ok(format!("moved to {}", dest_worker.display()));
                 }
             }
@@ -528,6 +575,16 @@ impl TaskManager {
             })?;
             verify_copied_path(&src_worker, &dest_worker, ctrl)?;
             delete_path_with_progress(&src_worker, ctrl, &mut |_| {})?;
+            if !dest_existed && let Ok(destination_fingerprint) = fingerprint_path(&dest_worker) {
+                m.set_task_undo(
+                    task_id,
+                    TaskUndo::Move {
+                        source: src_worker.clone(),
+                        destination: dest_worker.clone(),
+                        destination_fingerprint,
+                    },
+                );
+            }
             Ok(format!("moved and verified {}", dest_worker.display()))
         });
         self.notify();
@@ -1112,6 +1169,72 @@ mod tests {
         assert_eq!(record.done, record.total);
         assert_eq!(record.total, 600 * 1024);
         assert_eq!(fs::read(&dst).unwrap().len(), 600 * 1024);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copy_and_move_tasks_attach_safe_undo_metadata_only_without_overwrite() {
+        let dir = temp_dir("task-undo");
+        let src = dir.join("src.txt");
+        let copy_dst = dir.join("copy.txt");
+        let overwrite_dst = dir.join("overwrite.txt");
+        let move_src = dir.join("move.txt");
+        let move_dst = dir.join("moved.txt");
+        fs::write(&src, b"payload").unwrap();
+        fs::write(&overwrite_dst, b"old").unwrap();
+        fs::write(&move_src, b"move payload").unwrap();
+        let manager = TaskManager::new();
+
+        let id = manager
+            .spawn_copy(src.clone(), copy_dst.clone(), false)
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        match record.undo.as_ref().expect("copy undo metadata") {
+            TaskUndo::Copy {
+                source,
+                destination,
+                destination_fingerprint,
+            } => {
+                assert_eq!(source, &src);
+                assert_eq!(destination, &copy_dst);
+                assert_eq!(
+                    destination_fingerprint,
+                    &fingerprint_path(&copy_dst).unwrap()
+                );
+            }
+            other => panic!("unexpected undo metadata: {other:?}"),
+        }
+
+        // Overwriting an existing destination cannot be safely undone.
+        let id = manager
+            .spawn_copy(src.clone(), overwrite_dst.clone(), true)
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        assert!(record.undo.is_none());
+        assert_eq!(fs::read(&overwrite_dst).unwrap(), b"payload");
+
+        let id = manager
+            .spawn_move(move_src.clone(), move_dst.clone(), false)
+            .unwrap();
+        let record = manager.wait_for(id, Duration::from_secs(10)).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        match record.undo.as_ref().expect("move undo metadata") {
+            TaskUndo::Move {
+                source,
+                destination,
+                destination_fingerprint,
+            } => {
+                assert_eq!(source, &move_src);
+                assert_eq!(destination, &move_dst);
+                assert_eq!(
+                    destination_fingerprint,
+                    &fingerprint_path(&move_dst).unwrap()
+                );
+            }
+            other => panic!("unexpected undo metadata: {other:?}"),
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

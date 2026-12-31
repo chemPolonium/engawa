@@ -944,6 +944,73 @@ pub fn compare_files_with_progress(
     }
 }
 
+/// Deterministic content/structure fingerprint for a file, directory tree, or
+/// symlink. Used by conditional undo to detect destination changes before
+/// deleting or moving a completed copy/move back.
+pub fn fingerprint_path(path: &Path) -> Result<String, FsError> {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    fn feed_u64(hash: &mut u64, value: u64) {
+        feed(hash, &value.to_le_bytes());
+    }
+    fn feed_entry(path: &Path, relative: &Path, hash: &mut u64) -> Result<(), FsError> {
+        let meta = fs::symlink_metadata(path)?;
+        let file_type = meta.file_type();
+        feed(hash, relative.to_string_lossy().as_bytes());
+        feed(hash, &[0]);
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| (duration.as_secs(), u64::from(duration.subsec_nanos())))
+            .unwrap_or((0, 0));
+        if file_type.is_symlink() {
+            feed(hash, b"L");
+            if let Ok(target) = fs::read_link(path) {
+                feed(hash, target.to_string_lossy().as_bytes());
+            }
+        } else if file_type.is_dir() {
+            feed(hash, b"D");
+            feed_u64(hash, modified.0);
+            feed_u64(hash, modified.1);
+            let mut entries: Vec<_> = fs::read_dir(path)?.collect::<Result<_, _>>()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            feed_u64(hash, entries.len() as u64);
+            for entry in entries {
+                feed_entry(&entry.path(), &relative.join(entry.file_name()), hash)?;
+            }
+        } else if file_type.is_file() {
+            feed(hash, b"F");
+            feed_u64(hash, meta.len());
+            feed_u64(hash, modified.0);
+            feed_u64(hash, modified.1);
+            feed_u64(hash, u64::from(meta.permissions().readonly()));
+            let mut file = File::open(path)?;
+            let mut buffer = vec![0u8; COPY_CHUNK];
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                feed(hash, &buffer[..read]);
+            }
+        } else {
+            feed(hash, b"O");
+        }
+        Ok(())
+    }
+
+    let mut hash = FNV_OFFSET;
+    feed_entry(path, Path::new(""), &mut hash)?;
+    Ok(format!("fnv1a64:{hash:016x}"))
+}
+
 fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, FsError> {
     let mut total = 0usize;
     while total < buf.len() {
@@ -1518,6 +1585,49 @@ mod tests {
                 .unwrap(),
             CompareResult::Different { offset: 5 }
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_detects_content_structure_and_metadata_changes() {
+        let dir = temp_dir("fingerprint");
+        let file = dir.join("a.txt");
+        fs::write(&file, b"hello").unwrap();
+        let initial_file = fingerprint_path(&file).unwrap();
+        let initial_dir = fingerprint_path(&dir).unwrap();
+        assert!(initial_file.starts_with("fnv1a64:"));
+        assert!(initial_dir.starts_with("fnv1a64:"));
+        assert_eq!(fingerprint_path(&file).unwrap(), initial_file);
+        assert_eq!(fingerprint_path(&dir).unwrap(), initial_dir);
+
+        // Same-length content change is detected by the content hash.
+        fs::write(&file, b"hallo").unwrap();
+        assert_ne!(fingerprint_path(&file).unwrap(), initial_file);
+        let changed_file = fingerprint_path(&file).unwrap();
+        // Adding an entry changes the directory fingerprint.
+        assert_ne!(fingerprint_path(&dir).unwrap(), initial_dir);
+        fs::write(dir.join("b.txt"), b"b").unwrap();
+        assert_ne!(fingerprint_path(&dir).unwrap(), initial_dir);
+
+        // Missing paths report an error.
+        assert!(fingerprint_path(&dir.join("missing.txt")).is_err());
+
+        // Symlinks are fingerprinted as links (target text), not followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link");
+            symlink(&file, &link).unwrap();
+            let before = fingerprint_path(&link).unwrap();
+            fs::write(&file, b"changed").unwrap();
+            let after = fingerprint_path(&link).unwrap();
+            assert_eq!(before, after);
+            assert_ne!(fingerprint_path(&dir).unwrap(), initial_dir);
+        }
+        // Keep the changed file fingerprint referenced so the test also
+        // documents that a second content change changes it again.
+        fs::write(&file, b"world").unwrap();
+        assert_ne!(fingerprint_path(&file).unwrap(), changed_file);
         fs::remove_dir_all(dir).unwrap();
     }
 
