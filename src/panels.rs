@@ -2532,15 +2532,32 @@ impl SearchPanel {
         }
     }
 
-    /// Explicit selection, or the cursor result when no multi-selection is
-    /// active (never every result implicitly).
+    /// Explicitly selected paths that are still visible under the current
+    /// result filter. Hidden selected paths are never silently operated on.
+    pub fn visible_selected_paths(&self) -> Vec<PathBuf> {
+        let visible = self.visible_results();
+        self.results
+            .iter()
+            .filter(|path| self.selected.contains(*path) && visible.contains(path))
+            .cloned()
+            .collect()
+    }
+
+    /// Explicitly selected paths hidden by the current result filter.
+    pub fn hidden_selected_paths(&self) -> Vec<PathBuf> {
+        let visible = self.visible_results();
+        self.results
+            .iter()
+            .filter(|path| self.selected.contains(*path) && !visible.contains(path))
+            .cloned()
+            .collect()
+    }
+
+    /// Explicit selection (restricted to visible results), or the cursor
+    /// result when no multi-selection is active. Never every result implicitly.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         if !self.selected.is_empty() {
-            self.results
-                .iter()
-                .filter(|path| self.selected.contains(*path))
-                .cloned()
-                .collect()
+            self.visible_selected_paths()
         } else {
             self.cursor_path().into_iter().collect()
         }

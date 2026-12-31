@@ -13,7 +13,6 @@ use canvat::{
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
 use crate::commands::{InvocationContext, analyze_command_bar};
-use crate::fs_ops::link_path;
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{
@@ -355,21 +354,13 @@ enum PromptPurpose {
 
 #[derive(Clone)]
 enum ConfirmPurpose {
-    Delete {
-        paths: Vec<PathBuf>,
-    },
-    ConfirmMove {
-        sources: Vec<PathBuf>,
-        target: PathBuf,
+    Operation {
+        plan: FileOperationPlan,
     },
     ResolveConflict {
-        sources: Vec<PathBuf>,
-        target: PathBuf,
-        move_op: bool,
-        conflict_indices: Vec<usize>,
+        plan: FileOperationPlan,
+        conflicts: Vec<usize>,
         current: usize,
-        overwrite: BTreeSet<usize>,
-        skip: BTreeSet<usize>,
     },
     ClosePanel {
         panel: PanelId,
@@ -414,11 +405,12 @@ struct FileScope {
     source: FileScopeSource,
     kind: FileScopeKind,
     paths: Vec<PathBuf>,
+    hidden_selected: Vec<PathBuf>,
 }
 
 impl FileScope {
     fn describe(&self) -> String {
-        match self.kind {
+        let base = match self.kind {
             FileScopeKind::Selection => format!(
                 "{} selected item(s) in {}",
                 self.paths.len(),
@@ -429,6 +421,233 @@ impl FileScope {
             }
             FileScopeKind::WholeFileSet => {
                 format!("entire File Set ({} file(s))", self.paths.len())
+            }
+        };
+        if self.hidden_selected.is_empty() {
+            base
+        } else {
+            format!(
+                "{base} · {} selected item(s) are hidden by the current filter (ignored)",
+                self.hidden_selected.len()
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperationKind {
+    Copy,
+    Move,
+    Link,
+    Delete,
+}
+
+impl OperationKind {
+    fn verb(self) -> &'static str {
+        match self {
+            OperationKind::Copy => "Copy",
+            OperationKind::Move => "Move",
+            OperationKind::Link => "Link",
+            OperationKind::Delete => "Delete",
+        }
+    }
+
+    fn lower_verb(self) -> &'static str {
+        match self {
+            OperationKind::Copy => "copy",
+            OperationKind::Move => "move",
+            OperationKind::Link => "link",
+            OperationKind::Delete => "delete",
+        }
+    }
+
+    fn destructive(self) -> bool {
+        matches!(self, OperationKind::Move | OperationKind::Delete)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictPolicy {
+    Ask,
+    Overwrite,
+    Skip,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmationPolicy {
+    Never,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanEntryState {
+    Pending,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Clone, Debug)]
+struct PlanEntry {
+    source: PathBuf,
+    source_is_dir: bool,
+    source_len: u64,
+    target: Option<PathBuf>,
+    state: PlanEntryState,
+}
+
+#[derive(Clone, Debug)]
+struct FileOperationPlan {
+    kind: OperationKind,
+    entries: Vec<PlanEntry>,
+    target: Option<PathBuf>,
+    conflict_policy: ConflictPolicy,
+    confirmation: ConfirmationPolicy,
+    scope_label: String,
+    source_panel: Option<PanelId>,
+}
+
+impl FileOperationPlan {
+    fn source_snapshot(source: &Path) -> (Option<PathBuf>, bool, u64) {
+        std::fs::metadata(source)
+            .map(|meta| (Some(source.to_path_buf()), meta.is_dir(), meta.len()))
+            .unwrap_or((None, false, 0))
+    }
+
+    fn transfer(
+        kind: OperationKind,
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+        conflict_policy: ConflictPolicy,
+        confirmation: ConfirmationPolicy,
+        scope_label: String,
+        source_panel: Option<PanelId>,
+    ) -> Result<Self, String> {
+        if sources.is_empty() {
+            return Err("no items to operate on".into());
+        }
+        let target_is_dir = target.is_dir();
+        if sources.len() > 1 && !target_is_dir {
+            return Err("destination must be an existing directory for multiple items".into());
+        }
+        let entries = sources
+            .into_iter()
+            .map(|source| {
+                let (snapshot, is_dir, len) = Self::source_snapshot(&source);
+                let final_target = if target_is_dir {
+                    target.join(source.file_name().unwrap_or_default())
+                } else {
+                    target.clone()
+                };
+                PlanEntry {
+                    source: snapshot.unwrap_or(source),
+                    source_is_dir: is_dir,
+                    source_len: len,
+                    target: Some(final_target),
+                    state: PlanEntryState::Pending,
+                }
+            })
+            .collect();
+        Ok(Self {
+            kind,
+            entries,
+            target: Some(target),
+            conflict_policy,
+            confirmation,
+            scope_label,
+            source_panel,
+        })
+    }
+
+    fn delete(
+        sources: Vec<PathBuf>,
+        scope_label: String,
+        source_panel: Option<PanelId>,
+    ) -> Result<Self, String> {
+        if sources.is_empty() {
+            return Err("no items to delete".into());
+        }
+        let entries = sources
+            .into_iter()
+            .map(|source| {
+                let (snapshot, is_dir, len) = Self::source_snapshot(&source);
+                PlanEntry {
+                    source: snapshot.unwrap_or(source),
+                    source_is_dir: is_dir,
+                    source_len: len,
+                    target: None,
+                    state: PlanEntryState::Pending,
+                }
+            })
+            .collect();
+        Ok(Self {
+            kind: OperationKind::Delete,
+            entries,
+            target: None,
+            conflict_policy: ConflictPolicy::Fail,
+            confirmation: ConfirmationPolicy::Danger,
+            scope_label,
+            source_panel,
+        })
+    }
+
+    fn source_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .map(|entry| entry.source.clone())
+            .collect()
+    }
+
+    fn pending_conflicts(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.state == PlanEntryState::Pending
+                    && entry.target.as_ref().is_some_and(|target| target.exists())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn confirm_text(&self) -> (String, String) {
+        let count = self.entries.len();
+        let sources = self.source_paths();
+        match self.kind {
+            OperationKind::Delete => {
+                let (title, verb) = if cfg!(windows) {
+                    (format!("Move {count} item(s) to Recycle Bin"), "Recycle")
+                } else {
+                    (format!("Delete {count} item(s)"), "Delete")
+                };
+                let header = format!("{verb} {count} item(s) ({})", self.scope_label);
+                (title, confirm_target_message(&[header], &sources))
+            }
+            OperationKind::Move => {
+                let header = format!("Move {count} item(s) ({})", self.scope_label);
+                let mut lines = vec![header];
+                if let Some(target) = &self.target {
+                    lines.push(format!("To: {}", target.display()));
+                }
+                (
+                    format!("Confirm move of {count} item(s)"),
+                    confirm_target_message(&lines, &sources),
+                )
+            }
+            OperationKind::Copy | OperationKind::Link => {
+                let header = format!(
+                    "{} {count} item(s) ({})",
+                    self.kind.verb(),
+                    self.scope_label
+                );
+                let mut lines = vec![header];
+                if let Some(target) = &self.target {
+                    lines.push(format!("To: {}", target.display()));
+                }
+                (
+                    format!("Confirm {} of {count} item(s)", self.kind.lower_verb()),
+                    confirm_target_message(&lines, &sources),
+                )
             }
         }
     }
@@ -1369,6 +1588,7 @@ impl EngawaApp {
                             source: FileScopeSource::Directory,
                             kind: FileScopeKind::Selection,
                             paths,
+                            hidden_selected: Vec::new(),
                         });
                     }
                 }
@@ -1381,6 +1601,7 @@ impl EngawaApp {
                         source: FileScopeSource::Directory,
                         kind: FileScopeKind::Cursor,
                         paths,
+                        hidden_selected: Vec::new(),
                     })
                 }
             }
@@ -1393,6 +1614,7 @@ impl EngawaApp {
                             source: FileScopeSource::FileSet,
                             kind: FileScopeKind::Selection,
                             paths,
+                            hidden_selected: Vec::new(),
                         });
                     }
                 }
@@ -1405,20 +1627,27 @@ impl EngawaApp {
                         source: FileScopeSource::FileSet,
                         kind: FileScopeKind::Cursor,
                         paths,
+                        hidden_selected: Vec::new(),
                     })
                 }
             }
             PanelContent::Search(search) => {
                 if !search.selected.is_empty() {
-                    let paths = search.selected_paths();
-                    if !paths.is_empty() {
-                        return Ok(FileScope {
-                            panel: pid,
-                            source: FileScopeSource::Search,
-                            kind: FileScopeKind::Selection,
-                            paths,
-                        });
+                    let paths = search.visible_selected_paths();
+                    let hidden_selected = search.hidden_selected_paths();
+                    if paths.is_empty() {
+                        return Err(format!(
+                            "{} selected item(s) are hidden by the current filter; clear the filter to operate on them",
+                            hidden_selected.len()
+                        ));
                     }
+                    return Ok(FileScope {
+                        panel: pid,
+                        source: FileScopeSource::Search,
+                        kind: FileScopeKind::Selection,
+                        paths,
+                        hidden_selected,
+                    });
                 }
                 let paths: Vec<PathBuf> = search.cursor_path().into_iter().collect();
                 if paths.is_empty() {
@@ -1429,6 +1658,7 @@ impl EngawaApp {
                         source: FileScopeSource::Search,
                         kind: FileScopeKind::Cursor,
                         paths,
+                        hidden_selected: Vec::new(),
                     })
                 }
             }
@@ -1447,6 +1677,7 @@ impl EngawaApp {
             source: FileScopeSource::FileSet,
             kind: FileScopeKind::WholeFileSet,
             paths: self.fileset_paths(pid),
+            hidden_selected: Vec::new(),
         }
     }
 
@@ -2138,23 +2369,12 @@ impl EngawaApp {
             "rm" => {
                 let scope = self.resolve_file_scope(context)?;
                 let scope_label = scope.describe();
-                let paths = scope.paths;
-                let (title, verb) = if cfg!(windows) {
-                    (
-                        format!("Move {} item(s) to Recycle Bin", paths.len()),
-                        "Recycle",
-                    )
-                } else {
-                    (format!("Delete {} item(s)", paths.len()), "Delete")
-                };
-                let header = format!("{verb} {} item(s) ({scope_label})", paths.len());
-                let message = confirm_target_message(&[header], &paths);
-                self.modal = Some(Modal::Confirm {
-                    title,
-                    message,
-                    purpose: ConfirmPurpose::Delete { paths },
-                    allow_skip: false,
-                });
+                let plan = FileOperationPlan::delete(
+                    scope.paths,
+                    scope_label,
+                    Some(scope.panel),
+                )?;
+                self.begin_operation_plan(plan);
             }
             "ren" => {
                 let scope = self.resolve_file_scope(context)?;
@@ -3733,22 +3953,12 @@ impl EngawaApp {
         move_op: bool,
         scope_label: &str,
     ) {
-        if !self.check_transfer_destination(&sources, &target) {
-            return;
-        }
-        if move_op {
-            let header = format!("Move {} item(s) ({scope_label})", sources.len());
-            let target_line = format!("To: {}", target.display());
-            let message = confirm_target_message(&[header, target_line], &sources);
-            self.modal = Some(Modal::Confirm {
-                title: format!("Confirm move of {} item(s)", sources.len()),
-                message,
-                purpose: ConfirmPurpose::ConfirmMove { sources, target },
-                allow_skip: false,
-            });
-            return;
-        }
-        self.request_transfer(sources, target, move_op);
+        let kind = if move_op {
+            OperationKind::Move
+        } else {
+            OperationKind::Copy
+        };
+        self.request_operation(kind, sources, target, scope_label.to_string(), None);
     }
 
     fn check_transfer_destination(&mut self, sources: &[PathBuf], target: &Path) -> bool {
@@ -3767,128 +3977,276 @@ impl EngawaApp {
         true
     }
 
-    fn request_transfer(&mut self, sources: Vec<PathBuf>, target: PathBuf, move_op: bool) {
+    fn request_operation(
+        &mut self,
+        kind: OperationKind,
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+        scope_label: String,
+        source_panel: Option<PanelId>,
+    ) {
         if !self.check_transfer_destination(&sources, &target) {
             return;
         }
-        let target_is_dir = target.is_dir();
-        let conflict_indices: Vec<usize> = sources
-            .iter()
-            .enumerate()
-            .filter(|(_, src)| {
-                let dest = if target_is_dir {
-                    target.join(src.file_name().unwrap_or_default())
-                } else {
-                    target.clone()
-                };
-                dest.exists()
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if !conflict_indices.is_empty() {
-            self.show_conflict_modal(ConfirmPurpose::ResolveConflict {
-                sources,
-                target,
-                move_op,
-                conflict_indices,
-                current: 0,
-                overwrite: BTreeSet::new(),
-                skip: BTreeSet::new(),
+        let conflict_policy = if kind == OperationKind::Link {
+            ConflictPolicy::Fail
+        } else {
+            ConflictPolicy::Ask
+        };
+        let confirmation = if kind == OperationKind::Move {
+            ConfirmationPolicy::Danger
+        } else {
+            ConfirmationPolicy::Never
+        };
+        match FileOperationPlan::transfer(
+            kind,
+            sources,
+            target,
+            conflict_policy,
+            confirmation,
+            scope_label,
+            source_panel,
+        ) {
+            Ok(plan) => self.begin_operation_plan(plan),
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    /// Legacy helper retained for tests and simple copy paths; interactive
+    /// operations should build a full `FileOperationPlan`.
+    fn request_transfer(&mut self, sources: Vec<PathBuf>, target: PathBuf, move_op: bool) {
+        let kind = if move_op {
+            OperationKind::Move
+        } else {
+            OperationKind::Copy
+        };
+        let scope_label = format!("{} item(s)", sources.len());
+        self.request_operation(kind, sources, target, scope_label, None);
+    }
+
+    fn begin_operation_plan(&mut self, plan: FileOperationPlan) {
+        if plan.confirmation == ConfirmationPolicy::Danger {
+            let (title, message) = plan.confirm_text();
+            self.modal = Some(Modal::Confirm {
+                title,
+                message,
+                purpose: ConfirmPurpose::Operation { plan },
+                allow_skip: false,
             });
             return;
         }
-        self.start_transfer(sources, target, move_op, false, false);
+        self.continue_operation_plan(plan);
     }
 
-    fn show_conflict_modal(&mut self, purpose: ConfirmPurpose) {
-        let ConfirmPurpose::ResolveConflict {
-            sources,
-            target,
-            move_op,
-            conflict_indices,
-            current,
-            ..
-        } = &purpose
-        else {
+    fn continue_operation_plan(&mut self, plan: FileOperationPlan) {
+        if plan.kind != OperationKind::Delete {
+            match plan.conflict_policy {
+                ConflictPolicy::Ask => {
+                    let conflicts = plan.pending_conflicts();
+                    if !conflicts.is_empty() {
+                        self.show_plan_conflict(plan, conflicts, 0);
+                        return;
+                    }
+                }
+                ConflictPolicy::Fail => {
+                    if let Some(&index) = plan.pending_conflicts().first() {
+                        let dest = plan.entries[index]
+                            .target
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default();
+                        self.set_error(format!("destination already exists: {dest}"));
+                        return;
+                    }
+                }
+                ConflictPolicy::Overwrite | ConflictPolicy::Skip => {}
+            }
+        }
+        self.dispatch_operation_plan(plan);
+    }
+
+    fn show_plan_conflict(
+        &mut self,
+        plan: FileOperationPlan,
+        conflicts: Vec<usize>,
+        current: usize,
+    ) {
+        let Some(&index) = conflicts.get(current) else {
+            self.dispatch_operation_plan(plan);
             return;
         };
-        let Some(&index) = conflict_indices.get(*current) else {
+        let Some(entry) = plan.entries.get(index) else {
             return;
         };
-        let Some(source) = sources.get(index) else {
-            return;
-        };
-        let dest = if target.is_dir() {
-            target.join(source.file_name().unwrap_or_default())
-        } else {
-            target.clone()
-        };
-        let op = if *move_op { "Move" } else { "Copy" };
+        let dest = entry
+            .target
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let op = plan.kind.verb();
+        let total = plan.entries.len();
         self.modal = Some(Modal::Confirm {
-            title: format!("File conflict {}/{}", current + 1, conflict_indices.len()),
+            title: format!("File conflict {}/{}", current + 1, conflicts.len()),
             message: format!(
-                "{}\n{op} source: {}\n{op} {} item(s) total — overwrite this file, skip it, or cancel?",
-                dest.display(),
-                source.display(),
-                sources.len()
+                "{dest}\n{op} source: {}\n{op} {total} item(s) total — overwrite this file, skip it, or cancel?",
+                entry.source.display()
             ),
-            purpose,
+            purpose: ConfirmPurpose::ResolveConflict {
+                plan,
+                conflicts,
+                current,
+            },
             allow_skip: true,
         });
     }
 
-    fn start_resolved_transfer(
-        &mut self,
-        sources: Vec<PathBuf>,
-        target: PathBuf,
-        move_op: bool,
-        overwrite_indices: &BTreeSet<usize>,
-        skip_indices: &BTreeSet<usize>,
-    ) {
-        let target_is_dir = target.is_dir();
-        let mut ids = Vec::new();
-        let mut errors = Vec::new();
-        let mut skipped = 0usize;
-        for (index, src) in sources.iter().enumerate() {
-            if skip_indices.contains(&index) {
-                skipped += 1;
-                continue;
-            }
-            let dest = if target_is_dir {
-                target.join(src.file_name().unwrap_or_default())
-            } else {
-                target.clone()
-            };
-            let overwrite = overwrite_indices.contains(&index);
-            let result = if move_op {
-                self.tasks.spawn_move(src.clone(), dest, overwrite)
-            } else {
-                self.tasks.spawn_copy(src.clone(), dest, overwrite)
-            };
-            match result {
-                Ok(id) => ids.push(id),
-                Err(err) => errors.push(err),
-            }
-        }
-        if !ids.is_empty() {
-            self.set_status(format!(
-                "Started {} background task(s){}",
-                ids.len(),
-                if skipped > 0 {
-                    format!(", skipped {skipped}")
-                } else {
-                    String::new()
+    fn dispatch_operation_plan(&mut self, plan: FileOperationPlan) {
+        let kind = plan.kind;
+        let conflict_policy = plan.conflict_policy;
+        let scope_label = plan.scope_label.clone();
+        let _source_panel = plan.source_panel;
+        let snapshot_dirs = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.source_is_dir)
+            .count();
+        let snapshot_bytes: u64 = plan.entries.iter().map(|entry| entry.source_len).sum();
+        self.record_operation(
+            format!(
+                "{} {} item(s) ({scope_label}; {snapshot_dirs} dir(s), {snapshot_bytes} byte(s) snapshot)",
+                kind.verb(),
+                plan.entries.len()
+            ),
+            None,
+        );
+        match kind {
+            OperationKind::Copy | OperationKind::Move => {
+                let mut started = 0usize;
+                let mut skipped = 0usize;
+                let mut errors = Vec::new();
+                let move_sources: Vec<PathBuf> = plan
+                    .entries
+                    .iter()
+                    .map(|entry| entry.source.clone())
+                    .collect();
+                for entry in plan.entries {
+                    let Some(dest) = entry.target else {
+                        continue;
+                    };
+                    let exists = dest.exists();
+                    if entry.state == PlanEntryState::Skip
+                        || (conflict_policy == ConflictPolicy::Skip && exists)
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    if conflict_policy == ConflictPolicy::Fail && exists {
+                        errors.push(format!("destination already exists: {}", dest.display()));
+                        continue;
+                    }
+                    let overwrite = entry.state == PlanEntryState::Overwrite
+                        || (conflict_policy == ConflictPolicy::Overwrite && exists);
+                    let result = if kind == OperationKind::Move {
+                        self.tasks.spawn_move(entry.source, dest, overwrite)
+                    } else {
+                        self.tasks.spawn_copy(entry.source, dest, overwrite)
+                    };
+                    match result {
+                        Ok(_) => started += 1,
+                        Err(err) => errors.push(err),
+                    }
                 }
-            ));
-            self.workspace.update_task_panels(&self.tasks.snapshot());
-        } else if skipped > 0 {
-            self.set_status(format!("Skipped {skipped} existing file(s)"));
-        }
-        if let Some(err) = errors.into_iter().next() {
-            self.set_error(err);
+                if kind == OperationKind::Move
+                    && self
+                        .file_clipboard
+                        .as_ref()
+                        .is_some_and(|clipboard| clipboard.cut && clipboard.paths == move_sources)
+                {
+                    self.file_clipboard = None;
+                }
+                if started > 0 {
+                    self.set_status(format!(
+                        "Started {started} background {} task(s) ({scope_label}){}",
+                        kind.lower_verb(),
+                        if skipped > 0 {
+                            format!(", skipped {skipped}")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                    self.workspace.update_task_panels(&self.tasks.snapshot());
+                } else if skipped > 0 {
+                    self.set_status(format!("Skipped {skipped} existing file(s)"));
+                }
+                if let Some(err) = errors.into_iter().next() {
+                    self.set_error(err);
+                }
+            }
+            OperationKind::Link => {
+                let mut linked = 0usize;
+                let mut skipped = 0usize;
+                let mut errors = Vec::new();
+                for entry in plan.entries {
+                    let Some(dest) = entry.target else {
+                        continue;
+                    };
+                    if entry.state == PlanEntryState::Skip {
+                        skipped += 1;
+                        continue;
+                    }
+                    if dest.exists() {
+                        if conflict_policy == ConflictPolicy::Skip {
+                            skipped += 1;
+                        } else {
+                            errors.push(format!("destination already exists: {}", dest.display()));
+                        }
+                        continue;
+                    }
+                    match crate::fs_ops::link_path(&entry.source, &dest) {
+                        Ok(()) => linked += 1,
+                        Err(err) => errors.push(err),
+                    }
+                }
+                if linked > 0 {
+                    self.workspace.refresh_directories();
+                    self.set_status(format!("Linked {linked} item(s) ({scope_label})"));
+                }
+                if skipped > 0 && linked == 0 {
+                    self.set_status(format!("Skipped {skipped} existing file(s)"));
+                }
+                if let Some(err) = errors.into_iter().next() {
+                    self.set_error(err);
+                }
+            }
+            OperationKind::Delete => {
+                let mut started = 0usize;
+                let mut errors = Vec::new();
+                for entry in plan.entries {
+                    let result = if cfg!(windows) {
+                        self.tasks.spawn_recycle_bin(entry.source)
+                    } else {
+                        self.tasks.spawn_delete(entry.source)
+                    };
+                    match result {
+                        Ok(_) => started += 1,
+                        Err(err) => errors.push(err),
+                    }
+                }
+                if started > 0 {
+                    self.set_status(format!(
+                        "Started {started} {} task(s) ({scope_label})",
+                        if cfg!(windows) { "recycle" } else { "delete" }
+                    ));
+                    self.workspace.update_task_panels(&self.tasks.snapshot());
+                }
+                if let Some(err) = errors.into_iter().next() {
+                    self.set_error(err);
+                }
+            }
         }
     }
 
+    #[cfg(test)]
     fn start_transfer(
         &mut self,
         sources: Vec<PathBuf>,
@@ -4051,62 +4409,28 @@ impl EngawaApp {
             return;
         };
         match purpose {
-            ConfirmPurpose::ConfirmMove { sources, target } => {
-                self.request_transfer(sources, target, true);
-            }
-            ConfirmPurpose::Delete { paths } => {
-                let mut started = 0;
-                for path in paths {
-                    let result = if cfg!(windows) {
-                        self.tasks.spawn_recycle_bin(path)
-                    } else {
-                        self.tasks.spawn_delete(path)
-                    };
-                    match result {
-                        Ok(_) => started += 1,
-                        Err(err) => self.set_error(err),
-                    }
-                }
-                if started > 0 {
-                    self.set_status(format!(
-                        "Started {started} {} task(s)",
-                        if cfg!(windows) { "recycle" } else { "delete" }
-                    ));
-                    self.workspace.update_task_panels(&self.tasks.snapshot());
-                }
+            ConfirmPurpose::Operation { plan } => {
+                self.continue_operation_plan(plan);
             }
             ConfirmPurpose::ResolveConflict {
-                sources,
-                target,
-                move_op,
-                conflict_indices,
+                mut plan,
+                conflicts,
                 current,
-                mut overwrite,
-                mut skip,
             } => {
-                let Some(&index) = conflict_indices.get(current) else {
+                let Some(&index) = conflicts.get(current) else {
                     return;
                 };
-                if skip_existing {
-                    skip.insert(index);
-                } else {
-                    overwrite.insert(index);
+                if let Some(entry) = plan.entries.get_mut(index) {
+                    entry.state = if skip_existing {
+                        PlanEntryState::Skip
+                    } else {
+                        PlanEntryState::Overwrite
+                    };
                 }
-                if current + 1 < conflict_indices.len() {
-                    self.show_conflict_modal(ConfirmPurpose::ResolveConflict {
-                        sources,
-                        target,
-                        move_op,
-                        conflict_indices,
-                        current: current + 1,
-                        overwrite,
-                        skip,
-                    });
+                if current + 1 < conflicts.len() {
+                    self.show_plan_conflict(plan, conflicts, current + 1);
                 } else {
-                    if move_op {
-                        self.file_clipboard = None;
-                    }
-                    self.start_resolved_transfer(sources, target, move_op, &overwrite, &skip);
+                    self.dispatch_operation_plan(plan);
                 }
             }
             ConfirmPurpose::ClosePanel { panel } => {
@@ -4194,10 +4518,13 @@ impl EngawaApp {
             .clone()
             .ok_or_else(|| "file clipboard is empty".to_string())?;
         let move_op = clip.cut;
-        self.request_transfer(clip.paths, target, move_op);
-        if move_op && self.modal.is_none() {
-            self.file_clipboard = None;
-        }
+        let kind = if move_op {
+            OperationKind::Move
+        } else {
+            OperationKind::Copy
+        };
+        let scope_label = format!("{} item(s) from file clipboard", clip.paths.len());
+        self.request_operation(kind, clip.paths, target, scope_label, Some(panel));
         Ok(())
     }
 
@@ -6792,16 +7119,38 @@ impl EngawaApp {
         self.hover_hint = None;
         self.hovered_panel = layout.panel_at(m.x, m.y).map(|geom| geom.id);
         match self.file_drop_target(layout, m, drag.gesture, Some(drag.source_panel)) {
-            Some(FileDropTarget::Transfer { path, .. }) => match drag.gesture {
-                DragGesture::Left => self.request_transfer(drag.sources, path, true),
-                DragGesture::Right => self.request_transfer(drag.sources, path, false),
-                DragGesture::Both => self.link_files_to_directory(drag.sources, path),
-                DragGesture::Middle => {
-                    if let Some(column) = self.workspace.active_column {
-                        self.open_paths_in_column(column, drag.sources);
+            Some(FileDropTarget::Transfer { path, .. }) => {
+                let count = drag.sources.len();
+                let scope_label = format!("{count} dragged item(s)");
+                match drag.gesture {
+                    DragGesture::Left => self.request_operation(
+                        OperationKind::Move,
+                        drag.sources,
+                        path,
+                        scope_label,
+                        Some(drag.source_panel),
+                    ),
+                    DragGesture::Right => self.request_operation(
+                        OperationKind::Copy,
+                        drag.sources,
+                        path,
+                        scope_label,
+                        Some(drag.source_panel),
+                    ),
+                    DragGesture::Both => self.request_operation(
+                        OperationKind::Link,
+                        drag.sources,
+                        path,
+                        scope_label,
+                        Some(drag.source_panel),
+                    ),
+                    DragGesture::Middle => {
+                        if let Some(column) = self.workspace.active_column {
+                            self.open_paths_in_column(column, drag.sources);
+                        }
                     }
                 }
-            },
+            }
             Some(FileDropTarget::AddToFileSet { panel }) => {
                 match self.add_paths_to_file_set(panel, drag.sources) {
                     Ok(added) => self.set_status(format!("Added {added} path(s) to file set")),
@@ -7039,33 +7388,6 @@ impl EngawaApp {
             }
         }
         self.open_paths_in_column(column, sources);
-    }
-
-    fn link_files_to_directory(&mut self, sources: Vec<PathBuf>, target: PathBuf) {
-        if !target.is_dir() {
-            self.set_error("link target must be a directory");
-            return;
-        }
-        let mut linked = 0usize;
-        let mut first_error = None;
-        for source in sources {
-            let dest = target.join(source.file_name().unwrap_or_default());
-            match link_path(&source, &dest) {
-                Ok(()) => linked += 1,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-        if linked > 0 {
-            self.workspace.refresh_directories();
-            self.set_status(format!("Linked {linked} item(s) into {}", target.display()));
-        }
-        if let Some(err) = first_error {
-            self.set_error(err);
-        }
     }
 
     fn handle_panel_mouse(&mut self, ctx: &mut dyn AppContext, geom: PanelGeometry, m: MouseEvent) {
@@ -8091,10 +8413,10 @@ impl EngawaApp {
                     *allow_skip,
                     matches!(
                         purpose,
-                        ConfirmPurpose::Delete { .. }
-                            | ConfirmPurpose::ConfirmMove { .. }
-                            | ConfirmPurpose::ResolveConflict { .. }
-                    ),
+                        ConfirmPurpose::Operation { plan }
+                            if plan.confirmation == ConfirmationPolicy::Danger
+                                || plan.kind.destructive()
+                    ) || matches!(purpose, ConfirmPurpose::ResolveConflict { .. }),
                 ),
                 _ => return,
             };
@@ -10208,10 +10530,11 @@ mod tests {
             Some(Modal::Confirm {
                 title,
                 message,
-                purpose: ConfirmPurpose::Delete { paths },
+                purpose: ConfirmPurpose::Operation { plan },
                 ..
             }) => {
-                assert_eq!(paths, vec![alpha.clone()]);
+                assert_eq!(plan.kind, OperationKind::Delete);
+                assert_eq!(plan.source_paths(), vec![alpha.clone()]);
                 assert!(title.contains("1 item(s)"), "{title}");
                 assert!(message.contains("1 cursor item in File Set"), "{message}");
                 assert!(message.contains(&alpha.display().to_string()));
@@ -10261,10 +10584,11 @@ mod tests {
         match app.modal.take() {
             Some(Modal::Confirm {
                 message,
-                purpose: ConfirmPurpose::Delete { paths },
+                purpose: ConfirmPurpose::Operation { plan },
                 ..
             }) => {
-                assert_eq!(paths, vec![alpha.clone(), beta.clone()]);
+                assert_eq!(plan.kind, OperationKind::Delete);
+                assert_eq!(plan.source_paths(), vec![alpha.clone(), beta.clone()]);
                 assert!(message.contains("2 selected item(s) in File Set"));
                 assert!(message.contains(&alpha.display().to_string()));
                 assert!(message.contains(&beta.display().to_string()));
@@ -11601,6 +11925,157 @@ mod tests {
     }
 
     #[test]
+    fn hidden_selected_search_results_are_never_operated_on() {
+        let base = temp_base("hidden-selection");
+        let visible = base.join("alpha.txt");
+        let hidden_one = base.join("beta.txt");
+        let hidden_two = base.join("gamma.txt");
+        for path in [&visible, &hidden_one, &hidden_two] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let search = app.workspace.add_search_panel(None, base.clone());
+        if let Some(PanelContent::Search(search)) = app
+            .workspace
+            .panel_mut(search)
+            .map(|panel| &mut panel.content)
+        {
+            search.results = vec![visible.clone(), hidden_one.clone(), hidden_two.clone()];
+            search.done = true;
+            search.rebuild();
+        }
+        app.workspace.focus_panel = Some(search);
+        let context = app.workspace.context_for_panel(search).unwrap();
+        app.execute_action("all", &context).unwrap();
+        if let Some(PanelContent::Search(search)) = app
+            .workspace
+            .panel_mut(search)
+            .map(|panel| &mut panel.content)
+        {
+            search.result_filter = "alpha".into();
+            search.rebuild();
+            assert_eq!(search.visible_selected_paths(), vec![visible.clone()]);
+            assert_eq!(
+                search.hidden_selected_paths(),
+                vec![hidden_one.clone(), hidden_two.clone()]
+            );
+        }
+
+        // The visible selected item is operated on; hidden selected items are
+        // reported and ignored rather than silently included.
+        app.execute_action("rm", &context).unwrap();
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                message,
+                purpose: ConfirmPurpose::Operation { plan },
+                ..
+            }) => {
+                assert_eq!(plan.source_paths(), vec![visible.clone()]);
+                assert!(
+                    message
+                        .contains("2 selected item(s) are hidden by the current filter (ignored)"),
+                    "{message}"
+                );
+                assert!(message.contains("alpha.txt"), "{message}");
+                assert!(!message.contains("beta.txt"), "{message}");
+                assert!(!message.contains("gamma.txt"), "{message}");
+            }
+            _ => panic!("expected delete confirmation for visible selection"),
+        }
+
+        // If every selected item is hidden, refuse instead of targeting
+        // something else or silently operating on invisible files.
+        if let Some(PanelContent::Search(search)) = app
+            .workspace
+            .panel_mut(search)
+            .map(|panel| &mut panel.content)
+        {
+            search.selected.clear();
+            search.selected.insert(hidden_one.clone());
+            search.selected.insert(hidden_two.clone());
+            search.rebuild();
+        }
+        let err = app.execute_action("rm", &context).unwrap_err();
+        assert!(err.contains("hidden by the current filter"), "{err}");
+        assert!(app.modal.is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn drag_move_builds_confirmed_operation_plan() {
+        let base = temp_base("drag-plan");
+        let source_dir = base.join("src");
+        let dest_dir = base.join("dst");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source = source_dir.join("payload.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&source_dir);
+        let source_panel = app.workspace.columns[0].panels[0].id;
+        let right = app.workspace.columns[1].id;
+        let dest_panel = app
+            .workspace
+            .add_directory_panel(Some(right), dest_dir.clone());
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+        let mut screen = Buffer::new(120, 34);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let layout = app.workspace.layout(120, 34, 0);
+        let dest_geom = layout.panel(dest_panel).unwrap();
+        let drop = test_mouse(
+            dest_geom.content.x + 2,
+            dest_geom.content.y + 2,
+            MouseKind::Up(MouseButton::Left),
+        );
+        app.file_drag = Some(FileDragState {
+            source_panel,
+            sources: vec![source.clone()],
+            hover_drop: None,
+            gesture: DragGesture::Left,
+        });
+        app.finish_file_drag(&layout, drop);
+        match app.modal.as_ref() {
+            Some(Modal::Confirm {
+                title,
+                message,
+                purpose: ConfirmPurpose::Operation { plan },
+                allow_skip,
+            }) => {
+                assert!(!allow_skip);
+                assert_eq!(plan.kind, OperationKind::Move);
+                assert_eq!(plan.confirmation, ConfirmationPolicy::Danger);
+                assert_eq!(plan.source_paths(), vec![source.clone()]);
+                assert_eq!(plan.target.as_deref(), Some(dest_dir.as_path()));
+                assert_eq!(plan.entries.len(), 1);
+                assert_eq!(plan.entries[0].source_len, 7);
+                assert!(!plan.entries[0].source_is_dir);
+                assert!(title.contains("Confirm move"), "{title}");
+                assert!(message.contains("1 dragged item(s)"), "{message}");
+                assert!(message.contains(&source.display().to_string()));
+            }
+            _ => panic!("expected drag move confirmation"),
+        }
+        assert!(source.exists());
+        assert!(!dest_dir.join("payload.txt").exists());
+        app.submit_confirm(&mut ctx, false);
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 1);
+        let rec = app
+            .tasks
+            .wait_for(tasks[0].id, std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(rec.status, TaskStatus::Done);
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(dest_dir.join("payload.txt")).unwrap(),
+            b"payload"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn colleft_and_colright_reorder_columns() {
         let mut app = EngawaApp::new();
         let first = app.workspace.columns[0].id;
@@ -11684,13 +12159,15 @@ mod tests {
             Some(Modal::Confirm {
                 title,
                 message,
-                purpose: ConfirmPurpose::ConfirmMove { sources, target },
+                purpose: ConfirmPurpose::Operation { plan },
                 allow_skip,
             }) => {
                 assert!(!allow_skip);
+                assert_eq!(plan.kind, OperationKind::Move);
+                let sources = plan.source_paths();
                 assert_eq!(sources.len(), 2);
                 assert!(sources.contains(&first) && sources.contains(&second));
-                assert_eq!(target, &dest_dir);
+                assert_eq!(plan.target.as_deref(), Some(dest_dir.as_path()));
                 assert!(title.contains("Confirm move of 2 item(s)"), "{title}");
                 assert!(
                     message.contains("2 selected item(s) in Directory"),
@@ -11775,10 +12252,11 @@ mod tests {
             Some(Modal::Confirm {
                 title,
                 message,
-                purpose: ConfirmPurpose::Delete { paths },
+                purpose: ConfirmPurpose::Operation { plan },
                 ..
             }) => {
-                assert_eq!(paths, vec![first.clone()]);
+                assert_eq!(plan.kind, OperationKind::Delete);
+                assert_eq!(plan.source_paths(), vec![first.clone()]);
                 assert!(title.contains("1 item(s)"), "{title}");
                 assert!(message.contains("1 cursor item in Search"), "{message}");
                 assert!(message.contains(&first.display().to_string()));
@@ -11801,10 +12279,11 @@ mod tests {
         match app.modal.take() {
             Some(Modal::Confirm {
                 message,
-                purpose: ConfirmPurpose::Delete { paths },
+                purpose: ConfirmPurpose::Operation { plan },
                 ..
             }) => {
-                assert_eq!(paths, vec![first.clone(), second.clone()]);
+                assert_eq!(plan.kind, OperationKind::Delete);
+                assert_eq!(plan.source_paths(), vec![first.clone(), second.clone()]);
                 assert!(
                     message.contains("2 selected item(s) in Search"),
                     "{message}"
@@ -13055,12 +13534,16 @@ mod tests {
 
         // Dangerous confirmations use the error-toned border/title/button.
         let mut app = EngawaApp::new();
+        let plan = FileOperationPlan::delete(
+            vec![PathBuf::from("item.txt")],
+            "1 selected item(s) in Directory".into(),
+            None,
+        )
+        .unwrap();
         app.modal = Some(Modal::Confirm {
             title: "Delete 1 item".into(),
             message: "Move 1 item to the Recycle Bin?".into(),
-            purpose: ConfirmPurpose::Delete {
-                paths: vec![PathBuf::from("item.txt")],
-            },
+            purpose: ConfirmPurpose::Operation { plan },
             allow_skip: false,
         });
         let mut screen = Buffer::new(80, 24);
