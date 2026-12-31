@@ -29,6 +29,7 @@ semantics.
 - [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex`, `Files` vs `Matches`, Enter/click editor jumps
 - [x] Shared lightweight `FileView` contract (`src/file_view.rs`) for Directory / Search / File Set
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locator (`Ctrl+P` / `locate`)
+- [x] Split the `app.rs` and `panels.rs` monoliths into focused submodules while preserving the public API and headless tests
 - [x] Interactive Compare panel (`cmp`): bounded background file/directory comparison, content/size/time modes, text diff and binary first-difference, differences-only, per-entry selective sync (`left`/`right`/`sync`), export differences to File Set, layout persistence
 
 ## Phase 1 — Core architecture (priority: highest)
@@ -56,9 +57,9 @@ semantics.
 
 ### 3. Split large modules (incremental)
 - [x] Extract cohesive, testable modules out of the `app.rs`/`panels.rs` monoliths: `FileView` contract (`src/file_view.rs`), operation journal (`src/operation_journal.rs`), operation plan model (`src/operation_plan.rs`), quick picker state/filtering/fuzzy matcher/scanner/geometry (`src/quick_pick.rs`)
-- [ ] Finish splitting `src/app.rs` into focused modules (event/input, dispatch, focus, workspace, mouse/drag, rendering/overlays, modals/prompts, operations, session)
-- [ ] Split `src/panels.rs` by panel family while preserving `LogicalBuffer` reuse (directory, search, fileset, editor, preview, repl, tasks, output, places, help)
-- [ ] Keep tests and public API stable; single crate until boundaries settle
+- [x] Finish splitting `src/app.rs` into focused modules under `src/app/` (event/input, dispatch, focus/navigation, scope, mouse/drag, rendering/overlays, prompts/completion, operations, IPC, quick picker, search, session, util, tests)
+- [x] Split `src/panels.rs` by panel family under `src/panels/` while preserving `LogicalBuffer` reuse (directory, places, editor, repl, tasks, output, preview, help, operation-plan, compare, properties, search, fileset, shared tests; root facade re-exports the public API)
+- [x] Keep tests and public API stable during module extraction; remain a single crate until boundaries settle
 - [ ] Keep/expand `HeadlessSession` rendered-frame regression tests to guard refactors and picker/plan flows
 
 ### 4. File operation reliability
@@ -167,13 +168,14 @@ reliability including safer conditional undo and persisted operation journal),
 Phase 2 Preview and richer Search, the lightweight `FileView` contract
 (`src/file_view.rs`), and the quick command selector / file locator
 (`more` / `locate`, `src/quick_pick.rs`). Astra's review has been re-read and
-integrated above. Extracted cohesive modules from `app.rs` (`file_view.rs`,
-`operation_journal.rs`, `operation_plan.rs`, `quick_pick.rs`) as the first
-incremental split step. Disk Usage was deliberately dropped for expected
-performance risk (ignore Astra's suggestion for that item). Operation Plan
-panel now supports bulk selection/actions and persisted drafts. Next: continue
-splitting `app.rs`/`panels.rs` with headless regression coverage, separate
-shared resource state from panel presentation, then the remaining
-shortcut/command-bar/theme polish backlog and Compare polish (Properties panel
-and the interactive Compare panel are implemented; Help shortcut hints and `|`
-command-bar separators are now done).
+integrated above. Extracted cohesive models (`file_view.rs`,
+`operation_journal.rs`, `operation_plan.rs`, `quick_pick.rs`, `compare.rs`)
+and split the `app.rs`/`panels.rs` monoliths into focused submodules under
+`src/app/` and `src/panels/` while keeping the public API and headless tests
+stable. Disk Usage was deliberately dropped for expected performance risk
+(ignore Astra's suggestion for that item). Operation Plan panel now supports
+bulk selection/actions and persisted drafts. Properties panel and the
+interactive Compare panel are implemented; Help shortcut hints and `|`
+command-bar separators are done. Next: separate shared resource state from
+panel presentation, then the remaining shortcut/command-bar/theme polish
+backlog and Compare polish.
