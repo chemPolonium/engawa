@@ -112,8 +112,13 @@ fn property_git_repository(path: &Path) -> Option<PathBuf> {
         path.parent()
     };
     while let Some(dir) = current {
-        if dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
+        let probe = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if probe.join(".git").exists() {
+            return Some(probe.to_path_buf());
         }
         current = dir.parent();
     }

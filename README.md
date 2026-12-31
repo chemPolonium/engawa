@@ -16,7 +16,7 @@ Engawa is also an Acme-inspired programmable file manager prototype written in R
 
 ![Engawa screenshot](demo/engawa-screenshot.png)
 
-[MP4 demo video](demo/engawa-demo.mp4) · [PNG screenshot](demo/engawa-screenshot.png)
+[MP4 demo video](demo/engawa-demo.mp4) · [PNG screenshot](demo/engawa-screenshot.png) · [中文使用指南](docs/usage.zh-CN.md)
 
 ## Running
 
@@ -383,6 +383,7 @@ The script also writes a clean high-resolution screenshot (without the synthetic
 | `src/keymap.rs` | Scoped configurable keymap, normalized key chords, default bindings, chord labels |
 | `src/headless.rs` | Headless control interface: `HeadlessContext` / `HeadlessSession`, event injection, RGBA frame rendering, input HUD overlay (pointer/drag line/key hints), and JSON state snapshots |
 | `src/bin/demo_video.rs` | Headless demo script: drives the real EngawaApp and writes an MP4 demo through `ffmpeg` |
+| `src/bin/guide_screens.rs` | Headless screenshot generator for the Chinese usage guide (`docs/usage.zh-CN.md`): drives the app in off-screen mode and writes PNGs via `ffmpeg` |
 | `build.rs` | Compiles `Engawa.ico` with `rc.exe` at build time and links it as the exe icon resource |
 
 ### Key Technical Choices
