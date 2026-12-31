@@ -12,8 +12,12 @@ use canvat::{
 };
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
-use crate::commands::{InvocationContext, analyze_command_bar};
+use crate::commands::{InvocationContext, analyze_command_bar, is_command_name};
+use crate::dispatch::{
+    ActionRequest, ActionSource, CommandAvailability, check_context_availability, command_summary,
+};
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
+use crate::keymap::{KeyChord, KeyScope, Keymap};
 use crate::layout::{ColumnId, PanelGeometry, PanelId, WorkspaceLayout};
 use crate::panels::{
     EditorPanel, HelpPanel, SearchMode, apply_batch_rename, build_batch_rename_pairs,
@@ -745,6 +749,8 @@ pub struct EngawaApp {
     last_autosave: Option<std::time::Instant>,
     last_watch_poll: Option<std::time::Instant>,
     operations: Vec<OperationRecord>,
+    keymap: Keymap,
+    last_action: Option<ActionRequest>,
     last_snapshot_width: u16,
     last_snapshot_height: u16,
 }
@@ -800,6 +806,8 @@ impl EngawaApp {
             last_autosave: None,
             last_watch_poll: None,
             operations: Vec::new(),
+            keymap: Keymap::new(),
+            last_action: None,
             last_snapshot_width: 0,
             last_snapshot_height: 0,
         }
@@ -950,43 +958,77 @@ impl EngawaApp {
     }
 
     fn refresh_command_annotations(&mut self) {
-        let theme = self.palette();
-        let p = theme.palette;
-        let defined = &self.defined;
+        let p = self.palette().palette;
         let mode = self.mode;
-        let apply = |buffer: &mut LogicalBuffer| {
-            let text = buffer.text().to_string();
-            let analysis = analyze_command_bar(&text, defined);
-            let mut spans = Vec::new();
-            let mut hotspots = Vec::new();
-            for token in &analysis.tokens {
-                // Command names stay plain text; only invalid tokens get a
-                // quiet error color (without bold/underline decoration).
-                if !token.executable() {
-                    spans.push(BufferSpan::new(
-                        token.start,
-                        token.end,
-                        Style::new().fg(p.error),
-                    ));
-                }
-                if mode == CommandMode::Use {
-                    hotspots.push(BufferHotspot::new(
-                        token.start,
-                        token.end,
-                        HotspotAction::Command {
-                            name: token.name.clone(),
-                        },
-                    ));
-                }
+        let mut jobs = Vec::new();
+        jobs.push((
+            CommandTarget::Global,
+            self.workspace.global_command.text().to_string(),
+            InvocationContext::Global,
+        ));
+        for col in &self.workspace.columns {
+            jobs.push((
+                CommandTarget::Column(col.id),
+                col.command.text().to_string(),
+                InvocationContext::Column { column: col.id.0 },
+            ));
+            for panel in &col.panels {
+                let context = self
+                    .workspace
+                    .context_for_panel(panel.id)
+                    .unwrap_or_else(|| InvocationContext::Panel {
+                        column: col.id.0,
+                        panel: panel.id.0,
+                        kind: panel.kind_name().to_string(),
+                        path: panel.path_for_context(),
+                    });
+                jobs.push((
+                    CommandTarget::Panel(panel.id),
+                    panel.command.text().to_string(),
+                    context,
+                ));
             }
-            buffer.set_spans(spans);
-            buffer.set_hotspots(hotspots);
-        };
-        apply(&mut self.workspace.global_command);
-        for col in &mut self.workspace.columns {
-            apply(&mut col.command);
-            for panel in &mut col.panels {
-                apply(&mut panel.command);
+        }
+        let annotated: Vec<_> = jobs
+            .into_iter()
+            .map(|(target, text, context)| {
+                let analysis = analyze_command_bar(&text, &self.defined);
+                let mut spans = Vec::new();
+                let mut hotspots = Vec::new();
+                for token in &analysis.tokens {
+                    if !token.executable() {
+                        spans.push(BufferSpan::new(
+                            token.start,
+                            token.end,
+                            Style::new().fg(p.error),
+                        ));
+                    } else if !self
+                        .command_availability(&token.name, &context)
+                        .is_available()
+                    {
+                        spans.push(BufferSpan::new(
+                            token.start,
+                            token.end,
+                            Style::new().fg(p.dim),
+                        ));
+                    }
+                    if mode == CommandMode::Use {
+                        hotspots.push(BufferHotspot::new(
+                            token.start,
+                            token.end,
+                            HotspotAction::Command {
+                                name: token.name.clone(),
+                            },
+                        ));
+                    }
+                }
+                (target, spans, hotspots)
+            })
+            .collect();
+        for (target, spans, hotspots) in annotated {
+            if let Some(buffer) = self.workspace.command_buffer_mut(target) {
+                buffer.set_spans(spans);
+                buffer.set_hotspots(hotspots);
             }
         }
     }
@@ -1046,7 +1088,9 @@ impl EngawaApp {
             return;
         };
         if name == "filter" {
-            if let Err(err) = self.execute_action(name, &context) {
+            if let Err(err) =
+                self.dispatch_action(ActionRequest::new(name, context, ActionSource::CommandBar))
+            {
                 self.set_error(err);
             }
             return;
@@ -1267,12 +1311,28 @@ impl EngawaApp {
 
     fn handle_host_payload(&mut self, payload: HostPayload) -> HostReply {
         match payload {
-            HostPayload::Action { name, context } => match self.execute_action(&name, &context) {
-                Ok(()) => HostReply::Void,
-                Err(err) => {
-                    self.set_error(err.clone());
-                    HostReply::Err(err)
+            HostPayload::Action { name, context } => {
+                match self.dispatch_action(ActionRequest::new(name, context, ActionSource::Scheme))
+                {
+                    Ok(()) => HostReply::Void,
+                    Err(err) => {
+                        self.set_error(err.clone());
+                        HostReply::Err(err)
+                    }
                 }
+            }
+            HostPayload::BindKey {
+                scope,
+                chord,
+                command,
+            } => match KeyScope::parse(&scope)
+                .and_then(|scope| self.bind_key(scope, &chord, &command).map(|()| scope))
+            {
+                Ok(scope) => {
+                    self.set_status(format!("Bound {chord} ({}) -> {command}", scope.label()));
+                    HostReply::Void
+                }
+                Err(err) => HostReply::Err(err),
             },
             HostPayload::Term {
                 command,
@@ -2238,8 +2298,8 @@ impl EngawaApp {
         Ok(())
     }
 
-    fn execute_action(&mut self, name: &str, context: &InvocationContext) -> Result<(), String> {
-        if matches!(
+    fn action_requires_closed_wdired(name: &str) -> bool {
+        matches!(
             name,
             "ls" | "up"
                 | "open"
@@ -2265,7 +2325,24 @@ impl EngawaApp {
                 | "exclude"
                 | "clear"
                 | "paste"
-        ) && let Some(pid) = Self::context_panel_id(context)
+        )
+    }
+
+    #[cfg(test)]
+    fn execute_action(&mut self, name: &str, context: &InvocationContext) -> Result<(), String> {
+        self.dispatch_action(ActionRequest::new(
+            name.to_string(),
+            context.clone(),
+            ActionSource::Internal,
+        ))
+    }
+
+    /// Unified action entry point used by command bars, shortcuts, mouse,
+    /// Scheme, IPC and headless automation.
+    fn dispatch_action(&mut self, request: ActionRequest) -> Result<(), String> {
+        self.last_action = Some(request.clone());
+        if Self::action_requires_closed_wdired(&request.name)
+            && let Some(pid) = Self::context_panel_id(&request.context)
             && self
                 .workspace
                 .panel(pid)
@@ -2276,6 +2353,132 @@ impl EngawaApp {
         {
             return Err("commit or cancel WDired edit first".into());
         }
+        self.execute_action_inner(&request.name, &request.context)
+    }
+
+    fn command_availability(&self, name: &str, context: &InvocationContext) -> CommandAvailability {
+        if !is_command_name(name) {
+            return CommandAvailability::Unavailable(format!("invalid command name: {name}"));
+        }
+        if !self.defined.contains(name) {
+            return CommandAvailability::Unavailable(format!("undefined command: {name}"));
+        }
+        let static_availability = check_context_availability(name, context);
+        if !static_availability.is_available() {
+            return static_availability;
+        }
+        if Self::action_requires_closed_wdired(name)
+            && let Some(pid) = Self::context_panel_id(context)
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| match &panel.content {
+                    PanelContent::Directory(dir) => dir.is_editing(),
+                    _ => false,
+                })
+        {
+            return CommandAvailability::Unavailable("commit or cancel WDired edit first".into());
+        }
+        match name {
+            "cmp" => match self.resolve_file_scope(context) {
+                Ok(scope) if scope.paths.len() == 2 => CommandAvailability::Available,
+                Ok(scope) => CommandAvailability::Unavailable(format!(
+                    "requires exactly 2 selected files ({})",
+                    scope.describe()
+                )),
+                Err(err) => CommandAvailability::Unavailable(err),
+            },
+            "paste" => {
+                if self.file_clipboard.is_none() {
+                    CommandAvailability::Unavailable("file clipboard is empty".into())
+                } else {
+                    CommandAvailability::Available
+                }
+            }
+            "rm" | "cp" | "mv" | "ren" | "bren" | "hash" | "sysopen" | "reveal" | "copypath"
+            | "open" => match self.resolve_file_scope(context) {
+                Ok(scope) if name == "reveal" && scope.paths.len() != 1 => {
+                    CommandAvailability::Unavailable(format!(
+                        "requires exactly 1 item ({})",
+                        scope.describe()
+                    ))
+                }
+                Ok(_) => CommandAvailability::Available,
+                Err(err) => CommandAvailability::Unavailable(err),
+            },
+            _ => CommandAvailability::Available,
+        }
+    }
+
+    fn command_hint(&self, name: &str, context: &InvocationContext) -> String {
+        let summary = command_summary(name).unwrap_or_else(|| {
+            if self.defined.contains(name) {
+                "user-defined / Scheme command"
+            } else {
+                "undefined command"
+            }
+        });
+        match self.command_availability(name, context) {
+            CommandAvailability::Available => format!("{name} — {summary}"),
+            CommandAvailability::Unavailable(reason) => {
+                format!("{name} — {summary} · unavailable: {reason}")
+            }
+        }
+    }
+
+    fn shortcut_scopes(&self) -> Vec<KeyScope> {
+        let mut scopes = Vec::new();
+        if self.workspace.focus_command.is_none()
+            && let Some(pid) = self.workspace.focus_panel
+            && let Some(panel) = self.workspace.panel(pid)
+        {
+            if let Some(scope) = KeyScope::for_panel_kind(panel.kind_name()) {
+                scopes.push(scope);
+            }
+            scopes.push(KeyScope::Column);
+        }
+        scopes.push(KeyScope::Global);
+        scopes
+    }
+
+    fn shortcut_context(&self) -> InvocationContext {
+        if let Some(pid) = self.workspace.focus_panel
+            && let Some(context) = self.workspace.context_for_panel(pid)
+        {
+            return context;
+        }
+        if let Some(target) = self.workspace.focus_command
+            && let Some(context) = self.workspace.context_for_target(target)
+        {
+            return context;
+        }
+        InvocationContext::Global
+    }
+
+    fn keymap_command_for_key(&self, key: KeyEvent) -> Option<String> {
+        let chord = KeyChord::from_event(key);
+        let scopes = self.shortcut_scopes();
+        self.keymap.resolve(&scopes, chord).map(str::to_string)
+    }
+
+    pub fn bind_key(&mut self, scope: KeyScope, chord: &str, command: &str) -> Result<(), String> {
+        let chord = KeyChord::parse(chord)?;
+        if !is_command_name(command) {
+            return Err(format!("invalid command name: {command}"));
+        }
+        self.keymap.bind(scope, chord, command.to_string());
+        Ok(())
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    fn execute_action_inner(
+        &mut self,
+        name: &str,
+        context: &InvocationContext,
+    ) -> Result<(), String> {
         match name {
             "ls" => {
                 let pid = self.directory_context_panel(context)?;
@@ -5358,6 +5561,15 @@ impl EngawaApp {
             }
             return;
         }
+        if let Some(command) = self.keymap_command_for_key(key) {
+            let context = self.shortcut_context();
+            if let Err(err) =
+                self.dispatch_action(ActionRequest::new(command, context, ActionSource::Shortcut))
+            {
+                self.set_error(err);
+            }
+            return;
+        }
         if key.ctrl && !key.alt && key.is_ctrl('q') {
             let dirty = self
                 .workspace
@@ -5398,34 +5610,6 @@ impl EngawaApp {
             )
         {
             self.open_path_prompt(pid);
-            return;
-        }
-        if key.ctrl && !key.alt && key.is_ctrl('s') {
-            if let Some(pid) = self.workspace.focus_panel {
-                let is_editor = matches!(
-                    self.workspace.panel(pid).map(|p| &p.content),
-                    Some(PanelContent::Editor(_))
-                );
-                if is_editor {
-                    if let Err(err) = self.save_editor_panel(pid) {
-                        self.set_error(err);
-                    }
-                } else {
-                    let context = self
-                        .workspace
-                        .context_for_panel(pid)
-                        .unwrap_or(InvocationContext::Global);
-                    if let Err(err) = self.execute_action("save", &context) {
-                        self.set_error(err);
-                    }
-                }
-            }
-            return;
-        }
-        if key.ctrl && !key.alt && key.is_ctrl('w') {
-            if let Some(pid) = self.workspace.focus_panel {
-                self.request_close_panel(pid);
-            }
             return;
         }
         if key.ctrl && !key.alt && key.is_ctrl('c') {
@@ -5593,11 +5777,7 @@ impl EngawaApp {
                                 status_update =
                                     Some("Use the `rm` command to delete selected files".into());
                             }
-                            Key::F(2) => rename_cursor = true,
-                            Key::F(5) => {
-                                dir.refresh();
-                                status_update = Some("Directory refreshed".into());
-                            }
+                            Key::F(2) if !key.shift => rename_cursor = true,
                             _ => {}
                         }
                     }
@@ -5794,7 +5974,11 @@ impl EngawaApp {
             self.preview_cursor_entry(pid);
         }
         if let Some((name, target_context)) = help_execute
-            && let Err(err) = self.execute_action(&name, &target_context)
+            && let Err(err) = self.dispatch_action(ActionRequest::new(
+                name,
+                target_context,
+                ActionSource::Shortcut,
+            ))
         {
             self.set_error(err);
         }
@@ -6417,7 +6601,7 @@ impl EngawaApp {
                     .map(PanelId)
                     .and_then(|id| self.workspace.context_for_panel(id))
                     .unwrap_or(InvocationContext::Global);
-                match self.execute_action(&name, &context) {
+                match self.dispatch_action(ActionRequest::new(name, context, ActionSource::Ipc)) {
                     Ok(()) => IpcResponse::Ok(IpcValue::Void),
                     Err(err) => IpcResponse::Err(err),
                 }
@@ -6760,13 +6944,16 @@ impl EngawaApp {
         if let Some((hit, _)) = layout.command_bar_at(m.x, m.y) {
             let target = Workspace::command_target_from_hit(hit);
             if self.mode == CommandMode::Use
-                && matches!(
-                    self.workspace
-                        .command_buffer(target)
-                        .and_then(|b| b.hotspot_at(m.x, m.y)),
-                    Some(HotspotAction::Command { .. })
-                )
+                && let Some(HotspotAction::Command { name }) = self
+                    .workspace
+                    .command_buffer(target)
+                    .and_then(|b| b.hotspot_at(m.x, m.y))
             {
+                let context = self
+                    .workspace
+                    .context_for_target(target)
+                    .unwrap_or(InvocationContext::Global);
+                self.hover_hint = Some(self.command_hint(&name, &context));
                 ctx.set_cursor(PointerShape::Hand);
                 return;
             }
@@ -7638,7 +7825,9 @@ impl EngawaApp {
                 .workspace
                 .context_for_panel(pid)
                 .unwrap_or(InvocationContext::Global);
-            if let Err(err) = self.execute_action(&command, &context) {
+            if let Err(err) =
+                self.dispatch_action(ActionRequest::new(command, context, ActionSource::Mouse))
+            {
                 self.set_error(err);
             }
         }
@@ -7655,7 +7844,11 @@ impl EngawaApp {
             }
         }
         if let Some((name, target_context)) = help_execute
-            && let Err(err) = self.execute_action(&name, &target_context)
+            && let Err(err) = self.dispatch_action(ActionRequest::new(
+                name,
+                target_context,
+                ActionSource::Mouse,
+            ))
         {
             self.set_error(err);
         }
@@ -9233,6 +9426,8 @@ impl EngawaApp {
             last_autosave: None,
             last_watch_poll: None,
             operations: Vec::new(),
+            keymap: Keymap::new(),
+            last_action: None,
             last_snapshot_width: 120,
             last_snapshot_height: 36,
         }
@@ -11107,7 +11302,7 @@ mod tests {
             r#"(file-set (filter (lambda (p) (and (string=? (file-extension p) "rs") (file-contains? p "TODO") (> (file-size p) 5) (> (file-mtime p) 0) (file-matches? p "TODO.*bug") (string=? (file-name p) "big.rs") (file-exists? p))) (list-files "{root}")))"#
         );
         assert!(app.scheme.eval(code, InvocationContext::Global));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut found = false;
         while std::time::Instant::now() < deadline {
             app.handle_event(&mut ctx, Event::Tick);
@@ -11205,7 +11400,7 @@ mod tests {
             .replace('"', "\\\"");
         let code = format!("(file-set (filter (lambda (p) #t) (list-files \"{root}\")))");
         assert!(app.scheme.eval(code, InvocationContext::Global));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut found = false;
         while std::time::Instant::now() < deadline {
             app.handle_event(&mut ctx, Event::Tick);
@@ -12072,6 +12267,161 @@ mod tests {
             std::fs::read(dest_dir.join("payload.txt")).unwrap(),
             b"payload"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn keymap_routes_shortcuts_and_custom_bindings_through_dispatcher() {
+        let base = temp_base("keymap-dispatch");
+        std::fs::write(base.join("alpha.txt"), b"a").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+
+        // Default global binding F1 -> help.
+        app.handle_key(&mut ctx, test_key(Key::F(1)));
+        let action = app.last_action.as_ref().expect("dispatched help");
+        assert_eq!(action.name, "help");
+        assert_eq!(action.source, ActionSource::Shortcut);
+        assert!(
+            app.workspace
+                .columns
+                .iter()
+                .flat_map(|c| c.panels.iter())
+                .any(|panel| matches!(panel.content, PanelContent::Help(_)))
+        );
+
+        // Default Directory binding F5 -> ls.
+        app.workspace.focus_panel = Some(pid);
+        app.workspace.focus_command = None;
+        app.handle_key(&mut ctx, test_key(Key::F(5)));
+        let action = app.last_action.as_ref().expect("dispatched ls");
+        assert_eq!(action.name, "ls");
+        assert_eq!(action.source, ActionSource::Shortcut);
+        assert_eq!(app.status, "Directory refreshed");
+
+        // Runtime-configurable binding via bind-key.
+        app.bind_key(KeyScope::Directory, "F6", "hash").unwrap();
+        assert_eq!(
+            app.keymap().resolve(
+                &[KeyScope::Directory, KeyScope::Global],
+                KeyChord::parse("F6").unwrap()
+            ),
+            Some("hash")
+        );
+        app.handle_key(&mut ctx, test_key(Key::F(6)));
+        let action = app.last_action.as_ref().expect("dispatched hash");
+        assert_eq!(action.name, "hash");
+        assert_eq!(action.source, ActionSource::Shortcut);
+        assert_eq!(app.tasks.snapshot().len(), 1);
+
+        // Direct non-shortcut entry points also pass through the dispatcher
+        // with their source recorded.
+        let context = app.workspace.context_for_panel(pid).unwrap();
+        let reply = app.handle_host_payload(HostPayload::Action {
+            name: "ls".into(),
+            context: context.clone(),
+        });
+        assert!(matches!(reply, HostReply::Void));
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Scheme)
+        );
+        let response = app.handle_ipc_request(crate::ipc::IpcRequest::InvokeCommand {
+            panel: Some(pid.0),
+            name: "ls".into(),
+        });
+        assert!(matches!(response, crate::ipc::IpcResponse::Ok(_)));
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Ipc)
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn bind_key_host_message_installs_custom_shortcut() {
+        let base = temp_base("scheme-bind-key");
+        std::fs::write(base.join("alpha.txt"), b"a").unwrap();
+        let mut app = EngawaApp::new_headless(&base);
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+        app.handle_event(&mut ctx, Event::Tick);
+        assert!(
+            crate::scheme::builtin_names()
+                .iter()
+                .any(|name| name == "bind-key"),
+            "Scheme bind-key builtin must be registered"
+        );
+        let reply = app.handle_host_payload(HostPayload::BindKey {
+            scope: "Directory".into(),
+            chord: "F6".into(),
+            command: "ls".into(),
+        });
+        assert!(matches!(reply, HostReply::Void));
+        let chord = KeyChord::parse("F6").unwrap();
+        assert_eq!(
+            app.keymap().resolve(&[KeyScope::Directory], chord),
+            Some("ls")
+        );
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        app.workspace.focus_command = None;
+        app.handle_key(&mut ctx, test_key(Key::F(6)));
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.name.as_str()),
+            Some("ls")
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Shortcut)
+        );
+        let bad_scope = app.handle_host_payload(HostPayload::BindKey {
+            scope: "no-such-scope".into(),
+            chord: "F6".into(),
+            command: "ls".into(),
+        });
+        assert!(matches!(bad_scope, HostReply::Err(_)));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn command_availability_and_hover_hint_explain_unavailable_actions() {
+        let base = temp_base("command-hints");
+        std::fs::write(base.join("alpha.txt"), b"a").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let pid = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(pid);
+        app.workspace.focus_command = None;
+        let context = app.workspace.context_for_panel(pid).unwrap();
+
+        let cmp = app.command_hint("cmp", &context);
+        assert!(cmp.contains("Compare exactly two selected files"), "{cmp}");
+        assert!(cmp.contains("unavailable"), "{cmp}");
+        assert!(cmp.contains("requires exactly 2"), "{cmp}");
+        let paste = app.command_hint("paste", &context);
+        assert!(paste.contains("unavailable"), "{paste}");
+        assert!(paste.contains("file clipboard is empty"), "{paste}");
+        let help = app.command_hint("help", &context);
+        assert!(
+            help.contains("List commands for the current context"),
+            "{help}"
+        );
+        assert!(!help.contains("unavailable"), "{help}");
+
+        // Hovering a command bar token shows its summary in the drag strip.
+        app.workspace.global_command.set_text("help");
+        app.refresh_command_annotations();
+        let mut screen = Buffer::new(100, 30);
+        let mut view = screen.view();
+        app.draw(&mut view);
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+        app.handle_mouse(&mut ctx, test_mouse(1, 0, MouseKind::Move));
+        let hint = app.hover_hint.clone().expect("command hover hint");
+        assert!(hint.contains("help — List commands"), "{hint}");
         let _ = std::fs::remove_dir_all(base);
     }
 

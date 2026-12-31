@@ -43,6 +43,8 @@ cargo run --release
   - Pressing `Enter` in edit mode also finishes editing and switches back to use mode.
   - Invocations always carry an explicit execution context (global / column / panel / REPL); Scheme can query it with `(context)`, producing strings such as `panel:<column>:<panel>:<kind>:<path>`.
 - **Command presets and `help` discovery**: command bars are user-editable shortcut sets, not exhaustive feature lists. Defaults are intentionally minimal (see [Default Command Bars](#default-command-bars)); every built-in and user-defined Scheme procedure stays callable through edit-mode fuzzy completion, and the `help` command opens a searchable `Commands / <context>` character-buffer panel. Type to filter commands; `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter` or double-click runs the selected command in the context Help was opened from; clicking selects a row. Built-in command metadata (`src/commands.rs`) records summary, applicable contexts, whether a selection is needed, destructiveness, and async status, which Help displays as `[selection]`, `[destructive]`, and `[async]` tags. User-defined `(define ...)` procedures appear automatically as `user-defined Scheme command`. Help has its own default bar `filter clear close`; direct typing filters immediately and `Esc` clears the filter.
+- **Unified command dispatch and availability hints**: command bars, shortcuts, mouse hotspots, Scheme, IPC, and headless automation all dispatch through one action pipeline carrying an explicit action source and invocation context; common preconditions such as the WDired edit guard are checked once. In Use mode, commands that are unavailable in the current context or scope are dimmed, and hovering a command shows its metadata summary plus an unavailable reason in the top strip (for example `cmp — ... · unavailable: requires exactly 2 selected files (...)` or `paste — ... · unavailable: file clipboard is empty`).
+- **Configurable keymap**: default command-style shortcuts are resolved through a scoped keymap (focused panel scope, then column, then global) before falling back to the remaining key handling; Terminal panels still receive keys first. Defaults include global `Ctrl+S` save, `Ctrl+W` close, `F1` / `Ctrl+Shift+P` help; Directory `F5` refresh, `Ctrl+F` find, `Ctrl+Shift+F` grep, `Shift+F2` WDired, `Ctrl+G` collect; Search/File Set `Ctrl+G` collect. Scheme can bind keys from `~/.engawa/init.scm` or the REPL, e.g. `(bind-key "Directory" "F6" "hash")` or `(bind-key "Global" "C-S-p" "help")`. Supported chord syntax includes `Ctrl`/`C`, `Alt`/`A`, `Shift`/`S`, function keys `F1`–`F24`, arrows, `Home`/`End`/`PageUp`/`PageDown`, `Space`, and single characters.
 - **Automatic text wrapping**: column menus, panel titles/command bars, directory paths and file lists, the editor, REPL input/output, task, search, and output panels all wrap to the available width. When REPL input wraps, the input area grows upward automatically.
 - **Directory view**: directory panels default to a detail-free multi-column mode similar to Linux `ls`, displaying only file names. Each column width is computed from the longest name in that column, and the layout tries the maximum number of columns that fit, so one long name only widens its own column. Ordering is row-major (keeping the Anvil style: Up/Down move by whole rows, Left/Right move by cells). Use the `view` command to switch between the multi-column mode and a detailed list with type/size/modification time. Dotfiles starting with `.` are shown by default; `hidden` toggles them. `sort` cycles name, natural (numeric-aware), extension, size, and modification time; `dirfirst` toggles directories-first ordering. View mode, sort order, directories-first, and the dotfile toggle persist with the layout. Directory contents are read on a background thread and show `(loading...)` while loading, so the UI is not blocked; large initial loads stream in chunks of 512 entries while the panel renders only the visible viewport. Hover highlighting, Shift range selection, quick type-ahead locate (prefix first, then substring fallback), and Enter/double-click opening are all supported in multi-column mode.
 - **Navigation history and location memory**: each directory panel independently maintains back/forward history (`Alt+Left` / `Alt+Right`) with per-entry selection, cursor, and scroll state. Returning to a directory via Back, Forward, `up`/`Backspace`, breadcrumbs, or the path prompt restores the remembered selection and scroll position; returning to a parent remembers the child you came from when no earlier parent state exists. Refreshing, sorting, filtering and automatic filesystem updates preserve the cursor and selected entries by path whenever files still exist.
@@ -100,6 +102,7 @@ cargo run --release
 
 | Key | Action |
 | --- | --- |
+| `F1` / `Ctrl+Shift+P` | Open contextual Help (keymap global binding; can be rebound) |
 | `Ctrl+E` | Toggle command-bar edit/use mode |
 | `Ctrl+Space` (command-bar edit mode) | Open command fuzzy completion; `Tab`/`Enter` accepts, `Esc` closes |
 | `Enter` (command-bar edit mode) | Switch back to use mode |
@@ -128,7 +131,8 @@ cargo run --release
 | Directory panel typed characters | Quick locate file/folder by prefix, then substring match |
 | Path prompt `Tab` | Complete file/directory paths (common prefix, ambiguous matches listed) |
 | Directory panel `Ctrl+L` / click blank path row | Edit and jump to the entered path |
-| Directory panel `F2` / `F5` / `/` | Inline rename / refresh / filter |
+| Directory panel `F2` / `Shift+F2` / `F5` / `/` | Inline rename / WDired / refresh / filter |
+| Directory panel `Ctrl+F` / `Ctrl+Shift+F` / `Ctrl+G` | Find names / grep contents / collect into File Set |
 | `Tab` / `Shift+Tab` | Cycle panel focus (left to the shell in terminals) |
 | REPL `Enter` | Submit evaluation |
 | REPL `Up`/`Down` | Input history (moves selection when completion is open) |
@@ -250,6 +254,7 @@ Built-ins with arguments:
 (list-files "C:/work")         ; recursively list files under a directory, sorted by path
 (file-set '("a.txt" "sub/b.txt")) ; open a new File Set panel with these paths; returns panel id
 (file-set-add '("c.txt"))      ; add paths to the current File Set panel; returns number added
+(bind-key "Directory" "F6" "hash") ; bind a scoped shortcut to a command (scope + normalized chord)
 (selected-paths)               ; return explicit selection, or the cursor item, in a Directory / File Set / Search
 (selected-path)                ; return the first selected path
 (file-size "a.txt")            ; file size in bytes (integer)
@@ -332,6 +337,8 @@ The script also writes a clean high-resolution screenshot (without the synthetic
 | `src/terminal.rs` | Windows ConPTY PTY backend, VT/ANSI terminal emulator, keyboard/paste/mouse input encoding, terminal panel |
 | `src/scheme.rs` | Steel Scheme worker thread, host request bridge, built-in registration, interruption, defined-procedure enumeration |
 | `src/app.rs` | Canvat `App`: event routing, command bar edit/use state, prompts and confirmation modals, drag previews, file clipboard and drop handling, IME, layout persistence, IPC, drawing, modals; `AppContext` abstracts both the real window and headless modes |
+| `src/dispatch.rs` | Unified action request/source vocabulary and static context-availability checks |
+| `src/keymap.rs` | Scoped configurable keymap, normalized key chords, default bindings, chord labels |
 | `src/headless.rs` | Headless control interface: `HeadlessContext` / `HeadlessSession`, event injection, RGBA frame rendering, input HUD overlay (pointer/drag line/key hints), and JSON state snapshots |
 | `src/bin/demo_video.rs` | Headless demo script: drives the real EngawaApp and writes an MP4 demo through `ffmpeg` |
 | `build.rs` | Compiles `Engawa.ico` with `rc.exe` at build time and links it as the exe icon resource |

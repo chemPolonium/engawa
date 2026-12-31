@@ -4,9 +4,11 @@
 pub mod app;
 pub mod buffer;
 pub mod commands;
+pub mod dispatch;
 pub mod fs_ops;
 pub mod headless;
 pub mod ipc;
+pub mod keymap;
 pub mod layout;
 pub mod panels;
 pub mod pattern;

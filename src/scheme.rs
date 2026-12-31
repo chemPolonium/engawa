@@ -54,6 +54,11 @@ pub enum HostPayload {
         name: String,
         context: InvocationContext,
     },
+    BindKey {
+        scope: String,
+        chord: String,
+        command: String,
+    },
     Term {
         command: String,
         title: Option<String>,
@@ -678,6 +683,23 @@ fn register_builtins(
     }
     {
         let bridge = Arc::clone(&bridge);
+        engine.register_fn(
+            "bind-key",
+            move |scope: String, chord: String, command: String| -> Result<String, String> {
+                match bridge.request(HostPayload::BindKey {
+                    scope,
+                    chord,
+                    command,
+                })? {
+                    HostReply::Void => Ok(String::new()),
+                    HostReply::Err(err) => Err(err),
+                    other => Err(format!("unexpected host reply: {other:?}")),
+                }
+            },
+        );
+    }
+    {
+        let bridge = Arc::clone(&bridge);
         engine.register_fn("selected-paths", move || -> Result<Vec<String>, String> {
             let context = bridge.current_context();
             match bridge.request(HostPayload::SelectedPaths { context })? {
@@ -992,6 +1014,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "file-matches?",
     "task-cancel",
     "task-status",
+    "bind-key",
     "selected-paths",
     "selected-path",
     "display",

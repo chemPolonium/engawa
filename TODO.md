@@ -1,0 +1,114 @@
+# Engawa TODO / Roadmap
+
+Roadmap based on the current codebase (post `d9d84c1`) and the Astra review:
+Engawa should become a programmable, Acme-inspired file manager whose core
+unit is a **collection of files from any source**, operated on through one
+shared command/dispatch/operation pipeline.
+
+## Done
+
+- [x] Acme-style columns, panels, command bars, drag/resize/swap chords, scrollbars, terminal emulation
+- [x] Directory browsing: history/location memory, sorting, filtering, Places, path completion, type-ahead, inline rename, preview
+- [x] Unified file scope across Directory / File Set / Search: explicit selection → cursor item; never implicit whole set / all results
+- [x] Explicit whole File Set operations report scope and count (`export`, `clear`, set algebra)
+- [x] Unified `FileOperationPlan` for `cp`/`mv`/`rm`, drag move/copy/link, and paste; dangerous confirmations list scope/count/objects/target
+- [x] Hidden selected search results are ignored and reported; hidden-only selections are refused
+- [x] File Sets: add/remove, union/intersect/exclude, persistence, search/directory conversion, Scheme file predicates
+- [x] `HeadlessSession` / headless context for automation and rendered-frame tests
+- [x] Contextual Help, command metadata, hover hints for drag squares/window strip, narrow layout wrapping
+- [x] Basic IPC request/response boundary and shared Steel Scheme runtime
+
+## Phase 1 — Core architecture (priority: highest)
+
+### 1. Unified command dispatch + keymap foundation
+- [x] Central command dispatcher carrying `ActionSource` (`CommandBar`, `Shortcut`, `Mouse`, `Scheme`, `Ipc`, `Headless`, `Internal`)
+- [x] Central preconditions (e.g. WDired edit guard) and consistent error reporting
+- [x] Command availability query for current context/scope (`CommandAvailability`)
+- [x] Command hover description + unavailable reason in command bars; unavailable commands dimmed in Use mode
+- [x] Configurable `Keymap`: scopes, normalized chords, default bindings, `bind-key` Scheme entry
+- [x] Route command-style shortcuts through the keymap (global + panel scopes)
+- [ ] Show/update shortcut hints from keymap or Help
+
+### 2. Resource / Buffer / Panel boundaries
+- [ ] Define a lightweight `FileView` contract shared by Directory / Search / File Set (paths, cursor, selection, filter, refresh, open)
+- [ ] Separate resource state from panel presentation where practical (shared directory views, multiple views on one directory)
+- [ ] Keep panel-specific behavior/state local; avoid a heavy inheritance hierarchy
+
+### 3. Split large modules (incremental)
+- [ ] Split `src/app.rs` into focused modules (dispatch, input/keymap, mouse/drag, rendering, modals/prompts, operations)
+- [ ] Split `src/panels.rs` by panel family while preserving `LogicalBuffer` reuse
+- [ ] Keep tests and public API stable; single crate until boundaries settle
+
+### 4. File operation reliability
+- [ ] Check free disk space before copy/move when estimate is available
+- [ ] Cross-volume move failure preserves source (copy-then-delete only after verified copy)
+- [ ] Detect same source/destination and copying a directory into its own descendant
+- [ ] Handle symlinks/junctions explicitly (do not follow unexpectedly)
+- [ ] Detailed partial-failure results per file in Tasks / Operation Plan
+- [ ] Batch conflict handling UI (apply overwrite/skip to all)
+- [ ] External-modification consistency (filesystem change events / refresh)
+- [ ] Optional post-copy verification; safer conditional undo for move/copy
+- [ ] Operation Plan panel for complex plans (review/edit/skip before apply)
+
+### 5. Mouse & interaction consistency
+- [ ] Decide/preset left-drag semantics (current left=move vs copy-first preset), configurable via Scheme
+- [ ] Panel border vs drag-square responsibility: square reorders/swaps/balances, separators resize
+- [ ] Panel square extra actions: double-click maximize/restore, middle-click collapse/expand
+- [ ] Consistent drag target drops: Terminal/Editor/REPL/command names accept paths where safe
+
+## Phase 2 — Everyday file manager
+
+- [ ] Persistent **Preview** panel: Follow / Pin / Manual modes; does not steal focus
+  - [ ] Text, image metadata, directory summary, zip listing, hex dump, JSON/CSV formatting
+- [ ] If follow preview: update as cursor/selection changes; no focus theft
+- [ ] Richer Search results: line/column, snippet/context, highlighting, regex, case options, `Files` vs `Matches` views
+- [ ] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locate (`Ctrl+P`)
+- [ ] Properties panel (path, size, timestamps, permissions, links, hash) and Disk Usage panel
+- [ ] Archive browsing (ZIP initially, optional 7-Zip integration)
+- [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard; cross-app drag/drop
+- [ ] Operation log/undo improvements, task retry/details/ETA/speed
+
+## Phase 3 — Unique File Set capabilities
+
+- [ ] Named File Sets (`+Release`, `+BuildArtifacts`, ...)
+- [ ] Dynamic Query panel (ext:/size:/modified:/name:/content:) with freeze-to-File-Set
+- [ ] Shelf panel (special File Set staging area)
+- [ ] Set operations: `dedup`, `unique`, `missing`, `resolve`, `group`, `stats`, `parents`, `flatten`, `pipe`
+- [ ] File and directory Compare panel with selective sync
+- [ ] Scheme Hooks (`directory-opened`, `selection-changed`, `task-finished`, `file-saved`)
+- [ ] Contextual command bars / append-only contextual commands
+- [ ] Advanced batch rename workflows
+- [ ] Named workspace layouts and persistence presets
+
+## Phase 4 — Open extension surface
+
+- [ ] `engawactl` CLI for running Engawa
+- [ ] Pipe support (`files`, `output`) with NUL/JSON-safe interfaces
+- [ ] Stable IPC protocol + external program panel creation
+- [ ] Scheme declarative custom panels (Text/Selectable List/Table/Tree/File Set/Progress)
+- [ ] Terminal shell integration: `send`, `cwd`, `follow`, `cd`
+- [ ] Git integration (changed files → File Set, diff, history)
+- [ ] External previewers / versioned extension API
+
+## Phase 5 — Wider resources
+
+- [ ] Archive provider (zip, etc.) as directory-like resources
+- [ ] SFTP / network filesystems
+- [ ] Virtual directories / Git revisions
+- [ ] Other custom Resource providers
+
+## Explicitly deferred (for now)
+
+- Full LSP / debugger / full Markdown renderer / embedded web browser
+- Complex recursive window manager / full Vim modal emulation
+- Full Git GUI client / plugin marketplace / multiple scripting languages
+- Built-in AI chat UI (prefer IPC + external agents)
+- Large numbers of new default menu items
+
+## Current focus
+
+Phase 1 slice 1 is implemented: unified command dispatch with action sources,
+availability/hover hints, unavailable-command dimming, and configurable keymap
+with Scheme `bind-key`. Next: Phase 1 slice 2 — **file operation reliability**
+(disk-space checks, cross-volume move safety, same-source/descendant guards,
+symlink/junction handling, partial-failure details, operation plan review).
