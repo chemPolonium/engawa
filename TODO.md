@@ -93,8 +93,8 @@ semantics.
 - [ ] Search polish: surrounding context lines, consistent `.gitignore` handling/toggle (including built-in fallback), file-type/include/exclude glob and path filters
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`): fuzzy filtering, metadata summaries, keymap shortcuts, context availability reasons, dispatcher `Picker` source
 - [x] Quick file locate (`Ctrl+P` / `locate`): background bounded root scan, relative-path fuzzy filtering, open file/navigate directory, mouse/keyboard modal controls
-- [ ] Properties panel: full path, size, created/modified time, permissions, link target, encoding, hash, Git state, directory usage, multi-file summary
-- [ ] Disk Usage panel: tree with proportional usage bars, drill-down, refresh, size sort, collect large files
+- [ ] Properties panel: full path, size, created/modified time, permissions, link target, encoding, hash, Git state, multi-file summary (no recursive directory-size scan)
+- ~~Disk Usage panel: tree with proportional usage bars, drill-down, refresh, size sort, collect large files~~ — **Decision: skip / do not implement.** Expected performance risk from recursive directory scans on large, cold, or network volumes and from repeated cache invalidation/refresh outweighs its value here. This consciously **ignores Astra's recommendation** for this item; it is fine to leave that suggestion unimplemented.
 - [ ] Archive browsing: ZIP initially (browse/preview/extract/add/delete/create), optional 7-Zip integration
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
 - [x] Persisted operation journal and safe conditional undo for rename and non-overwriting copy/move tasks
@@ -153,6 +153,7 @@ semantics.
 - Built-in AI chat UI (prefer IPC + external agents)
 - Large numbers of new default menu items
 - Cargo workspace split into multiple crates until module boundaries settle
+- Disk Usage panel: intentionally dropped due to expected recursive-scan performance risk; Astra's recommendation may be ignored for this item
 
 ## Current focus
 
@@ -163,7 +164,9 @@ Phase 2 Preview and richer Search, the lightweight `FileView` contract
 (`more` / `locate`, `src/quick_pick.rs`). Astra's review has been re-read and
 integrated above. Extracted cohesive modules from `app.rs` (`file_view.rs`,
 `operation_journal.rs`, `operation_plan.rs`, `quick_pick.rs`) as the first
-incremental split step. Next: continue splitting `app.rs`/`panels.rs` with
-headless regression coverage, separate shared resource state from panel
-presentation, and build the Operation Plan panel, then Properties / Disk Usage
-/ Compare panels and the shortcut/command-bar/theme polish backlog.
+incremental split step. Disk Usage was deliberately dropped for expected
+performance risk (ignore Astra's suggestion for that item). Next: continue
+splitting `app.rs`/`panels.rs` with headless regression coverage, separate
+shared resource state from panel presentation, and build the Operation Plan
+panel, then Properties / Compare panels and the shortcut/command-bar/theme
+polish backlog.
