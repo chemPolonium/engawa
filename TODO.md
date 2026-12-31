@@ -1,9 +1,14 @@
 # Engawa TODO / Roadmap
 
-Roadmap based on the current codebase (post `d9d84c1`) and the Astra review:
-Engawa should become a programmable, Acme-inspired file manager whose core
-unit is a **collection of files from any source**, operated on through one
-shared command/dispatch/operation pipeline.
+Roadmap based on the current codebase (after `401f4eb`) and the Astra review
+(`astra.mhtml`): Engawa should become a programmable, Acme-inspired file manager
+whose core unit is a **collection of files from any source**, operated on
+through one shared command/dispatch/operation pipeline.
+
+Product shape: directories, search results, File Sets, Queries, Git and
+external tools all produce files; files are selected, previewed, compared,
+renamed, copied, moved and passed to external programs through the same
+semantics.
 
 ## Done
 
@@ -17,28 +22,41 @@ shared command/dispatch/operation pipeline.
 - [x] `HeadlessSession` / headless context for automation and rendered-frame tests
 - [x] Contextual Help, command metadata, hover hints for drag squares/window strip, narrow layout wrapping
 - [x] Basic IPC request/response boundary and shared Steel Scheme runtime
+- [x] Unified command dispatcher with `ActionSource` and availability/hover hints
+- [x] Configurable scoped keymap with normalized chords and Scheme `bind-key`
+- [x] Persistent Preview panel (Follow / Pin / Manual) with text, directory summary, binary hex, JSON, CSV/TSV, image metadata and ZIP central-directory previews
+- [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex`, `Files` vs `Matches`, Enter/click editor jumps
+- [x] Shared lightweight `FileView` contract (`src/file_view.rs`) for Directory / Search / File Set
+- [x] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locator (`Ctrl+P` / `locate`)
 
 ## Phase 1 — Core architecture (priority: highest)
 
 ### 1. Unified command dispatch + keymap foundation
-- [x] Central command dispatcher carrying `ActionSource` (`CommandBar`, `Shortcut`, `Mouse`, `Scheme`, `Ipc`, `Headless`, `Internal`)
+- [x] Central command dispatcher carrying `ActionSource` (`CommandBar`, `Shortcut`, `Mouse`, `Scheme`, `Ipc`, `Headless`, `Picker`, `Internal`)
 - [x] Central preconditions (e.g. WDired edit guard) and consistent error reporting
 - [x] Command availability query for current context/scope (`CommandAvailability`)
 - [x] Command hover description + unavailable reason in command bars; unavailable commands dimmed in Use mode
+- [x] Quick command selector shows keymap shortcuts and refuses unavailable commands with reasons
 - [x] Configurable `Keymap`: scopes, normalized chords, default bindings, `bind-key` Scheme entry
 - [x] Route command-style shortcuts through the keymap (global + panel scopes)
-- [ ] Show/update shortcut hints from keymap or Help
+- [ ] Show keymap shortcut hints in Help panel and dynamic/status hints (quick picker already shows them)
+- [ ] Expand default shortcut parity toward Astra layout: `Ctrl+N` / `Ctrl+Shift+N` new panel/column, `Ctrl+Tab` recent panel, `Alt+1..9` columns, `Alt+Up/Down` panel switching, `Alt+Shift+arrows` move panel/column, `Ctrl+Enter` / `Ctrl+Shift+Enter` open in new panel/column, `Ctrl+M` maximize/restore, `Ctrl+Shift+=` balance, `Insert` toggle+next, `Ctrl+I` invert, `Ctrl+Shift+C` copypath, `F4` external editor, `F7` mkdir, `Delete` recycle, `Ctrl+D` favorite, `Ctrl+Shift+T` reopen closed panel, `F11` fullscreen
+- [ ] Keep four directory intents distinct and documented: typed characters locate, `/` filter, `Ctrl+F` recursive name search, `Ctrl+Shift+F` content search
+- [ ] Accept symbol-style `bind-key` scopes/chords/aliases and document defaults/key conflicts (Terminal still receives keys first)
 
 ### 2. Resource / Buffer / Panel boundaries
 - [x] Define a lightweight `FileView` contract shared by Directory / Search / File Set (visible paths, cursor, unified selection, optional filter, refresh, open target)
 - [x] Route app busy/selection/scope/activation, preview follow/sync, and refresh through `FileView` (`src/file_view.rs`) while keeping panel-specific behavior local
-- [ ] Separate resource state from panel presentation where practical (shared directory views, multiple views on one directory)
+- [ ] Separate resource state from panel presentation: shared Directory resource/Buffer with multiple views (per-panel sort/filter/cursor/scroll, shared loading/refresh)
+- [ ] Allow multiple Editor views on one file/buffer and preserve structured path objects (spaces, newlines, non-UTF-8 and Windows special paths; do not force everything through plain text)
 - [ ] Keep panel-specific behavior/state local; avoid a heavy inheritance hierarchy
+- [ ] Panel lifecycle consistency: maximize/restore, collapse/expand, closed-panel reopen stack and recent-panel switching
 
 ### 3. Split large modules (incremental)
-- [ ] Split `src/app.rs` into focused modules (dispatch, input/keymap, mouse/drag, rendering, modals/prompts, operations)
-- [ ] Split `src/panels.rs` by panel family while preserving `LogicalBuffer` reuse
+- [ ] Split `src/app.rs` into focused modules (event/input, dispatch, focus, workspace, mouse/drag, rendering/overlays, modals/prompts, operations, session)
+- [ ] Split `src/panels.rs` by panel family while preserving `LogicalBuffer` reuse (directory, search, fileset, editor, preview, repl, tasks, output, places, help)
 - [ ] Keep tests and public API stable; single crate until boundaries settle
+- [ ] Keep/expand `HeadlessSession` rendered-frame regression tests to guard refactors and picker/plan flows
 
 ### 4. File operation reliability
 - [x] Check free disk space before copy/move when estimate is available (`GetDiskFreeSpaceExW` on Windows)
@@ -49,52 +67,73 @@ shared command/dispatch/operation pipeline.
 - [x] Batch conflict handling UI (`O` = overwrite all, `K` = skip all remaining conflicts)
 - [x] External-modification consistency: directory entry metadata signature polling (files up to 1024 entries) + File Set existence polling + refresh after task completion
 - [x] Post-copy verification (written byte length, recursive destination tree/link verification)
-- [ ] Safer conditional undo for move/copy (refuse if target changed)
-- [ ] Operation Plan panel for complex plans (review/edit/skip before apply)
-- [ ] Task retry / details / remaining-time / speed / disk-aware scheduling
+- [ ] Safer conditional undo for move/copy: refuse if destination/content changed; keep a recoverable operation journal with persisted undo metadata
+- [ ] Operation Plan panel (★★★★★) for complex plans: review target paths, exclude entries, resolve conflicts, edit targets, show expected space and irreversible steps; commands `apply skip overwrite rename cancel`
+- [ ] Task improvements: retry / retry failed files only, task details and per-task logs, remaining time, live speed, completed file count, open source/destination directory, reorder queue, priorities, bandwidth limit, resumable large-file copy, disk/resource-aware concurrency scheduling
 
 ### 5. Mouse & interaction consistency
-- [ ] Decide/preset left-drag semantics (current left=move vs copy-first preset), configurable via Scheme
-- [ ] Panel border vs drag-square responsibility: square reorders/swaps/balances, separators resize
-- [ ] Panel square extra actions: double-click maximize/restore, middle-click collapse/expand
-- [ ] Consistent drag target drops: Terminal/Editor/REPL/command names accept paths where safe
+- [ ] Decide/preset left-drag semantics (`move` current vs `copy`-first safer default), configurable via Scheme; keep left-click select, double-click open, Ctrl/Shift selection, middle-click open in new panel
+- [ ] Panel border vs drag-square responsibility: square reorders/swaps/balances, separators resize; expand separator hit zones
+- [ ] Panel square extra actions: double-click maximize/restore, middle-click collapse/expand, hover hints
+- [ ] Consistent drag target drops: directory content/name/breadcrumb, File Set, blank column, panel title, Terminal, Editor, Preview, Archive, REPL Scheme path objects, and **command names as command arguments** (`hash`, `cmp`, etc.)
+- [ ] Drag blank-area box selection and right-click context command menu (files/background)
+- [ ] Mouse side-button/back-forward support where available
 
 ## Phase 2 — Everyday file manager
 
 - [x] Persistent **Preview** panel: Follow / Pin / Manual modes; does not steal focus (`preview`, `pin`, `follow`, `F3`)
   - [x] Text files, directory overview, binary hex dump, symlink/missing metadata
   - [x] JSON pretty-printing, CSV/TSV aligned tables, PNG/GIF/BMP/JPEG/WebP metadata, ZIP central-directory listing
-  - [ ] PDF/executable summary, archive content extraction/decompression, richer image/CSV rendering
+  - [ ] Simple Markdown formatting, text syntax highlighting, PDF first-page/text summary, executable metadata/version summary
+  - [ ] Archive content extraction/decompression and richer image/CSV rendering
 - [x] Follow preview updates as the source Directory/File Set/Search cursor changes; no focus theft
 - [x] Preview content/mode/source persists with layout; dropping/opening a file on Preview switches to Manual
 - [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex` options, `Files` vs `Matches` views (`view`), and Enter/click jumps to the editor at line/column
+- [ ] Search polish: surrounding context lines, consistent `.gitignore` handling/toggle (including built-in fallback), file-type/include/exclude glob and path filters
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`): fuzzy filtering, metadata summaries, keymap shortcuts, context availability reasons, dispatcher `Picker` source
 - [x] Quick file locate (`Ctrl+P` / `locate`): background bounded root scan, relative-path fuzzy filtering, open file/navigate directory, mouse/keyboard modal controls
-- [ ] Properties panel (path, size, timestamps, permissions, links, hash) and Disk Usage panel
-- [ ] Archive browsing (ZIP initially, optional 7-Zip integration)
-- [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard; cross-app drag/drop
-- [ ] Operation log/undo improvements, task retry/details/ETA/speed
+- [ ] Properties panel: full path, size, created/modified time, permissions, link target, encoding, hash, Git state, directory usage, multi-file summary
+- [ ] Disk Usage panel: tree with proportional usage bars, drill-down, refresh, size sort, collect large files
+- [ ] Archive browsing: ZIP initially (browse/preview/extract/add/delete/create), optional 7-Zip integration
+- [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
+- [ ] Operation log/undo improvements: persist operation journal, safe conditional undo, history panel unifying recent directories/files/commands/closed panels/operations
+- [ ] Task details/retry/ETA/speed UI and Operation Plan/conflict panel integration (see Phase 1 reliability)
+- [ ] Command bars:
+  - [ ] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation
+  - [ ] Local command-bar edit mode (`Ctrl+E` current bar, double-click blank bar, `Enter` apply, `Esc` revert) plus `Ctrl+Shift+E` global edit
+  - [ ] Wrapping strategies: `wrap`, `compact` (single line + `…` expansion), `auto` (default based on space)
+  - [ ] Review/polish default presets toward practical context (e.g. `more` in bars, `grep` in Search, `places`/`files`/`retry` where useful) while keeping defaults minimal and close discoverable
+  - [ ] Command aliases/argument workflows via Scheme wrappers/`define-command` metadata (command bars stay space-separated names)
+- [ ] UI/theme polish:
+  - [ ] Semantic theme presets: Orange Paper, Blue Paper, Solarized Light/Dark, Monochrome, High Contrast, user theme; map roles (selection/focus/command/directory/danger) rather than per-widget colors
+  - [ ] Reduce persistent underlines; distinct cursor vs selection vs hover; muted inactive titles
+  - [ ] Empty right-column onboarding hint (`Open a directory · Drop files here · Create a panel`)
+  - [ ] Optional layout presets: Default, Browse, Transfer, Development, Review, Organize, Compare
+- [ ] Additional lower-priority panels: Scratch text, Hex viewer, Table (CSV/TSV), Monitor (file/directory changes), Process list, Mounts, Plugin list, Clipboard history, categorized Bookmarks/path aliases
 
 ## Phase 3 — Unique File Set capabilities
 
-- [ ] Named File Sets (`+Release`, `+BuildArtifacts`, ...)
-- [ ] Dynamic Query panel (ext:/size:/modified:/name:/content:) with freeze-to-File-Set
-- [ ] Shelf panel (special File Set staging area)
-- [ ] Set operations: `dedup`, `unique`, `missing`, `resolve`, `group`, `stats`, `parents`, `flatten`, `pipe`
-- [ ] File and directory Compare panel with selective sync
-- [ ] Scheme Hooks (`directory-opened`, `selection-changed`, `task-finished`, `file-saved`)
-- [ ] Contextual command bars / append-only contextual commands
-- [ ] Advanced batch rename workflows
-- [ ] Named workspace layouts and persistence presets
+- [ ] Named File Sets (`+Release`, `+BuildArtifacts`, ...) with lookup e.g. `(file-set-by-name "Release")`
+- [ ] Formalize three collection concepts: static **File Set**, dynamic **Query**, temporary **Selection**
+- [ ] Dynamic Query panel with freeze-to-File-Set and readable query syntax: `ext:rs modified:today`, `size:>100MB !dir:target`, `name:*.arxml content:ECUC`, `type:file age:<7d`; complex cases can escalate to Scheme predicates
+- [ ] Shelf panel (special File Set staging area for collecting files across directories before copy/archive/hash/external commands)
+- [ ] Set operations: `freeze`, `dedup` (path), `unique` (content), `missing`, `resolve`, `group` (directory/extension/size), `stats`, `parents`, `flatten`, `pipe`; standalone save/load beyond existing export/add where useful
+- [ ] File and directory Compare panel (high priority): text diff, binary first-difference, directory structure compare, time/size/content modes, differences-only, selective sync, export differences to File Set; commands `next prev left right sync`
+- [ ] Scheme Hooks: `directory-opened`, `selection-changed`, `task-finished`, `file-saved` and variants; contextual append-only commands (e.g. Cargo/Git/image directory automations) without overwriting user command bars
+- [ ] Contextual command bars / append-only contextual commands (project-aware, trusted loading)
+- [ ] Advanced batch rename workflows (regex capture, numbering/templates, preview, conflict handling)
+- [ ] Named workspace layouts and persistence presets; layered configuration: global / workspace / project / temporary session; project executable Scheme requires explicit trust/authorization
 
 ## Phase 4 — Open extension surface
 
-- [ ] `engawactl` CLI for running Engawa
-- [ ] Pipe support (`files`, `output`) with NUL/JSON-safe interfaces
-- [ ] Stable IPC protocol + external program panel creation
-- [ ] Scheme declarative custom panels (Text/Selectable List/Table/Tree/File Set/Progress)
-- [ ] Terminal shell integration: `send`, `cwd`, `follow`, `cd`
-- [ ] Git integration (changed files → File Set, diff, history)
+- [ ] `engawactl` CLI for controlling a running Engawa (`open`, `panels`, `selection`, `tasks`, `command ...`)
+- [ ] Pipe support (`files`, `output`) with NUL-separated paths and JSON-safe interfaces (`git ls-files -m | engawactl files`, `rg --files | engawactl files`, `cargo check 2>&1 | engawactl output`)
+- [ ] Stable versioned IPC protocol with real transport (named pipe/local socket), external program panel creation, and structured Agent workspace control (query panels/selection, create File Set, present Operation Plan, execute after confirmation)
+- [ ] Scheme inspection APIs: `(current-panel)`, `(current-column)`, `(current-directory)`, `(current-selection)`, `(current-file)`, `(list-panels)`, `(list-columns)`; ergonomic operation APIs (`copy-files`, `move-files`, `make-file-set`, `open-file`, `open-directory`)
+- [ ] Scheme declarative custom panels (Text / Selectable List / Table / Tree / File Set / Progress): Scheme provides data/interactions/commands, Rust handles rendering and input
+- [ ] Contextual `define-command` metadata (name/doc/arguments) and Scheme wrappers for aliases/argument workflows
+- [ ] Terminal shell integration: `send` (insert safely quoted paths as text), `cwd`, `follow`, `cd`; show explicit unknown state when cwd cannot be queried reliably
+- [ ] Git integration: changed files → File Set, status/diff, stage/unstage, branch/log inspection, open external Git tool (not a full Git GUI)
 - [ ] External previewers / versioned extension API
 
 ## Phase 5 — Wider resources
@@ -111,19 +150,15 @@ shared command/dispatch/operation pipeline.
 - Full Git GUI client / plugin marketplace / multiple scripting languages
 - Built-in AI chat UI (prefer IPC + external agents)
 - Large numbers of new default menu items
+- Cargo workspace split into multiple crates until module boundaries settle
 
 ## Current focus
 
 Completed Phase 1 slices 1–2 (dispatch/keymap/availability and file-operation
-reliability) and Phase 2 items for the persistent Preview panel
-(Follow/Pin/Manual, text/JSON/CSV/image/ZIP/directory/hex previews, F3,
-layout persistence) plus richer Search results (match line/column snippets,
-highlighting, case/regex modes, Files/Matches views, editor jumps).
-Completed the lightweight `FileView` contract (`src/file_view.rs`) and routed
-unified scope, selection commands, activation, preview follow/sync, and refresh
-through it. Added the quick command selector (`more` / `Ctrl+Shift+P`) and
-quick file locator (`locate` / `Ctrl+P`) with shortcuts/availability hints and
-a bounded background path scanner (`src/quick_pick.rs`). Next: remaining Phase 1
-architecture work (separate resource state from panel presentation, incremental
-split of `app.rs`/`panels.rs`, Operation Plan panel) or Properties/Disk Usage
-panels and archive browsing.
+reliability), Phase 2 Preview and richer Search, the lightweight `FileView`
+contract (`src/file_view.rs`), and the quick command selector / file locator
+(`more` / `locate`, `src/quick_pick.rs`). Astra's review has been re-read and
+integrated above: next priorities are splitting `app.rs` / `panels.rs` with
+headless regression coverage, separating shared resource state from panel
+presentation, the Operation Plan panel and safer undo, then Properties /
+Disk Usage / Compare panels and the shortcut/command-bar/theme polish backlog.
