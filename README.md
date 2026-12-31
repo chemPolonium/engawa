@@ -51,6 +51,7 @@ cargo run --release
 - **Path input and completion**: directory and file path prompts support `Tab` completion for files and directories (case-insensitive prefix matching, longest-common-prefix completion, and an ambiguous-match list), `%VAR%`, `$VAR` and `${VAR}` environment variable expansion, and `~` home expansion. The same expansion applies to copy/move targets, save-as, File Set add/export, and host open-path requests.
 - **Common places and system integration**: `fav` toggles the current directory as a favorite; `places` opens a clickable Places panel listing favorites, system drives/roots, and recently visited directories (favorites and recent paths persist with the layout). `sysopen` opens the selection with the OS-associated application (`ShellExecuteW` on Windows), `reveal` selects it in Explorer/Finder, and `copypath` (or `Ctrl+C` in a directory panel) copies selected path text to the system clipboard.
 - **Automatic filesystem refresh**: directory panels remember their directory metadata timestamp and are polled about every 750 ms in the background loop; when an external create/delete/rename changes the timestamp, the panel reloads automatically while keeping the cursor/selection and scroll position whenever the files still exist. Polling pauses while a panel is loading or in WDired edit mode so in-progress edits are never clobbered.
+- **Persistent Preview panel**: `preview` or `F3` opens (or focuses) a Preview panel with three modes: **Follow** (tracks the cursor of its Directory/File Set/Search source without stealing focus), **Pin** (freezes the current file; `pin` toggles back to Follow), and **Manual** (set by dropping/opening a file on the panel). Text files show metadata plus content up to 256 KiB, binary files show a hex dump up to 2 KiB, directories show entry counts and a directory listing, and symlinks show their target without being followed. `follow` switches back to cursor tracking (optionally binding to the current file-view panel); preview mode/path/source persist with the layout. The Preview default command bar is `pin follow close`. Quick `Space` preview remains available as an output panel.
 - **Name and content search**: the Search panel has two modes. `find` searches file names recursively by substring; `grep` searches file contents case-insensitively using `rg --files-with-matches --ignore-case` when ripgrep is available, with a built-in substring scan fallback when `rg` is not found. Both produce clickable matching file paths (no line snippets yet), can be cancelled/paused through the task panel, and convert to a File Set with `fset` or `collect` using the unified scope rules (explicit selection if present, otherwise the cursor result — never every result implicitly; use `all` or `select` to widen the scope). `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` move the cursor result; clicking a result selects and opens it, while `Ctrl`/`Shift`-click toggles or range-selects without opening. `filter` narrows the displayed results by substring and keeps the cursor on a visible result. The default Search bar is `find filter collect close`; `grep` and `fset` remain available via completion/Help or by adding them to the bar. In an Editor panel, `find` searches the editor buffer itself and selects the next match (wrapping around) instead of opening a search panel.
 - **WDired editable file list**: in a directory panel, `wdir` turns the file list itself into an editable multiline buffer (one file name per line) without touching the filesystem. The panel header shows `WDired <path> · N file(s) · Enter/Ctrl+S commit · Esc cancel`. Edit file names or extensions in place (with normal text editing, selection, undo, copy/paste, IME, and mouse support). `Enter` / `Ctrl+S` / `wdir` builds an exact one-to-one rename plan, validates line count, empty/invalid names, duplicate targets and existing-destination conflicts, then opens the batch-rename confirmation preview; `Esc` discards the edit and restores browsing. Swaps and rename chains are applied with the same conflict-safe two-phase rename as `bren`, and File Set paths are remapped on success.
 - **File Set (`+Files`)**: a special character-buffer panel listing arbitrary paths from any location (not limited to one parent directory). Its default command bar is `add remove cp mv ren close`.
@@ -104,6 +105,7 @@ cargo run --release
 | Key | Action |
 | --- | --- |
 | `F1` / `Ctrl+Shift+P` | Open contextual Help (keymap global binding; can be rebound) |
+| `F3` | Open or focus the persistent Preview panel (Follow mode) |
 | `Ctrl+E` | Toggle command-bar edit/use mode |
 | `Ctrl+Space` (command-bar edit mode) | Open command fuzzy completion; `Tab`/`Enter` accepts, `Esc` closes |
 | `Enter` (command-bar edit mode) | Switch back to use mode |
@@ -157,6 +159,7 @@ Command names are kept short to fit narrow columns. The default bars are minimal
 - Tasks panel: `pause cancel clear close`
 - Search panel: `find filter collect close`
 - Help panel: `filter clear close`
+- Preview panel: `pin follow close`
 - Output panel: `close`
 - Terminal panel: `clear close`
 
@@ -203,6 +206,9 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `undo` | Safely reverse the latest reversible rename operation |
 | `log` | Open an Output panel with the current session's operation log |
 | `help` | Open a searchable command discovery panel for the current context |
+| `preview` | Open/focus the persistent Preview panel, following the current Directory/File Set/Search cursor |
+| `pin` | In a Preview panel, toggle Pin (freeze current file) / Follow modes |
+| `follow` | Make the existing Preview panel follow the cursor of its source/current file-view panel |
 | `pause` | Pause or resume the selected task in a Tasks panel |
 | `cancel` | Cancel the selected task in a Tasks panel |
 | `clear` | Clear directory filter, REPL output, finished tasks, search results/filter, entire File Set (reports count), terminal, or Help filter |

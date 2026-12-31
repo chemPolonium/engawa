@@ -187,6 +187,7 @@ enum ScrollTarget {
     FileSet,
     Help,
     Output,
+    Preview,
     Places,
 }
 
@@ -1133,6 +1134,7 @@ impl EngawaApp {
             self.workspace.poll_directory_watches();
         }
         self.workspace.poll_directory_loads();
+        self.workspace.sync_preview_panels();
         self.flush_pending_clipboards(ctx);
         let mut defined_changed = false;
         let mut eval_error: Option<String> = None;
@@ -2674,6 +2676,159 @@ impl EngawaApp {
             "log" => {
                 self.open_operation_log();
             }
+            "preview" => {
+                let source = Self::context_panel_id(context)
+                    .filter(|pid| {
+                        self.workspace.panel(*pid).is_some_and(|panel| {
+                            matches!(
+                                panel.content,
+                                PanelContent::Directory(_)
+                                    | PanelContent::FileSet(_)
+                                    | PanelContent::Search(_)
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        self.workspace.focus_panel.filter(|pid| {
+                            self.workspace.panel(*pid).is_some_and(|panel| {
+                                matches!(
+                                    panel.content,
+                                    PanelContent::Directory(_)
+                                        | PanelContent::FileSet(_)
+                                        | PanelContent::Search(_)
+                                )
+                            })
+                        })
+                    });
+                let source_path = source.and_then(|pid| self.workspace.cursor_path_for_panel(pid));
+                let id = if let Some(pid) = self.workspace.preview_panel() {
+                    if let Some(panel) = self.workspace.panel_mut(pid)
+                        && let PanelContent::Preview(preview) = &mut panel.content
+                    {
+                        if source.is_some() {
+                            preview.mode = crate::panels::PreviewMode::Follow;
+                            preview.follow_source = source;
+                            if let Some(path) = source_path {
+                                preview.update_path(Some(path));
+                            }
+                        } else if matches!(preview.mode, crate::panels::PreviewMode::Follow) {
+                            preview.update_path(source_path);
+                        }
+                    }
+                    if let Some(column) = self.workspace.panel_column(pid) {
+                        self.workspace.active_column = Some(column);
+                    }
+                    self.workspace.focus_panel = Some(pid);
+                    self.workspace.focus_command = None;
+                    pid
+                } else {
+                    let target = self.target_column_for_context(context);
+                    self.workspace.add_preview_panel(target, source)
+                };
+                self.workspace.sync_preview_panels();
+                let label = self
+                    .workspace
+                    .panel(id)
+                    .map(|panel| panel.title())
+                    .unwrap_or_else(|| "Preview".into());
+                self.set_status(format!("Opened {label}"));
+            }
+            "pin" => {
+                let pid = Self::context_panel_id(context)
+                    .filter(|pid| {
+                        self.workspace.panel(*pid).is_some_and(|panel| {
+                            matches!(panel.content, PanelContent::Preview(_))
+                        })
+                    })
+                    .or_else(|| {
+                        self.workspace.focus_panel.filter(|pid| {
+                            self.workspace.panel(*pid).is_some_and(|panel| {
+                                matches!(panel.content, PanelContent::Preview(_))
+                            })
+                        })
+                    })
+                    .ok_or_else(|| "pin requires a Preview panel context".to_string())?;
+                let mut message = String::new();
+                if let Some(panel) = self.workspace.panel_mut(pid)
+                    && let PanelContent::Preview(preview) = &mut panel.content
+                {
+                    if matches!(preview.mode, crate::panels::PreviewMode::Pin) {
+                        preview.mode = crate::panels::PreviewMode::Follow;
+                        message = "Preview: Follow mode".into();
+                    } else {
+                        preview.mode = crate::panels::PreviewMode::Pin;
+                        message = match &preview.path {
+                            Some(path) => format!("Preview pinned: {}", path.display()),
+                            None => "Preview pinned (no file selected)".into(),
+                        };
+                    }
+                }
+                self.workspace.sync_preview_panels();
+                self.set_status(message);
+            }
+            "follow" => {
+                let context_pid = Self::context_panel_id(context);
+                let file_view = context_pid.filter(|pid| {
+                    self.workspace.panel(*pid).is_some_and(|panel| {
+                        matches!(
+                            panel.content,
+                            PanelContent::Directory(_)
+                                | PanelContent::FileSet(_)
+                                | PanelContent::Search(_)
+                        )
+                    })
+                });
+                let preview_pid = context_pid
+                    .filter(|pid| {
+                        self.workspace.panel(*pid).is_some_and(|panel| {
+                            matches!(panel.content, PanelContent::Preview(_))
+                        })
+                    })
+                    .or_else(|| self.workspace.preview_panel())
+                    .ok_or_else(|| "no Preview panel; run `preview` first".to_string())?;
+                let focus_source = self.workspace.focus_panel.filter(|pid| {
+                    self.workspace.panel(*pid).is_some_and(|panel| {
+                        matches!(
+                            panel.content,
+                            PanelContent::Directory(_)
+                                | PanelContent::FileSet(_)
+                                | PanelContent::Search(_)
+                        )
+                    })
+                });
+                let current_source = self
+                    .workspace
+                    .panel(preview_pid)
+                    .and_then(|panel| match &panel.content {
+                        PanelContent::Preview(preview) => preview.follow_source,
+                        _ => None,
+                    })
+                    .filter(|source| {
+                        self.workspace.panel(*source).is_some_and(|panel| {
+                            matches!(
+                                panel.content,
+                                PanelContent::Directory(_)
+                                    | PanelContent::FileSet(_)
+                                    | PanelContent::Search(_)
+                            )
+                        })
+                    });
+                let source = file_view.or(current_source).or(focus_source);
+                let path = source.and_then(|source| self.workspace.cursor_path_for_panel(source));
+                if let Some(panel) = self.workspace.panel_mut(preview_pid)
+                    && let PanelContent::Preview(preview) = &mut panel.content
+                {
+                    preview.mode = crate::panels::PreviewMode::Follow;
+                    if let Some(source) = source {
+                        preview.follow_source = Some(source);
+                    }
+                    if let Some(path) = path {
+                        preview.update_path(Some(path));
+                    }
+                }
+                self.workspace.sync_preview_panels();
+                self.set_status("Preview: Follow mode");
+            }
             "help" => {
                 let scope = context.command_context();
                 let builtins: BTreeSet<String> =
@@ -3318,6 +3473,12 @@ impl EngawaApp {
                         }
                         PanelContent::Places(_) => {
                             message = "Places are updated automatically".into();
+                        }
+                        PanelContent::Preview(preview) => {
+                            preview.path = None;
+                            preview.mode = crate::panels::PreviewMode::Manual;
+                            preview.refresh_if_changed();
+                            message = "Preview cleared".into();
                         }
                         PanelContent::Editor(_) | PanelContent::Output(_) => {
                             return Err("clear is not available in this panel".into());
@@ -5956,6 +6117,21 @@ impl EngawaApp {
                     }
                     _ => {}
                 },
+                PanelContent::Preview(preview) => match key.key {
+                    Key::Up => {
+                        preview.buffer.scroll_by(-3);
+                    }
+                    Key::Down => {
+                        preview.buffer.scroll_by(3);
+                    }
+                    Key::PageUp => {
+                        preview.buffer.scroll_by(-(content_height as i32));
+                    }
+                    Key::PageDown => {
+                        preview.buffer.scroll_by(content_height as i32);
+                    }
+                    _ => {}
+                },
                 PanelContent::Terminal(_) => {}
                 PanelContent::Places(places) => match key.key {
                     Key::Up => {
@@ -6673,6 +6849,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => Some(&file_set.buffer),
             PanelContent::Help(help) => Some(&help.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
+            PanelContent::Preview(preview) => Some(&preview.buffer),
             PanelContent::Places(places) => Some(&places.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -6689,6 +6866,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => Some(&mut file_set.buffer),
             PanelContent::Help(help) => Some(&mut help.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
+            PanelContent::Preview(preview) => Some(&mut preview.buffer),
             PanelContent::Places(places) => Some(&mut places.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -7043,6 +7221,7 @@ impl EngawaApp {
                 PanelContent::FileSet(file_set) => file_set.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Help(help) => help.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
+                PanelContent::Preview(preview) => preview.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Places(places) => places.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
@@ -7120,6 +7299,7 @@ impl EngawaApp {
             PanelContent::FileSet(file_set) => (ScrollTarget::FileSet, &file_set.buffer),
             PanelContent::Help(help) => (ScrollTarget::Help, &help.buffer),
             PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
+            PanelContent::Preview(preview) => (ScrollTarget::Preview, &preview.buffer),
             PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
         };
@@ -7141,6 +7321,7 @@ impl EngawaApp {
             (PanelContent::FileSet(file_set), ScrollTarget::FileSet) => Some(&mut file_set.buffer),
             (PanelContent::Help(help), ScrollTarget::Help) => Some(&mut help.buffer),
             (PanelContent::Output(output), ScrollTarget::Output) => Some(&mut output.buffer),
+            (PanelContent::Preview(preview), ScrollTarget::Preview) => Some(&mut preview.buffer),
             (PanelContent::Places(places), ScrollTarget::Places) => Some(&mut places.buffer),
             _ => None,
         }
@@ -7181,6 +7362,9 @@ impl EngawaApp {
                 }
                 PanelContent::Output(output) => {
                     output.buffer.scroll_by(delta);
+                }
+                PanelContent::Preview(preview) => {
+                    preview.buffer.scroll_by(delta);
                 }
                 PanelContent::Places(places) => {
                     places.buffer.scroll_by(delta);
@@ -7535,6 +7719,7 @@ impl EngawaApp {
                 Editor { dirty: bool },
                 Terminal,
                 Repl,
+                Preview,
                 Other,
             }
             let kind = self
@@ -7547,10 +7732,23 @@ impl EngawaApp {
                     },
                     PanelContent::Terminal(_) => PanelKind::Terminal,
                     PanelContent::Repl(_) => PanelKind::Repl,
+                    PanelContent::Preview(_) => PanelKind::Preview,
                     _ => PanelKind::Other,
                 })
                 .unwrap_or(PanelKind::Other);
             match kind {
+                PanelKind::Preview => {
+                    if let Some(panel_mut) = self.workspace.panel_mut(panel)
+                        && let PanelContent::Preview(preview) = &mut panel_mut.content
+                    {
+                        preview.set_manual_path(path.clone());
+                    }
+                    self.workspace.focus_panel = Some(panel);
+                    self.workspace.active_column = Some(column);
+                    self.workspace.focus_command = None;
+                    self.set_status(format!("Preview pinned: {}", path.display()));
+                    return;
+                }
                 PanelKind::Directory if path.is_dir() => {
                     if let Some(panel_mut) = self.workspace.panel_mut(panel)
                         && let PanelContent::Directory(dir) = &mut panel_mut.content
@@ -7807,6 +8005,7 @@ impl EngawaApp {
                         ipc_region = Some(command);
                     }
                 }
+                PanelContent::Preview(_) => {}
                 PanelContent::Places(places) => {
                     if left_button
                         && let Some(HotspotAction::DirectoryPath(path)) =
@@ -9595,6 +9794,7 @@ impl App for EngawaApp {
         let width = view.width();
         let height = view.height();
         let controls_width = view.window_controls_rect().map(|r| r.w).unwrap_or(0);
+        self.workspace.sync_preview_panels();
         let layout = self.workspace.layout(width, height, controls_width);
         self.refresh_command_annotations();
 
@@ -9888,6 +10088,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::Preview(preview) => {
+                        preview.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::Places(places) => {
                         places.buffer.render(
                             view,
@@ -10153,6 +10363,7 @@ mod tests {
             "fileset",
             "help",
             "output",
+            "preview",
             "terminal",
         ] {
             let mut buf = LogicalBuffer::editable(true);
@@ -10164,6 +10375,7 @@ mod tests {
                 "search" => "find filter collect close",
                 "fileset" => "add remove cp mv ren close",
                 "help" => "filter clear close",
+                "preview" => "pin follow close",
                 "terminal" => "clear close",
                 _ => "close",
             };
@@ -12548,6 +12760,151 @@ mod tests {
             b"new-second"
         );
         assert_eq!(std::fs::read(dst.join("fresh.txt")).unwrap(), b"fresh");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn preview_panel_follows_cursor_pins_and_accepts_manual_drop() {
+        let base = temp_base("preview-modes");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        let manual = base.join("manual.txt");
+        std::fs::write(&alpha, "alpha-content").unwrap();
+        std::fs::write(&beta, "beta-content").unwrap();
+        std::fs::write(&manual, "manual-content").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(dir_panel);
+        app.workspace.focus_command = None;
+        let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+
+        app.execute_action("preview", &dir_ctx).unwrap();
+        let preview_panel = app.workspace.preview_panel().expect("preview panel");
+        let preview_state =
+            |app: &EngawaApp| match &app.workspace.panel(preview_panel).unwrap().content {
+                PanelContent::Preview(preview) => (
+                    preview.mode,
+                    preview.path.clone(),
+                    preview.buffer.text().to_string(),
+                ),
+                _ => panic!("expected preview panel"),
+            };
+        let (mode, path, text) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Follow);
+        assert_eq!(path.as_deref(), Some(alpha.as_path()));
+        assert!(text.contains("alpha-content"), "{text}");
+        assert!(
+            app.workspace
+                .panel(preview_panel)
+                .unwrap()
+                .title()
+                .contains("Follow"),
+            "{}",
+            app.workspace.panel(preview_panel).unwrap().title()
+        );
+
+        // Moving the directory cursor updates Follow preview without stealing focus.
+        app.workspace.focus_panel = Some(dir_panel);
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_panel)
+            .map(|panel| &mut panel.content)
+        {
+            dir.move_cursor(1, false);
+        }
+        app.workspace.sync_preview_panels();
+        assert_eq!(app.workspace.focus_panel, Some(dir_panel));
+        let (mode, path, text) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Follow);
+        assert_eq!(path.as_deref(), Some(beta.as_path()));
+        assert!(text.contains("beta-content"), "{text}");
+
+        // Pin freezes the preview; moving the cursor no longer changes it.
+        let preview_ctx = app.workspace.context_for_panel(preview_panel).unwrap();
+        app.execute_action("pin", &preview_ctx).unwrap();
+        assert_eq!(preview_state(&app).0, crate::panels::PreviewMode::Pin);
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_panel)
+            .map(|panel| &mut panel.content)
+        {
+            dir.move_cursor(-1, false);
+        }
+        app.workspace.sync_preview_panels();
+        let (mode, path, text) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Pin);
+        assert_eq!(path.as_deref(), Some(beta.as_path()));
+        assert!(text.contains("beta-content"), "{text}");
+
+        // Toggling pin resumes Follow and immediately follows the current cursor.
+        app.execute_action("pin", &preview_ctx).unwrap();
+        app.workspace.sync_preview_panels();
+        let (mode, path, text) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Follow);
+        assert_eq!(path.as_deref(), Some(alpha.as_path()));
+        assert!(text.contains("alpha-content"), "{text}");
+
+        // Dropping/opening a file onto a Preview panel pins it as Manual.
+        app.open_paths_at_panel(preview_panel, vec![manual.clone()]);
+        let (mode, path, text) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Manual);
+        assert_eq!(path.as_deref(), Some(manual.as_path()));
+        assert!(text.contains("manual-content"), "{text}");
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_panel)
+            .map(|panel| &mut panel.content)
+        {
+            dir.move_cursor(1, false);
+        }
+        app.workspace.sync_preview_panels();
+        let (mode, path, _) = preview_state(&app);
+        assert_eq!(mode, crate::panels::PreviewMode::Manual);
+        assert_eq!(path.as_deref(), Some(manual.as_path()));
+
+        // Preview mode/path/follow source persist with the workspace layout.
+        let persisted = app.workspace.serialize_persistence();
+        let mut restored = Workspace::new(&base);
+        assert!(restored.restore_persistence(&persisted));
+        let restored_preview = restored.preview_panel().expect("restored preview");
+        match &restored.panel(restored_preview).unwrap().content {
+            PanelContent::Preview(preview) => {
+                assert_eq!(preview.mode, crate::panels::PreviewMode::Manual);
+                assert_eq!(preview.path.as_deref(), Some(manual.as_path()));
+            }
+            _ => panic!("expected restored preview"),
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn f3_opens_persistent_preview_through_keymap() {
+        let base = temp_base("preview-f3");
+        std::fs::write(base.join("note.txt"), b"hello preview").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        app.workspace.focus_panel = Some(dir_panel);
+        app.workspace.focus_command = None;
+        let mut ctx = crate::headless::HeadlessContext::new(100, 30);
+        app.handle_key(&mut ctx, test_key(Key::F(3)));
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.name.as_str()),
+            Some("preview")
+        );
+        assert_eq!(
+            app.last_action.as_ref().map(|action| action.source),
+            Some(ActionSource::Shortcut)
+        );
+        let preview_panel = app.workspace.preview_panel().expect("preview panel");
+        match &app.workspace.panel(preview_panel).unwrap().content {
+            PanelContent::Preview(preview) => {
+                assert_eq!(preview.mode, crate::panels::PreviewMode::Follow);
+                assert!(preview.buffer.text().contains("hello preview"));
+            }
+            _ => panic!("expected preview panel"),
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

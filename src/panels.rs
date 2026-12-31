@@ -2160,6 +2160,318 @@ impl OutputPanel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMode {
+    Follow,
+    Pin,
+    Manual,
+}
+
+impl PreviewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewMode::Follow => "Follow",
+            PreviewMode::Pin => "Pin",
+            PreviewMode::Manual => "Manual",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreviewMode::Follow => "follow",
+            PreviewMode::Pin => "pin",
+            PreviewMode::Manual => "manual",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pin" | "pinned" => PreviewMode::Pin,
+            "manual" => PreviewMode::Manual,
+            _ => PreviewMode::Follow,
+        }
+    }
+}
+
+type PreviewSignature = (PathBuf, bool, u64, u64);
+
+pub struct PreviewPanel {
+    pub mode: PreviewMode,
+    pub path: Option<PathBuf>,
+    pub follow_source: Option<crate::layout::PanelId>,
+    pub buffer: LogicalBuffer,
+    signature: Option<PreviewSignature>,
+}
+
+impl PreviewPanel {
+    pub fn new() -> Self {
+        Self::with_state(PreviewMode::Follow, None, None)
+    }
+
+    pub fn with_state(
+        mode: PreviewMode,
+        path: Option<PathBuf>,
+        follow_source: Option<crate::layout::PanelId>,
+    ) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
+        buffer.set_show_scrollbar(true);
+        let mut panel = Self {
+            mode,
+            path,
+            follow_source,
+            buffer,
+            signature: None,
+        };
+        panel.signature = panel.path.as_deref().and_then(preview_signature);
+        panel.render(false);
+        panel
+    }
+
+    fn signature_for_path(&self) -> Option<PreviewSignature> {
+        self.path.as_deref().and_then(preview_signature)
+    }
+
+    pub fn update_path(&mut self, path: Option<PathBuf>) -> bool {
+        if self.path == path {
+            return false;
+        }
+        self.path = path;
+        self.signature = self.signature_for_path();
+        self.render(false);
+        true
+    }
+
+    pub fn refresh_if_changed(&mut self) -> bool {
+        let current = self.signature_for_path();
+        if current == self.signature {
+            return false;
+        }
+        self.signature = current;
+        self.render(true);
+        true
+    }
+
+    pub fn set_manual_path(&mut self, path: PathBuf) -> bool {
+        let changed = self.mode != PreviewMode::Manual || self.path.as_ref() != Some(&path);
+        self.mode = PreviewMode::Manual;
+        self.path = Some(path);
+        self.signature = self.signature_for_path();
+        if changed {
+            self.render(false);
+        }
+        changed
+    }
+
+    pub fn render_header(&self) -> String {
+        let mode = self.mode.label();
+        match &self.path {
+            Some(path) => format!("mode: {mode}\npath: {}\n", path.display()),
+            None => format!("mode: {mode}\npath: -\n"),
+        }
+    }
+
+    fn render(&mut self, preserve_scroll: bool) {
+        let previous_row = self.buffer.view_row();
+        let text = render_preview_text(self.mode, self.path.as_deref());
+        self.buffer.set_text(&text);
+        if preserve_scroll {
+            self.buffer.set_view_row(previous_row);
+        } else {
+            self.buffer.set_view_row(0);
+        }
+    }
+}
+
+impl Default for PreviewPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn preview_signature(path: &Path) -> Option<PreviewSignature> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some((
+            path.to_path_buf(),
+            true,
+            meta.len(),
+            meta.modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+        )),
+        Err(_) => Some((path.to_path_buf(), false, 0, 0)),
+    }
+}
+
+const PREVIEW_LIMIT: u64 = 256 * 1024;
+const PREVIEW_HEX_LIMIT: usize = 2048;
+
+fn render_preview_text(mode: PreviewMode, path: Option<&Path>) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    out.push_str(&format!("mode: {}\n", mode.label()));
+    let Some(path) = path else {
+        out.push_str("path: -\n\n");
+        out.push_str(
+            "No item selected.\n\nSelect an entry in a Directory, File Set, or Search panel to follow it, or use `pin` / drop a file here.\n",
+        );
+        return out;
+    };
+    out.push_str(&format!("path: {}\n", path.display()));
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            out.push_str(&format!("\n(missing or unreadable: {err})\n"));
+            return out;
+        }
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| format_unix_time(duration.as_secs()))
+        .unwrap_or_else(|| "-".into());
+    if meta.file_type().is_symlink() {
+        out.push_str(&format!(
+            "type: symbolic link\nsize: {} byte(s)\nmodified: {modified}\n",
+            meta.len()
+        ));
+        match std::fs::read_link(path) {
+            Ok(target) => out.push_str(&format!("target: {}\n\n", target.display())),
+            Err(err) => out.push_str(&format!("target: (unreadable: {err})\n\n")),
+        }
+        out.push_str("(links are shown as links and not followed)\n");
+        return out;
+    }
+    if meta.is_dir() {
+        out.push_str(&format!("type: directory\nmodified: {modified}\n"));
+        match std::fs::read_dir(path) {
+            Ok(read) => {
+                let mut entries: Vec<DirEntry> = read
+                    .filter_map(Result::ok)
+                    .map(|entry| {
+                        let path = entry.path();
+                        let file_type = entry.file_type().ok();
+                        let metadata = entry.metadata().ok();
+                        DirEntry {
+                            name: entry.file_name().to_string_lossy().to_string(),
+                            path,
+                            is_dir: file_type.map(|t| t.is_dir()).unwrap_or(false),
+                            is_symlink: file_type.map(|t| t.is_symlink()).unwrap_or(false),
+                            size: metadata.as_ref().map(|m| m.len()).unwrap_or(0),
+                            modified: metadata
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        }
+                    })
+                    .collect();
+                entries.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+                let dirs = entries.iter().filter(|entry| entry.is_dir).count();
+                let files = entries.len().saturating_sub(dirs);
+                out.push_str(&format!(
+                    "entries: {} ({} dir, {} file)\n\n",
+                    entries.len(),
+                    dirs,
+                    files
+                ));
+                for entry in entries.iter().take(100) {
+                    let suffix = if entry.is_dir { "/" } else { "" };
+                    let suffix = if entry.is_symlink { "@" } else { suffix };
+                    if entry.is_dir {
+                        out.push_str(&format!("{}{}\n", entry.name, suffix));
+                    } else {
+                        out.push_str(&format!(
+                            "{}{}  {}\n",
+                            entry.name,
+                            suffix,
+                            format_size(entry.size)
+                        ));
+                    }
+                }
+                if entries.len() > 100 {
+                    out.push_str(&format!("… {} more entries\n", entries.len() - 100));
+                }
+            }
+            Err(err) => out.push_str(&format!("(cannot read directory: {err})\n")),
+        }
+        return out;
+    }
+    if !meta.is_file() {
+        out.push_str("type: unsupported file type\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "type: file\nsize: {} ({})\nmodified: {modified}\n",
+        meta.len(),
+        format_size(meta.len())
+    ));
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            out.push_str(&format!("\n(cannot open: {err})\n"));
+            return out;
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file
+        .by_ref()
+        .take(PREVIEW_LIMIT + 1)
+        .read_to_end(&mut bytes)
+    {
+        out.push_str(&format!("\n(read error: {err})\n"));
+        return out;
+    }
+    let truncated = bytes.len() as u64 > PREVIEW_LIMIT;
+    if truncated {
+        bytes.truncate(PREVIEW_LIMIT as usize);
+    }
+    let binary =
+        bytes.iter().take(4096).any(|byte| *byte == 0) || std::str::from_utf8(&bytes).is_err();
+    out.push('\n');
+    if binary {
+        out.push_str("--- hex dump ---\n");
+        for (row, chunk) in bytes.chunks(16).take(PREVIEW_HEX_LIMIT / 16).enumerate() {
+            let offset = row * 16;
+            let hex: Vec<String> = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
+            let ascii: String = chunk
+                .iter()
+                .map(|byte| {
+                    if (0x20..=0x7e).contains(byte) {
+                        *byte as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            out.push_str(&format!("{offset:08x}  {:<47}  {ascii}\n", hex.join(" ")));
+        }
+        if bytes.len() > PREVIEW_HEX_LIMIT {
+            out.push_str(&format!(
+                "… hex preview truncated at {PREVIEW_HEX_LIMIT} of {} byte(s)\n",
+                meta.len()
+            ));
+        }
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        out.push_str(&text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        if truncated {
+            out.push_str("\n… (truncated at 256 KiB)\n");
+        }
+    }
+    out
+}
+
 pub struct HelpItem {
     pub name: String,
     pub summary: String,
@@ -4052,6 +4364,44 @@ mod tests {
         assert_eq!(search.selected_paths(), vec![c]);
         assert_eq!(search.select_all(), 3);
         assert_eq!(search.selected_paths().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_panel_renders_text_directory_and_binary_hex() {
+        let dir = temp_dir("preview-content");
+        let text = dir.join("note.txt");
+        std::fs::write(&text, b"hello preview\nsecond line").unwrap();
+        let preview = PreviewPanel::with_state(PreviewMode::Follow, Some(text.clone()), None);
+        let body = preview.buffer.text().to_string();
+        assert!(body.contains("mode: Follow"), "{body}");
+        assert!(body.contains(&text.display().to_string()), "{body}");
+        assert!(body.contains("type: file"), "{body}");
+        assert!(body.contains("hello preview"), "{body}");
+        assert!(body.contains("second line"), "{body}");
+
+        let dir_preview = PreviewPanel::with_state(PreviewMode::Pin, Some(dir.clone()), None);
+        let body = dir_preview.buffer.text().to_string();
+        assert!(body.contains("type: directory"), "{body}");
+        assert!(body.contains("note.txt"), "{body}");
+        assert!(body.contains("entries:"), "{body}");
+
+        let binary = dir.join("data.bin");
+        std::fs::write(&binary, [0u8, 1, 2, 0xff, b'A', b'B']).unwrap();
+        let bin_preview = PreviewPanel::with_state(PreviewMode::Manual, Some(binary), None);
+        let body = bin_preview.buffer.text().to_string();
+        assert!(body.contains("hex dump"), "{body}");
+        assert!(body.contains("00000000"), "{body}");
+        assert!(body.contains("00 01 02 ff 41 42"), "{body}");
+
+        // Updating a followed file's metadata refreshes the preview content.
+        let watched = dir.join("watched.txt");
+        std::fs::write(&watched, b"short").unwrap();
+        let mut follow = PreviewPanel::with_state(PreviewMode::Follow, Some(watched.clone()), None);
+        assert!(follow.buffer.text().contains("short"));
+        std::fs::write(&watched, b"much longer content").unwrap();
+        assert!(follow.refresh_if_changed());
+        assert!(follow.buffer.text().contains("much longer content"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

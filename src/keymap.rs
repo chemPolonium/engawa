@@ -245,6 +245,7 @@ impl Keymap {
             (KeyScope::Global, "Ctrl+W", "close"),
             (KeyScope::Global, "F1", "help"),
             (KeyScope::Global, "Ctrl+Shift+P", "help"),
+            (KeyScope::Global, "F3", "preview"),
             (KeyScope::Directory, "F5", "ls"),
             (KeyScope::Directory, "Ctrl+F", "find"),
             (KeyScope::Directory, "Ctrl+Shift+F", "grep"),

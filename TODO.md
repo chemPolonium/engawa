@@ -60,9 +60,11 @@ shared command/dispatch/operation pipeline.
 
 ## Phase 2 — Everyday file manager
 
-- [ ] Persistent **Preview** panel: Follow / Pin / Manual modes; does not steal focus
-  - [ ] Text, image metadata, directory summary, zip listing, hex dump, JSON/CSV formatting
-- [ ] If follow preview: update as cursor/selection changes; no focus theft
+- [x] Persistent **Preview** panel: Follow / Pin / Manual modes; does not steal focus (`preview`, `pin`, `follow`, `F3`)
+  - [x] Text files, directory overview, binary hex dump, symlink/missing metadata
+  - [ ] Image metadata/preview, zip listing, JSON/CSV formatting, PDF/executable summary
+- [x] Follow preview updates as the source Directory/File Set/Search cursor changes; no focus theft
+- [x] Preview content/mode/source persists with layout; dropping/opening a file on Preview switches to Manual
 - [ ] Richer Search results: line/column, snippet/context, highlighting, regex, case options, `Files` vs `Matches` views
 - [ ] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locate (`Ctrl+P`)
 - [ ] Properties panel (path, size, timestamps, permissions, links, hash) and Disk Usage panel
@@ -109,8 +111,9 @@ shared command/dispatch/operation pipeline.
 
 ## Current focus
 
-Phase 1 slice 1 is implemented: unified command dispatch with action sources,
-availability/hover hints, unavailable-command dimming, and configurable keymap
-with Scheme `bind-key`. Next: Phase 1 slice 2 — **file operation reliability**
-(disk-space checks, cross-volume move safety, same-source/descendant guards,
-symlink/junction handling, partial-failure details, operation plan review).
+Completed Phase 1 slices 1–2 (dispatch/keymap/availability and file-operation
+reliability) and started Phase 2 with the persistent Preview panel
+(Follow/Pin/Manual, text/directory/hex previews, F3, layout persistence).
+Next: remaining Phase 1 architecture work (Resource/Buffer/Panel boundary,
+splitting `app.rs`/`panels.rs`, Operation Plan panel) or extending Preview
+formats/search results.

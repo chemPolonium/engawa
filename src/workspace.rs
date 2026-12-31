@@ -16,8 +16,8 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{
-    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, PlacesPanel, ReplPanel,
-    SearchPanel, TasksPanel,
+    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, PlacesPanel, PreviewMode,
+    PreviewPanel, ReplPanel, SearchPanel, TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -31,6 +31,7 @@ pub enum PanelContent {
     FileSet(FileSetPanel),
     Help(HelpPanel),
     Output(OutputPanel),
+    Preview(PreviewPanel),
     Terminal(TerminalPanel),
     Places(PlacesPanel),
 }
@@ -46,6 +47,7 @@ impl PanelContent {
             PanelContent::FileSet(_) => "fileset",
             PanelContent::Help(_) => "help",
             PanelContent::Output(_) => "output",
+            PanelContent::Preview(_) => "preview",
             PanelContent::Terminal(_) => "terminal",
             PanelContent::Places(_) => "places",
         }
@@ -81,6 +83,7 @@ impl Panel {
             PanelContent::FileSet(_) => "+Files".into(),
             PanelContent::Help(help) => format!("Commands / {}", help.scope.label()),
             PanelContent::Output(output) => format!("Out {}", output.title),
+            PanelContent::Preview(preview) => format!("Preview [{}]", preview.mode.label()),
             PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
             PanelContent::Places(_) => "Places".into(),
         }
@@ -91,6 +94,9 @@ impl Panel {
             PanelContent::Directory(dir) => Some(dir.path.display().to_string()),
             PanelContent::Editor(ed) => ed.path.as_ref().map(|p| p.display().to_string()),
             PanelContent::Search(s) => Some(s.root.display().to_string()),
+            PanelContent::Preview(preview) => {
+                preview.path.as_ref().map(|path| path.display().to_string())
+            }
             PanelContent::Terminal(t) => Some(t.cwd().display().to_string()),
             _ => None,
         }
@@ -106,6 +112,7 @@ impl Panel {
             "fileset" => "add remove cp mv ren close",
             "help" => "filter clear close",
             "output" => "close",
+            "preview" => "pin follow close",
             "terminal" => "clear close",
             "places" => "close",
             _ => "close",
@@ -436,6 +443,112 @@ impl Workspace {
     pub fn add_places_panel(&mut self, column: Option<ColumnId>) -> PanelId {
         let panel = PlacesPanel::new(&self.favorites, &self.recent_dirs);
         self.add_panel(column, PanelContent::Places(panel))
+    }
+
+    pub fn add_preview_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        follow_source: Option<PanelId>,
+    ) -> PanelId {
+        let source_path = follow_source.and_then(|pid| self.cursor_path_for_panel(pid));
+        let preview = PreviewPanel::with_state(PreviewMode::Follow, source_path, follow_source);
+        let id = self.add_panel(column, PanelContent::Preview(preview));
+        self.sync_preview_panels();
+        id
+    }
+
+    pub fn preview_panel(&self) -> Option<PanelId> {
+        self.columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::Preview(_)))
+            .map(|panel| panel.id)
+    }
+
+    pub fn cursor_path_for_panel(&self, panel: PanelId) -> Option<PathBuf> {
+        match &self.panel(panel)?.content {
+            PanelContent::Directory(dir) => dir.cursor_path(),
+            PanelContent::FileSet(set) => set.selected_path().cloned(),
+            PanelContent::Search(search) => search.cursor_path(),
+            _ => None,
+        }
+    }
+
+    fn is_file_cursor_panel(&self, panel: PanelId) -> bool {
+        self.panel(panel).is_some_and(|panel| {
+            matches!(
+                panel.content,
+                PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
+            )
+        })
+    }
+
+    /// Refresh Follow/Pin/Manual preview panels without changing focus.
+    /// Returns true when any preview content changed.
+    pub fn sync_preview_panels(&mut self) -> bool {
+        let focused_source = self.focus_panel.filter(|id| self.is_file_cursor_panel(*id));
+        let fallback_source = focused_source.or_else(|| {
+            self.columns
+                .iter()
+                .flat_map(|column| column.panels.iter())
+                .find(|panel| {
+                    matches!(
+                        panel.content,
+                        PanelContent::Directory(_)
+                            | PanelContent::FileSet(_)
+                            | PanelContent::Search(_)
+                    )
+                })
+                .map(|panel| panel.id)
+        });
+        let ids: Vec<PanelId> = self
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .filter(|panel| matches!(panel.content, PanelContent::Preview(_)))
+            .map(|panel| panel.id)
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let state = self.panel(id).and_then(|panel| match &panel.content {
+                PanelContent::Preview(preview) => Some((preview.mode, preview.follow_source)),
+                _ => None,
+            });
+            let Some((mode, current_source)) = state else {
+                continue;
+            };
+            let source = if matches!(mode, PreviewMode::Follow) {
+                current_source
+                    .filter(|source| self.is_file_cursor_panel(*source))
+                    .or(fallback_source)
+            } else {
+                current_source.filter(|source| self.panel(*source).is_some())
+            };
+            let path = if matches!(mode, PreviewMode::Follow) {
+                source.and_then(|source| self.cursor_path_for_panel(source))
+            } else {
+                None
+            };
+            let Some(panel) = self.panel_mut(id) else {
+                continue;
+            };
+            let PanelContent::Preview(preview) = &mut panel.content else {
+                continue;
+            };
+            if matches!(mode, PreviewMode::Follow) {
+                if preview.follow_source != source {
+                    preview.follow_source = source;
+                    changed = true;
+                }
+                if preview.update_path(path) {
+                    changed = true;
+                }
+            }
+            if preview.refresh_if_changed() {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn note_directory_visit(&mut self, path: &Path) {
@@ -921,6 +1034,7 @@ impl Workspace {
             match &mut panel.content {
                 PanelContent::Directory(dir) => changed |= dir.refresh_if_changed(),
                 PanelContent::FileSet(file_set) => changed |= file_set.refresh_existence(),
+                PanelContent::Preview(preview) => changed |= preview.refresh_if_changed(),
                 _ => {}
             }
         }
@@ -1000,6 +1114,18 @@ impl Workspace {
                         output.buffer.text().to_string(),
                         output.title.clone(),
                         String::new(),
+                    ),
+                    PanelContent::Preview(preview) => (
+                        preview
+                            .path
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                        preview.mode.as_str().to_string(),
+                        preview
+                            .follow_source
+                            .map(|id| id.0.to_string())
+                            .unwrap_or_default(),
                     ),
                     PanelContent::Terminal(terminal) => (
                         terminal.cwd().display().to_string(),
@@ -1183,6 +1309,19 @@ impl Workspace {
                             PanelContent::FileSet(FileSetPanel::from_paths(paths))
                         }
                         "output" => PanelContent::Output(OutputPanel::new(second, first)),
+                        "preview" => {
+                            let path = if first.trim().is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(first))
+                            };
+                            let follow_source = third.parse::<u64>().ok().map(PanelId);
+                            PanelContent::Preview(PreviewPanel::with_state(
+                                PreviewMode::parse(&second),
+                                path,
+                                follow_source,
+                            ))
+                        }
                         "places" => PanelContent::Places(PlacesPanel::new(
                             &restored_favorites,
                             &restored_recent,

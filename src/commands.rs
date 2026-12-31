@@ -27,6 +27,7 @@ pub enum CommandContext {
     Search,
     FileSet,
     Output,
+    Preview,
     Terminal,
     Help,
 }
@@ -43,6 +44,7 @@ impl CommandContext {
             CommandContext::Search => "Search",
             CommandContext::FileSet => "File Set",
             CommandContext::Output => "Output",
+            CommandContext::Preview => "Preview",
             CommandContext::Terminal => "Terminal",
             CommandContext::Help => "Help",
         }
@@ -59,6 +61,7 @@ impl CommandContext {
             "search" => CommandContext::Search,
             "fileset" => CommandContext::FileSet,
             "output" => CommandContext::Output,
+            "preview" => CommandContext::Preview,
             "terminal" => CommandContext::Terminal,
             "help" => CommandContext::Help,
             _ => CommandContext::Output,
@@ -98,6 +101,7 @@ const ANY_PANEL: &[CommandContext] = &[
     CommandContext::Search,
     CommandContext::FileSet,
     CommandContext::Output,
+    CommandContext::Preview,
     CommandContext::Terminal,
     CommandContext::Help,
 ];
@@ -111,6 +115,7 @@ const ALL: &[CommandContext] = &[
     CommandContext::Search,
     CommandContext::FileSet,
     CommandContext::Output,
+    CommandContext::Preview,
     CommandContext::Terminal,
     CommandContext::Help,
 ];
@@ -150,6 +155,30 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
     CommandMeta {
         name: "help",
         summary: "List commands for the current context",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "preview",
+        summary: "Open or focus the persistent Preview panel",
+        contexts: ALL,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "pin",
+        summary: "Pin the Preview panel to its current file or resume following",
+        contexts: &[CommandContext::Preview],
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "follow",
+        summary: "Make the Preview panel follow the cursor",
         contexts: ALL,
         needs_selection: false,
         destructive: false,
