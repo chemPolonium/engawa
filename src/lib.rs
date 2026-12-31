@@ -4,6 +4,7 @@
 pub mod app;
 pub mod buffer;
 pub mod commands;
+pub mod compare;
 pub mod dispatch;
 pub mod file_view;
 pub mod fs_ops;

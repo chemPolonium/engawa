@@ -20,6 +20,7 @@ pub enum KeyScope {
     FileSet,
     Help,
     Output,
+    Compare,
     Terminal,
     Places,
 }
@@ -37,6 +38,7 @@ impl KeyScope {
             KeyScope::FileSet => "File Set",
             KeyScope::Help => "Help",
             KeyScope::Output => "Output",
+            KeyScope::Compare => "Compare",
             KeyScope::Terminal => "Terminal",
             KeyScope::Places => "Places",
         }
@@ -54,6 +56,7 @@ impl KeyScope {
             "fileset" | "file-set" | "file set" | "files" => Ok(KeyScope::FileSet),
             "help" => Ok(KeyScope::Help),
             "output" | "out" => Ok(KeyScope::Output),
+            "compare" | "cmp" => Ok(KeyScope::Compare),
             "terminal" | "term" => Ok(KeyScope::Terminal),
             "places" | "place" => Ok(KeyScope::Places),
             other => Err(format!("unknown key scope: {other}")),
@@ -70,6 +73,7 @@ impl KeyScope {
             "fileset" => Some(KeyScope::FileSet),
             "help" => Some(KeyScope::Help),
             "output" => Some(KeyScope::Output),
+            "compare" => Some(KeyScope::Compare),
             "terminal" => Some(KeyScope::Terminal),
             "places" => Some(KeyScope::Places),
             _ => None,

@@ -501,6 +501,13 @@ fn register_builtins(
     action!("bren");
     action!("hash");
     action!("cmp");
+    action!("next");
+    action!("prev");
+    action!("mode");
+    action!("diff");
+    action!("left");
+    action!("right");
+    action!("sync");
     action!("paste");
     action!("run");
     action!("colleft");
@@ -1007,6 +1014,13 @@ const BUILTIN_NAMES: &[&str] = &[
     "bren",
     "hash",
     "cmp",
+    "next",
+    "prev",
+    "mode",
+    "diff",
+    "left",
+    "right",
+    "sync",
     "paste",
     "run",
     "term",

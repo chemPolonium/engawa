@@ -47,6 +47,7 @@ pub enum HotspotAction {
     FileSetEntry(usize),
     HelpEntry(usize),
     OperationPlanRow(usize),
+    CompareRow(usize),
     IpcRegion { command: String },
 }
 

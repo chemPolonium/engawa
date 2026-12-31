@@ -209,6 +209,7 @@ enum ScrollTarget {
     Output,
     Preview,
     Properties,
+    Compare,
     OperationPlan,
     Places,
 }
@@ -1036,6 +1037,7 @@ impl EngawaApp {
             self.workspace.poll_directory_watches();
         }
         self.workspace.poll_directory_loads();
+        self.workspace.poll_compare_panels();
         self.workspace.sync_preview_panels();
         self.poll_quick_pick_scan();
         self.flush_pending_clipboards(ctx);
@@ -1210,6 +1212,7 @@ impl EngawaApp {
         self.workspace.update_search_panels(&snapshot);
         if task_finished {
             self.workspace.refresh_directories();
+            self.workspace.refresh_compare_panels();
         }
 
         if self.quit_requested && self.modal.is_none() {
@@ -2251,11 +2254,28 @@ impl EngawaApp {
             "cmp" => match self.resolve_file_scope(context) {
                 Ok(scope) if scope.paths.len() == 2 => CommandAvailability::Available,
                 Ok(scope) => CommandAvailability::Unavailable(format!(
-                    "requires exactly 2 selected files ({})",
+                    "requires exactly 2 selected items ({})",
                     scope.describe()
                 )),
                 Err(err) => CommandAvailability::Unavailable(err),
             },
+            "next" | "prev" | "mode" | "diff" | "left" | "right" | "sync" => {
+                match self.compare_panel_for_action(context) {
+                    Ok(pid) => {
+                        if matches!(name, "next" | "prev")
+                            && let Some(panel) = self.workspace.panel(pid)
+                            && let PanelContent::Compare(compare) = &panel.content
+                            && !compare.loading
+                            && compare.entries.iter().all(|entry| entry.status.equal())
+                        {
+                            CommandAvailability::Unavailable("no differences".into())
+                        } else {
+                            CommandAvailability::Available
+                        }
+                    }
+                    Err(err) => CommandAvailability::Unavailable(err),
+                }
+            }
             "paste" => {
                 if self.file_clipboard.is_none() {
                     CommandAvailability::Unavailable("file clipboard is empty".into())
@@ -2531,8 +2551,23 @@ impl EngawaApp {
                 self.open_add_fileset_prompt(pid)?;
             }
             "export" => {
-                let pid = self.fileset_context_panel(context)?;
-                self.open_export_fileset_prompt(pid)?;
+                if let Some(pid) = self.optional_compare_panel(context) {
+                    let paths = match self.workspace.panel(pid).map(|panel| &panel.content) {
+                        Some(PanelContent::Compare(compare)) => compare.difference_paths(),
+                        _ => Vec::new(),
+                    };
+                    if paths.is_empty() {
+                        return Err("no differences to export".into());
+                    }
+                    let count = paths.len();
+                    self.create_file_set_from_paths(context, paths);
+                    self.set_status(format!(
+                        "Exported {count} difference path(s) to a new File Set"
+                    ));
+                } else {
+                    let pid = self.fileset_context_panel(context)?;
+                    self.open_export_fileset_prompt(pid)?;
+                }
             }
             "undo" => {
                 self.undo_last_operation()?;
@@ -3477,6 +3512,7 @@ impl EngawaApp {
                         PanelContent::Editor(_)
                         | PanelContent::Output(_)
                         | PanelContent::Properties(_)
+                        | PanelContent::Compare(_)
                         | PanelContent::OperationPlan(_) => {
                             return Err("clear is not available in this panel".into());
                         }
@@ -3517,19 +3553,78 @@ impl EngawaApp {
                 let scope = self.resolve_file_scope(context)?;
                 if scope.paths.len() != 2 {
                     return Err(format!(
-                        "select exactly two files to compare ({})",
+                        "select exactly two items to compare ({})",
                         scope.describe()
                     ));
                 }
-                let id = self
-                    .tasks
-                    .spawn_compare(scope.paths[0].clone(), scope.paths[1].clone())?;
-                self.workspace.update_task_panels(&self.tasks.snapshot());
+                let left = scope.paths[0].clone();
+                let right = scope.paths[1].clone();
+                let target = self.target_column_for_context(context);
+                let id = self.workspace.add_compare_panel(target, left.clone(), right.clone());
+                if let Some(column) = self.workspace.panel_column(id) {
+                    self.workspace.active_column = Some(column);
+                }
+                self.workspace.focus_panel = Some(id);
+                self.workspace.focus_command = None;
+                self.repl_completion = None;
                 self.set_status(format!(
-                    "Started compare task #{id} for {}",
+                    "Comparing {} ↔ {} ({})",
+                    left.display(),
+                    right.display(),
                     scope.describe()
                 ));
             }
+            "next" | "prev" => {
+                let pid = self.compare_panel_for_action(context)?;
+                let delta = if name == "next" { 1 } else { -1 };
+                let (moved, summary) = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content)
+                {
+                    Some(PanelContent::Compare(compare)) => {
+                        let moved = compare.jump_difference(delta);
+                        let summary = compare.difference_position();
+                        (moved, summary)
+                    }
+                    _ => return Err("Compare panel no longer exists".into()),
+                };
+                if !moved {
+                    return Err("no differences to jump to".into());
+                }
+                if let Some((position, total)) = summary {
+                    self.set_status(format!("Compare difference {position} of {total}"));
+                }
+            }
+            "mode" => {
+                let pid = self.compare_panel_for_action(context)?;
+                let mode = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content) {
+                    Some(PanelContent::Compare(compare)) => compare.cycle_mode(),
+                    _ => return Err("Compare panel no longer exists".into()),
+                };
+                self.set_status(format!(
+                    "Compare mode: {} (recomputing...)",
+                    mode.label()
+                ));
+            }
+            "diff" => {
+                let pid = self.compare_panel_for_action(context)?;
+                let only = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content) {
+                    Some(PanelContent::Compare(compare)) => compare.toggle_only_differences(),
+                    _ => return Err("Compare panel no longer exists".into()),
+                };
+                self.set_status(if only {
+                    "Compare: showing differences only"
+                } else {
+                    "Compare: showing all entries"
+                });
+            }
+            "left" => self.sync_compare_entry(
+                context,
+                Some(crate::compare::SyncDirection::Left),
+            )?,
+            "right" => self.sync_compare_entry(
+                context,
+                Some(crate::compare::SyncDirection::Right),
+            )?,
+            "sync" => self.sync_compare_entry(context, None)?,
             "paste" => {
                 let pid = self.directory_context_panel(context)?;
                 self.paste_file_clipboard(pid)?;
@@ -4669,6 +4764,150 @@ impl EngawaApp {
             return;
         }
         self.continue_operation_plan(plan);
+    }
+
+    fn compare_panel_for_action(&self, context: &InvocationContext) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(panel) if matches!(panel.content, PanelContent::Compare(_)) => Ok(pid),
+                Some(_) => Err("command requires a Compare panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::Compare(_)))
+        {
+            return Ok(pid);
+        }
+        Err("command requires a Compare panel context".into())
+    }
+
+    /// Resolve a Compare panel when the context is a Compare panel or a global
+    /// command targeting the focused Compare panel.
+    fn optional_compare_panel(&self, context: &InvocationContext) -> Option<PanelId> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::Compare(_)))
+                .then_some(pid);
+        }
+        if matches!(context, InvocationContext::Global) {
+            return self.workspace.focus_panel.filter(|pid| {
+                self.workspace
+                    .panel(*pid)
+                    .is_some_and(|panel| matches!(panel.content, PanelContent::Compare(_)))
+            });
+        }
+        None
+    }
+
+    fn sync_compare_entry(
+        &mut self,
+        context: &InvocationContext,
+        direction: Option<crate::compare::SyncDirection>,
+    ) -> Result<(), String> {
+        let pid = self.compare_panel_for_action(context)?;
+        let (entry, left, right) = {
+            let Some(PanelContent::Compare(compare)) =
+                self.workspace.panel(pid).map(|panel| &panel.content)
+            else {
+                return Err("Compare panel no longer exists".into());
+            };
+            let entry = compare
+                .cursor_entry()
+                .cloned()
+                .ok_or_else(|| "no Compare entry selected".to_string())?;
+            (entry, compare.left.clone(), compare.right.clone())
+        };
+        if entry.status.equal() {
+            return Err("cursor entry is identical on both sides".into());
+        }
+        let (source, target, side) = match direction {
+            Some(crate::compare::SyncDirection::Left) => {
+                let source = entry
+                    .right_path
+                    .clone()
+                    .ok_or_else(|| "nothing on the right to sync left".to_string())?;
+                let target = entry
+                    .left_path
+                    .clone()
+                    .unwrap_or_else(|| left.join(&entry.relative));
+                (source, target, "left")
+            }
+            Some(crate::compare::SyncDirection::Right) => {
+                let source = entry
+                    .left_path
+                    .clone()
+                    .ok_or_else(|| "nothing on the left to sync right".to_string())?;
+                let target = entry
+                    .right_path
+                    .clone()
+                    .unwrap_or_else(|| right.join(&entry.relative));
+                (source, target, "right")
+            }
+            None => match entry.status {
+                crate::compare::CompareStatus::LeftOnly => (
+                    entry
+                        .left_path
+                        .clone()
+                        .ok_or_else(|| "no left source path".to_string())?,
+                    entry
+                        .right_path
+                        .clone()
+                        .unwrap_or_else(|| right.join(&entry.relative)),
+                    "right",
+                ),
+                crate::compare::CompareStatus::RightOnly => (
+                    entry
+                        .right_path
+                        .clone()
+                        .ok_or_else(|| "no right source path".to_string())?,
+                    entry
+                        .left_path
+                        .clone()
+                        .unwrap_or_else(|| left.join(&entry.relative)),
+                    "left",
+                ),
+                _ => {
+                    return Err(
+                        "entry exists on both sides; use `left` or `right` to choose a sync direction"
+                            .into(),
+                    );
+                }
+            },
+        };
+        if entry.status == crate::compare::CompareStatus::TypeDiffers {
+            return Err(format!(
+                "cannot sync across different entry types: {} (use rm/delete outside Compare first)",
+                entry.relative.display()
+            ));
+        }
+        if target.is_dir() {
+            return Err(format!(
+                "refusing to replace directory {} while syncing {}",
+                target.display(),
+                entry.relative.display()
+            ));
+        }
+        let scope_label = format!(
+            "Compare {} -> {} ({})",
+            entry.relative.display(),
+            side,
+            entry.status.label()
+        );
+        self.request_operation(
+            OperationKind::Copy,
+            vec![source],
+            target,
+            scope_label,
+            Some(pid),
+        );
+        Ok(())
     }
 
     fn operation_plan_panel_for_action(
@@ -6622,6 +6861,15 @@ impl EngawaApp {
                     }
                     _ => {}
                 },
+                PanelContent::Compare(compare) => match key.key {
+                    Key::Up => compare.move_cursor(-1),
+                    Key::Down => compare.move_cursor(1),
+                    Key::PageUp => compare.move_cursor(-(content_height as i32)),
+                    Key::PageDown => compare.move_cursor(content_height as i32),
+                    Key::Home => compare.set_cursor(0),
+                    Key::End => compare.set_cursor(usize::MAX),
+                    _ => {}
+                },
                 PanelContent::Terminal(_) => {}
                 PanelContent::Places(places) => match key.key {
                     Key::Up => {
@@ -6666,6 +6914,7 @@ impl EngawaApp {
             match &mut panel.content {
                 PanelContent::Directory(dir) => dir.ensure_cursor_visible(content_height),
                 PanelContent::FileSet(file_set) => file_set.ensure_cursor_visible(content_height),
+                PanelContent::Compare(compare) => compare.ensure_cursor_visible(content_height),
                 PanelContent::OperationPlan(plan) => plan.ensure_cursor_visible(content_height),
                 _ => {}
             }
@@ -7363,6 +7612,7 @@ impl EngawaApp {
             PanelContent::Output(output) => Some(&output.buffer),
             PanelContent::Preview(preview) => Some(&preview.buffer),
             PanelContent::Properties(properties) => Some(&properties.buffer),
+            PanelContent::Compare(compare) => Some(&compare.buffer),
             PanelContent::OperationPlan(plan) => Some(&plan.buffer),
             PanelContent::Places(places) => Some(&places.buffer),
             PanelContent::Terminal(_) => None,
@@ -7382,6 +7632,7 @@ impl EngawaApp {
             PanelContent::Output(output) => Some(&mut output.buffer),
             PanelContent::Preview(preview) => Some(&mut preview.buffer),
             PanelContent::Properties(properties) => Some(&mut properties.buffer),
+            PanelContent::Compare(compare) => Some(&mut compare.buffer),
             PanelContent::OperationPlan(plan) => Some(&mut plan.buffer),
             PanelContent::Places(places) => Some(&mut places.buffer),
             PanelContent::Terminal(_) => None,
@@ -7743,6 +7994,7 @@ impl EngawaApp {
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Preview(preview) => preview.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Properties(_) => None,
+                PanelContent::Compare(compare) => compare.buffer.hotspot_at(m.x, m.y),
                 PanelContent::OperationPlan(plan) => plan.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Places(places) => places.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
@@ -7756,6 +8008,7 @@ impl EngawaApp {
                         | HotspotAction::SearchMatch { .. }
                         | HotspotAction::FileSetEntry(_)
                         | HotspotAction::HelpEntry(_)
+                        | HotspotAction::CompareRow(_)
                         | HotspotAction::OperationPlanRow(_)
                         | HotspotAction::IpcRegion { .. }
                         | HotspotAction::Command { .. }
@@ -7825,6 +8078,7 @@ impl EngawaApp {
             PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
             PanelContent::Preview(preview) => (ScrollTarget::Preview, &preview.buffer),
             PanelContent::Properties(properties) => (ScrollTarget::Properties, &properties.buffer),
+            PanelContent::Compare(compare) => (ScrollTarget::Compare, &compare.buffer),
             PanelContent::OperationPlan(plan) => (ScrollTarget::OperationPlan, &plan.buffer),
             PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
@@ -7851,6 +8105,7 @@ impl EngawaApp {
             (PanelContent::Properties(properties), ScrollTarget::Properties) => {
                 Some(&mut properties.buffer)
             }
+            (PanelContent::Compare(compare), ScrollTarget::Compare) => Some(&mut compare.buffer),
             (PanelContent::OperationPlan(plan), ScrollTarget::OperationPlan) => {
                 Some(&mut plan.buffer)
             }
@@ -7900,6 +8155,9 @@ impl EngawaApp {
                 }
                 PanelContent::Properties(properties) => {
                     properties.buffer.scroll_by(delta);
+                }
+                PanelContent::Compare(compare) => {
+                    compare.buffer.scroll_by(delta);
                 }
                 PanelContent::OperationPlan(plan) => {
                     plan.buffer.scroll_by(delta);
@@ -8547,6 +8805,14 @@ impl EngawaApp {
                 }
                 PanelContent::Preview(_) => {}
                 PanelContent::Properties(_) => {}
+                PanelContent::Compare(compare) => {
+                    if left_button
+                        && let Some(HotspotAction::CompareRow(index)) =
+                            compare.buffer.hotspot_at(m.x, m.y)
+                    {
+                        compare.set_cursor_entry(index);
+                    }
+                }
                 PanelContent::OperationPlan(plan) => {
                     if left_button
                         && let Some(HotspotAction::OperationPlanRow(index)) =
@@ -10308,6 +10574,7 @@ impl EngawaApp {
                     PanelContent::Search(search) => search.visible_result_count(),
                     PanelContent::Help(help) => help.entries.len(),
                     PanelContent::Properties(properties) => properties.paths.len(),
+                    PanelContent::Compare(compare) => compare.entries.len(),
                     PanelContent::OperationPlan(plan) => plan.len(),
                     _ => 0,
                 };
@@ -10672,6 +10939,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::Compare(compare) => {
+                        compare.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::OperationPlan(plan) => {
                         plan.buffer.render(
                             view,
@@ -10949,6 +11226,7 @@ mod tests {
             "output",
             "preview",
             "properties",
+            "compare",
             "operation-plan",
             "terminal",
         ] {
@@ -10963,6 +11241,7 @@ mod tests {
                 "help" => "filter clear close",
                 "preview" => "pin follow close",
                 "properties" => "props close",
+                "compare" => "next prev left right sync",
                 "operation-plan" => "apply skip overwrite rename cancel",
                 "terminal" => "clear close",
                 _ => "close",
@@ -13542,7 +13821,10 @@ mod tests {
         let context = app.workspace.context_for_panel(pid).unwrap();
 
         let cmp = app.command_hint("cmp", &context);
-        assert!(cmp.contains("Compare exactly two selected files"), "{cmp}");
+        assert!(
+            cmp.contains("Open a Compare panel for exactly two selected items"),
+            "{cmp}"
+        );
         assert!(cmp.contains("unavailable"), "{cmp}");
         assert!(cmp.contains("requires exactly 2"), "{cmp}");
         let paste = app.command_hint("paste", &context);
@@ -14125,6 +14407,335 @@ mod tests {
             }
             _ => panic!("expected properties panel"),
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn wait_for_compare_loaded(app: &mut EngawaApp, panel: PanelId) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let loading = match app.workspace.panel(panel).map(|panel| &panel.content) {
+                Some(PanelContent::Compare(compare)) => compare.loading,
+                _ => panic!("expected compare panel"),
+            };
+            if !loading {
+                return;
+            }
+            app.workspace.poll_compare_panels();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compare panel timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn select_compare_entry(app: &mut EngawaApp, panel: PanelId, relative: &str) {
+        let Some(PanelContent::Compare(compare)) = app
+            .workspace
+            .panel_mut(panel)
+            .map(|panel| &mut panel.content)
+        else {
+            panic!("expected compare panel");
+        };
+        let index = compare
+            .entries
+            .iter()
+            .position(|entry| entry.relative == Path::new(relative))
+            .unwrap_or_else(|| panic!("missing compare entry {relative}"));
+        compare.set_cursor_entry(index);
+    }
+
+    #[test]
+    fn cmp_action_opens_compare_panel_for_two_selected_items() {
+        let base = temp_base("cmp-open");
+        let alpha = base.join("alpha.txt");
+        let beta = base.join("beta.txt");
+        std::fs::write(&alpha, b"alpha").unwrap();
+        std::fs::write(&beta, b"beta!").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&base);
+        let dir_panel = app.workspace.columns[0].panels[0].id;
+        if let Some(PanelContent::Directory(dir)) = app
+            .workspace
+            .panel_mut(dir_panel)
+            .map(|panel| &mut panel.content)
+        {
+            let first = dir
+                .entries
+                .iter()
+                .position(|entry| entry.name == "alpha.txt")
+                .unwrap();
+            let second = dir
+                .entries
+                .iter()
+                .position(|entry| entry.name == "beta.txt")
+                .unwrap();
+            dir.click_row(first, false, false);
+            dir.click_row(second, true, false);
+        }
+        app.workspace.focus_panel = Some(dir_panel);
+        let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+        app.execute_action("cmp", &dir_ctx).unwrap();
+        let compare_panel = app.workspace.focus_panel.expect("compare panel");
+        assert_eq!(
+            app.workspace.panel(compare_panel).unwrap().kind_name(),
+            "compare"
+        );
+        assert_eq!(
+            app.workspace.panel(compare_panel).unwrap().title(),
+            "Compare alpha.txt ↔ beta.txt"
+        );
+        assert_eq!(
+            app.workspace.panel(compare_panel).unwrap().command.text(),
+            "next prev left right sync"
+        );
+        wait_for_compare_loaded(&mut app, compare_panel);
+        match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => {
+                assert_eq!(compare.left, alpha);
+                assert_eq!(compare.right, beta);
+                assert_eq!(compare.entries.len(), 1);
+                assert_eq!(
+                    compare.entries[0].status,
+                    crate::compare::CompareStatus::Modified
+                );
+                let text = compare.buffer.text();
+                assert!(text.contains("[Modified"), "{text}");
+                assert!(text.contains("differs at byte offset"), "{text}");
+            }
+            _ => panic!("expected compare panel"),
+        }
+        let compare_ctx = app.workspace.context_for_panel(compare_panel).unwrap();
+        assert!(matches!(
+            compare_ctx,
+            InvocationContext::Panel { ref kind, .. } if kind == "compare"
+        ));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn compare_panel_navigates_modes_syncs_selectively_and_exports_differences() {
+        let base = temp_base("compare-actions");
+        let left = base.join("left");
+        let right = base.join("right");
+        std::fs::create_dir_all(left.join("nested")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"same").unwrap();
+        std::fs::write(right.join("a.txt"), b"same").unwrap();
+        std::fs::write(left.join("changed.txt"), b"left-new").unwrap();
+        std::fs::write(right.join("changed.txt"), b"right-old").unwrap();
+        std::fs::write(left.join("pull.txt"), b"left-side").unwrap();
+        std::fs::write(right.join("pull.txt"), b"right-source").unwrap();
+        std::fs::write(left.join("both.txt"), b"left-both").unwrap();
+        std::fs::write(right.join("both.txt"), b"right-both").unwrap();
+        std::fs::write(left.join("only-left.txt"), b"added").unwrap();
+        std::fs::write(right.join("only-right.txt"), b"extra").unwrap();
+        std::fs::write(left.join("nested").join("deep.txt"), b"deep").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&left);
+        let compare_panel = app
+            .workspace
+            .add_compare_panel(None, left.clone(), right.clone());
+        app.workspace.focus_panel = Some(compare_panel);
+        let mut ctx = crate::headless::HeadlessContext::new(140, 42);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        let compare_ctx = app.workspace.context_for_panel(compare_panel).unwrap();
+        let (difference_count, total_entries) =
+            match &app.workspace.panel(compare_panel).unwrap().content {
+                PanelContent::Compare(compare) => (
+                    compare
+                        .entries
+                        .iter()
+                        .filter(|entry| !entry.status.equal())
+                        .count(),
+                    compare.entries.len(),
+                ),
+                _ => panic!("expected compare panel"),
+            };
+        assert!(difference_count >= 7, "{difference_count}");
+        assert!(total_entries > difference_count);
+
+        // `next` / `prev` jump between differences and wrap around.
+        app.execute_action("next", &compare_ctx).unwrap();
+        assert!(
+            app.status.contains("Compare difference 1 of"),
+            "{}",
+            app.status
+        );
+        let first_diff_cursor = match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => compare.cursor,
+            _ => 0,
+        };
+        assert_eq!(first_diff_cursor, 1, "cursor 0 is the equal a.txt entry");
+        app.execute_action("prev", &compare_ctx).unwrap();
+        assert!(
+            app.status.contains(&format!("of {difference_count}")),
+            "{}",
+            app.status
+        );
+        let wrapped_cursor = match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => compare.cursor,
+            _ => 0,
+        };
+        assert_ne!(wrapped_cursor, first_diff_cursor);
+
+        // Differences-only filtering hides equal entries and restores on toggle.
+        app.execute_action("diff", &compare_ctx).unwrap();
+        match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => {
+                assert!(compare.only_differences);
+                assert_eq!(compare.visible_indices().len(), difference_count);
+                assert!(compare.buffer.text().contains("differences only"));
+            }
+            _ => panic!("expected compare panel"),
+        }
+        app.execute_action("diff", &compare_ctx).unwrap();
+
+        // Mode cycling runs the worker and reaches size/time modes.
+        app.execute_action("mode", &compare_ctx).unwrap();
+        assert!(app.status.contains("size"), "{}", app.status);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert!(matches!(
+            &app.workspace.panel(compare_panel).unwrap().content,
+            PanelContent::Compare(compare) if compare.mode == crate::compare::CompareMode::Size
+        ));
+        app.execute_action("mode", &compare_ctx).unwrap();
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert!(matches!(
+            &app.workspace.panel(compare_panel).unwrap().content,
+            PanelContent::Compare(compare) if compare.mode == crate::compare::CompareMode::Time
+        ));
+        app.execute_action("mode", &compare_ctx).unwrap();
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert!(matches!(
+            &app.workspace.panel(compare_panel).unwrap().content,
+            PanelContent::Compare(compare) if compare.mode == crate::compare::CompareMode::Content
+        ));
+
+        // `sync` copies an entry that exists on only one side and refreshes.
+        select_compare_entry(&mut app, compare_panel, "only-left.txt");
+        app.execute_action("sync", &compare_ctx).unwrap();
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 1);
+        let rec = app
+            .tasks
+            .wait_for(tasks[0].id, std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        app.process_background(&mut ctx);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert_eq!(
+            std::fs::read(right.join("only-left.txt")).unwrap(),
+            b"added"
+        );
+        match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => {
+                let entry = compare
+                    .entries
+                    .iter()
+                    .find(|entry| entry.relative == Path::new("only-left.txt"))
+                    .unwrap();
+                assert_eq!(entry.status, crate::compare::CompareStatus::Equal);
+            }
+            _ => panic!("expected compare panel"),
+        }
+
+        select_compare_entry(&mut app, compare_panel, "only-right.txt");
+        app.execute_action("sync", &compare_ctx).unwrap();
+        let tasks = app.tasks.snapshot();
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        app.process_background(&mut ctx);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert_eq!(
+            std::fs::read(left.join("only-right.txt")).unwrap(),
+            b"extra"
+        );
+
+        // `sync` refuses an entry present on both sides; `left`/`right` pick a
+        // destination and go through the conflict confirmation for overwrites.
+        select_compare_entry(&mut app, compare_panel, "both.txt");
+        let err = app.execute_action("sync", &compare_ctx).unwrap_err();
+        assert!(err.contains("exists on both sides"), "{err}");
+
+        select_compare_entry(&mut app, compare_panel, "changed.txt");
+        app.execute_action("right", &compare_ctx).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                purpose: ConfirmPurpose::ResolveConflict { .. },
+                ..
+            })
+        ));
+        app.submit_confirm(&mut ctx, false);
+        let tasks = app.tasks.snapshot();
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        app.process_background(&mut ctx);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert_eq!(
+            std::fs::read(right.join("changed.txt")).unwrap(),
+            b"left-new"
+        );
+
+        select_compare_entry(&mut app, compare_panel, "pull.txt");
+        app.execute_action("left", &compare_ctx).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm {
+                purpose: ConfirmPurpose::ResolveConflict { .. },
+                ..
+            })
+        ));
+        app.submit_confirm(&mut ctx, false);
+        let tasks = app.tasks.snapshot();
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        app.process_background(&mut ctx);
+        wait_for_compare_loaded(&mut app, compare_panel);
+        assert_eq!(
+            std::fs::read(left.join("pull.txt")).unwrap(),
+            b"right-source"
+        );
+
+        // Export remaining differences to a new File Set panel.
+        let mut expected = match &app.workspace.panel(compare_panel).unwrap().content {
+            PanelContent::Compare(compare) => compare.difference_paths(),
+            _ => panic!("expected compare panel"),
+        };
+        expected.sort();
+        assert!(!expected.is_empty());
+        app.execute_action("export", &compare_ctx).unwrap();
+        let file_set_panel = app.workspace.focus_panel.expect("exported file set");
+        assert_ne!(file_set_panel, compare_panel);
+        assert_eq!(
+            app.workspace.panel(file_set_panel).unwrap().kind_name(),
+            "fileset"
+        );
+        match &app.workspace.panel(file_set_panel).unwrap().content {
+            PanelContent::FileSet(set) => {
+                let mut paths = set.paths.clone();
+                paths.sort();
+                assert_eq!(paths, expected);
+            }
+            _ => panic!("expected file set panel"),
+        }
+        assert!(app.status.contains("Exported"), "{}", app.status);
         std::fs::remove_dir_all(base).unwrap();
     }
 

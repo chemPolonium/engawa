@@ -29,6 +29,7 @@ semantics.
 - [x] Richer Search results: line/column, matching-line snippets, highlighted matches, `case`/`regex`, `Files` vs `Matches`, Enter/click editor jumps
 - [x] Shared lightweight `FileView` contract (`src/file_view.rs`) for Directory / Search / File Set
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locator (`Ctrl+P` / `locate`)
+- [x] Interactive Compare panel (`cmp`): bounded background file/directory comparison, content/size/time modes, text diff and binary first-difference, differences-only, per-entry selective sync (`left`/`right`/`sync`), export differences to File Set, layout persistence
 
 ## Phase 1 — Core architecture (priority: highest)
 
@@ -123,7 +124,8 @@ semantics.
 - [ ] Dynamic Query panel with freeze-to-File-Set and readable query syntax: `ext:rs modified:today`, `size:>100MB !dir:target`, `name:*.arxml content:ECUC`, `type:file age:<7d`; complex cases can escalate to Scheme predicates
 - [ ] Shelf panel (special File Set staging area for collecting files across directories before copy/archive/hash/external commands)
 - [ ] Set operations: `freeze`, `dedup` (path), `unique` (content), `missing`, `resolve`, `group` (directory/extension/size), `stats`, `parents`, `flatten`, `pipe`; standalone save/load beyond existing export/add where useful
-- [ ] File and directory Compare panel (high priority): text diff, binary first-difference, directory structure compare, time/size/content modes, differences-only, selective sync, export differences to File Set; commands `next prev left right sync`
+- [x] File and directory Compare panel (high priority): text diff, binary first-difference, directory structure compare, time/size/content modes, differences-only, selective sync, export differences to File Set; commands `next prev left right sync` (plus optional `mode diff export`); background worker bounded to 10,000 entries per tree
+- [ ] Compare polish: bulk sync over a multi-entry selection, side-by-side aligned diff view with per-hunk apply/ignore, ignore patterns, three-way merge, copy/move/rename within Compare, and follow-up refresh controls
 - [ ] Scheme Hooks: `directory-opened`, `selection-changed`, `task-finished`, `file-saved` and variants; contextual append-only commands (e.g. Cargo/Git/image directory automations) without overwriting user command bars
 - [ ] Contextual command bars / append-only contextual commands (project-aware, trusted loading)
 - [ ] Advanced batch rename workflows (regex capture, numbering/templates, preview, conflict handling)
@@ -171,6 +173,7 @@ incremental split step. Disk Usage was deliberately dropped for expected
 performance risk (ignore Astra's suggestion for that item). Operation Plan
 panel now supports bulk selection/actions and persisted drafts. Next: continue
 splitting `app.rs`/`panels.rs` with headless regression coverage, separate
-shared resource state from panel presentation, then the Compare panel and
-the remaining shortcut/command-bar/theme polish backlog (Properties panel is
-implemented; Help shortcut hints and `|` command-bar separators are now done).
+shared resource state from panel presentation, then the remaining
+shortcut/command-bar/theme polish backlog and Compare polish (Properties panel
+and the interactive Compare panel are implemented; Help shortcut hints and `|`
+command-bar separators are now done).

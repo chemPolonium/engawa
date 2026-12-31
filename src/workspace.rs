@@ -17,8 +17,9 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{
-    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OperationPlanPanel, OutputPanel,
-    PlacesPanel, PreviewMode, PreviewPanel, PropertiesPanel, ReplPanel, SearchPanel, TasksPanel,
+    ComparePanel, DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OperationPlanPanel,
+    OutputPanel, PlacesPanel, PreviewMode, PreviewPanel, PropertiesPanel, ReplPanel, SearchPanel,
+    TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -34,6 +35,7 @@ pub enum PanelContent {
     Output(OutputPanel),
     Preview(PreviewPanel),
     Properties(PropertiesPanel),
+    Compare(ComparePanel),
     OperationPlan(OperationPlanPanel),
     Terminal(TerminalPanel),
     Places(PlacesPanel),
@@ -52,6 +54,7 @@ impl PanelContent {
             PanelContent::Output(_) => "output",
             PanelContent::Preview(_) => "preview",
             PanelContent::Properties(_) => "properties",
+            PanelContent::Compare(_) => "compare",
             PanelContent::OperationPlan(_) => "operation-plan",
             PanelContent::Terminal(_) => "terminal",
             PanelContent::Places(_) => "places",
@@ -116,6 +119,19 @@ impl Panel {
             PanelContent::Properties(properties) => {
                 format!("Properties ({})", properties.paths.len())
             }
+            PanelContent::Compare(compare) => {
+                let left = compare
+                    .left
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| compare.left.display().to_string());
+                let right = compare
+                    .right
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| compare.right.display().to_string());
+                format!("Compare {left} ↔ {right}")
+            }
             PanelContent::OperationPlan(plan) => {
                 format!("Plan {} ({})", plan.plan.kind.verb(), plan.len())
             }
@@ -152,6 +168,7 @@ impl Panel {
             "output" => "close",
             "preview" => "pin follow close",
             "properties" => "props close",
+            "compare" => "next prev left right sync",
             "operation-plan" => "apply skip overwrite rename cancel",
             "terminal" => "clear close",
             "places" => "close",
@@ -718,6 +735,18 @@ impl Workspace {
         )
     }
 
+    pub fn add_compare_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        left: PathBuf,
+        right: PathBuf,
+    ) -> PanelId {
+        self.add_panel(
+            column,
+            PanelContent::Compare(ComparePanel::new(left, right)),
+        )
+    }
+
     pub fn add_terminal_panel(
         &mut self,
         column: Option<ColumnId>,
@@ -1083,6 +1112,26 @@ impl Workspace {
         changed
     }
 
+    /// Poll compare workers and rebuild panels when results arrive.
+    pub fn poll_compare_panels(&mut self) -> bool {
+        let mut changed = false;
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Compare(compare) = &mut panel.content {
+                changed |= compare.poll_background();
+            }
+        }
+        changed
+    }
+
+    /// Restart every Compare panel after file operations changed the trees.
+    pub fn refresh_compare_panels(&mut self) {
+        for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
+            if let PanelContent::Compare(compare) = &mut panel.content {
+                compare.restart();
+            }
+        }
+    }
+
     pub fn update_task_panels(&mut self, tasks: &[crate::tasks::TaskRecord]) {
         for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
             if let PanelContent::Tasks(tasks_panel) = &mut panel.content {
@@ -1185,6 +1234,9 @@ impl Workspace {
                             .join("\n"),
                         String::new(),
                     ),
+                    PanelContent::Compare(compare) => {
+                        (String::new(), String::new(), compare.persistence_state())
+                    }
                     PanelContent::OperationPlan(plan) => {
                         (String::new(), String::new(), plan.persistence_state())
                     }
@@ -1418,6 +1470,10 @@ impl Workspace {
                         )),
                         "operation-plan" => match OperationPlanPanel::from_persistence(&third) {
                             Some(plan) => PanelContent::OperationPlan(plan),
+                            None => continue,
+                        },
+                        "compare" => match ComparePanel::from_persistence(&third) {
+                            Some(compare) => PanelContent::Compare(compare),
                             None => continue,
                         },
                         "properties" => {
@@ -1956,6 +2012,61 @@ mod tests {
                 assert!(properties.buffer.text().contains("type: file"));
             }
             _ => panic!("expected properties panel"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compare_panel_persists_paths_mode_and_filter_with_workspace() {
+        let dir = temp_dir("compare-persist");
+        let left = dir.join("left.txt");
+        let right = dir.join("right.txt");
+        std::fs::write(&left, b"left").unwrap();
+        std::fs::write(&right, b"right").unwrap();
+        let mut workspace = Workspace::new(&dir);
+        workspace.add_compare_panel(None, left.clone(), right.clone());
+        let panel_id = workspace
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::Compare(_)))
+            .map(|panel| panel.id)
+            .expect("compare panel");
+        assert_eq!(
+            workspace.panel(panel_id).unwrap().title(),
+            "Compare left.txt ↔ right.txt"
+        );
+        assert_eq!(
+            workspace.panel(panel_id).unwrap().command.text(),
+            "next prev left right sync"
+        );
+        if let Some(PanelContent::Compare(compare)) = workspace
+            .panel_mut(panel_id)
+            .map(|panel| &mut panel.content)
+        {
+            compare.cycle_mode();
+            compare.toggle_only_differences();
+        }
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&dir);
+        assert!(restored.restore_persistence(&serialized));
+        let panel = restored
+            .columns
+            .iter()
+            .flat_map(|column| column.panels.iter())
+            .find(|panel| matches!(panel.content, PanelContent::Compare(_)))
+            .expect("restored compare panel");
+        assert_eq!(panel.kind_name(), "compare");
+        assert_eq!(panel.title(), "Compare left.txt ↔ right.txt");
+        assert_eq!(panel.command.text(), "next prev left right sync");
+        match &panel.content {
+            PanelContent::Compare(compare) => {
+                assert_eq!(compare.left, left);
+                assert_eq!(compare.right, right);
+                assert_eq!(compare.mode, crate::compare::CompareMode::Size);
+                assert!(compare.only_differences);
+            }
+            _ => panic!("expected compare panel"),
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
