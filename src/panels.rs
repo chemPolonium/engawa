@@ -3,7 +3,7 @@
 //! [`LogicalBuffer`]s.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -2925,6 +2925,7 @@ pub struct HelpPanel {
     pub entries: Vec<HelpItem>,
     pub selected: usize,
     pub user_commands: Vec<String>,
+    pub shortcuts: BTreeMap<String, Vec<String>>,
     pub buffer: LogicalBuffer,
 }
 
@@ -2944,10 +2945,17 @@ impl HelpPanel {
             entries: Vec::new(),
             selected: 0,
             user_commands,
+            shortcuts: BTreeMap::new(),
             buffer,
         };
         panel.rebuild();
         panel
+    }
+
+    pub fn with_shortcuts(mut self, shortcuts: BTreeMap<String, Vec<String>>) -> Self {
+        self.shortcuts = shortcuts;
+        self.rebuild();
+        self
     }
 
     pub fn selected_name(&self) -> Option<String> {
@@ -3077,6 +3085,11 @@ impl HelpPanel {
                     flags.push_str(" [async]");
                 }
                 text.push_str(&flags);
+                if let Some(shortcuts) = self.shortcuts.get(&item.name.to_ascii_lowercase())
+                    && !shortcuts.is_empty()
+                {
+                    text.push_str(&format!("  ·  {}", shortcuts.join(", ")));
+                }
                 let line_end = text.chars().count();
                 text.push('\n');
                 spans.push(BufferSpan::new(

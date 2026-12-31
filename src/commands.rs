@@ -819,6 +819,8 @@ impl CommandToken {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandBarAnalysis {
     pub tokens: Vec<CommandToken>,
+    /// Character offsets of layout-only `|` separators.
+    pub separators: Vec<usize>,
 }
 
 impl CommandBarAnalysis {
@@ -875,7 +877,7 @@ pub fn parse_command_tokens(text: &str, defined: &BTreeSet<String>) -> Vec<Comma
     let mut buf = String::new();
     let mut count = 0usize;
     for ch in text.chars() {
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || ch == '|' {
             if let Some(s) = start.take() {
                 let valid = is_command_name(&buf);
                 tokens.push(CommandToken {
@@ -910,6 +912,12 @@ pub fn parse_command_tokens(text: &str, defined: &BTreeSet<String>) -> Vec<Comma
 pub fn analyze_command_bar(text: &str, defined: &BTreeSet<String>) -> CommandBarAnalysis {
     CommandBarAnalysis {
         tokens: parse_command_tokens(text, defined),
+        separators: text
+            .chars()
+            .enumerate()
+            .filter(|(_, ch)| *ch == '|')
+            .map(|(index, _)| index)
+            .collect(),
     }
 }
 
@@ -954,6 +962,23 @@ mod tests {
         assert!(!tokens[1].executable());
         // Text is preserved verbatim.
         assert!(tokens.iter().any(|t| t.name == "(copy)"));
+    }
+
+    #[test]
+    fn vertical_bar_is_a_layout_separator_not_a_command() {
+        let defined = names(&["copy", "refresh", "rm"]);
+        let bar = "copy | rm|refresh";
+        let tokens = parse_command_tokens(bar, &defined);
+        assert_eq!(
+            tokens.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["copy", "rm", "refresh"]
+        );
+        assert!(tokens.iter().all(CommandToken::executable));
+        let analysis = analyze_command_bar(bar, &defined);
+        assert_eq!(analysis.separators, vec![5, 9]);
+        assert!(analysis.token_at_char(5).is_none());
+        assert!(analysis.token_at_char(9).is_none());
+        assert_eq!(analysis.token_at_char(8).unwrap().name, "rm");
     }
 
     #[test]

@@ -893,6 +893,13 @@ impl EngawaApp {
                 let analysis = analyze_command_bar(&text, &self.defined);
                 let mut spans = Vec::new();
                 let mut hotspots = Vec::new();
+                for &separator in &analysis.separators {
+                    spans.push(BufferSpan::new(
+                        separator,
+                        separator + 1,
+                        Style::new().fg(p.accent).bold(),
+                    ));
+                }
                 for token in &analysis.tokens {
                     if !token.executable() {
                         spans.push(BufferSpan::new(
@@ -2722,7 +2729,8 @@ impl EngawaApp {
                     .cloned()
                     .collect();
                 let target = self.target_column_for_context(context);
-                let panel = HelpPanel::new(scope, context.clone(), user_commands);
+                let panel = HelpPanel::new(scope, context.clone(), user_commands)
+                    .with_shortcuts(self.keymap.shortcut_map());
                 self.workspace.add_help_panel(target, panel);
                 self.set_status(format!("Commands / {}", scope.label()));
             }
@@ -7223,7 +7231,8 @@ impl EngawaApp {
                             .filter(|name| !builtins.contains(*name))
                             .cloned()
                             .collect();
-                        let panel = HelpPanel::new(scope, context, user_commands);
+                        let panel = HelpPanel::new(scope, context, user_commands)
+                            .with_shortcuts(self.keymap.shortcut_map());
                         self.workspace.add_help_panel(column, panel)
                     }
                     "output" => self.workspace.add_output_panel(
@@ -11960,6 +11969,9 @@ mod tests {
                 assert!(text.contains("bren"), "{text}");
                 assert!(text.contains("wdir"), "{text}");
                 assert!(!text.contains("pause"), "{text}");
+                // Keymap shortcuts are shown inline in Help entries.
+                assert!(text.contains("Ctrl+F (Directory)"), "{text}");
+                assert!(text.contains("F5"), "{text}");
             }
             _ => panic!("expected help panel"),
         }

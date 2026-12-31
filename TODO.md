@@ -40,7 +40,7 @@ semantics.
 - [x] Quick command selector shows keymap shortcuts and refuses unavailable commands with reasons
 - [x] Configurable `Keymap`: scopes, normalized chords, default bindings, `bind-key` Scheme entry
 - [x] Route command-style shortcuts through the keymap (global + panel scopes)
-- [ ] Show keymap shortcut hints in Help panel and dynamic/status hints (quick picker already shows them)
+- [x] Show keymap shortcut hints in Help panel (inline per command, alongside quick selector hints)
 - [ ] Expand default shortcut parity toward Astra layout: `Ctrl+N` / `Ctrl+Shift+N` new panel/column, `Ctrl+Tab` recent panel, `Alt+1..9` columns, `Alt+Up/Down` panel switching, `Alt+Shift+arrows` move panel/column, `Ctrl+Enter` / `Ctrl+Shift+Enter` open in new panel/column, `Ctrl+M` maximize/restore, `Ctrl+Shift+=` balance, `Insert` toggle+next, `Ctrl+I` invert, `Ctrl+Shift+C` copypath, `F4` external editor, `F7` mkdir, `Delete` recycle, `Ctrl+D` favorite, `Ctrl+Shift+T` reopen closed panel, `F11` fullscreen
 - [ ] Keep four directory intents distinct and documented: typed characters locate, `/` filter, `Ctrl+F` recursive name search, `Ctrl+Shift+F` content search
 - [ ] Accept symbol-style `bind-key` scopes/chords/aliases and document defaults/key conflicts (Terminal still receives keys first)
@@ -104,7 +104,7 @@ semantics.
 - [ ] History panel unifying recent directories/files/commands/closed panels/operations; operation log filtering and skip/retry controls
 - [ ] Task details/retry/ETA/speed UI; Operation Plan polish (deeper inline conflict review, bulk retarget workflows) (see Phase 1 reliability)
 - [ ] Command bars:
-  - [ ] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation
+  - [x] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation, token parsing, or click hotspots
   - [ ] Local command-bar edit mode (`Ctrl+E` current bar, double-click blank bar, `Enter` apply, `Esc` revert) plus `Ctrl+Shift+E` global edit
   - [ ] Wrapping strategies: `wrap`, `compact` (single line + `…` expansion), `auto` (default based on space)
   - [ ] Review/polish default presets toward practical context (e.g. `more` in bars, `grep` in Search, `places`/`files`/`retry` where useful) while keeping defaults minimal and close discoverable
@@ -172,5 +172,5 @@ performance risk (ignore Astra's suggestion for that item). Operation Plan
 panel now supports bulk selection/actions and persisted drafts. Next: continue
 splitting `app.rs`/`panels.rs` with headless regression coverage, separate
 shared resource state from panel presentation, then the Compare panel and
-the shortcut/command-bar/theme polish backlog (Properties panel is now
-implemented, with detailed Git/encoding polish left).
+the remaining shortcut/command-bar/theme polish backlog (Properties panel is
+implemented; Help shortcut hints and `|` command-bar separators are now done).

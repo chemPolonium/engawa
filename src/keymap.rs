@@ -4,7 +4,7 @@
 //! Panel-specific scopes are checked before the column/global fallback, and
 //! command execution still goes through the unified dispatcher.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use canvat::{Key, KeyEvent};
 
@@ -311,6 +311,22 @@ impl Keymap {
         shortcuts.dedup();
         shortcuts.into_iter().map(|(_, label)| label).collect()
     }
+
+    /// All bound shortcuts grouped by command name (used by Help hints).
+    pub fn shortcut_map(&self) -> BTreeMap<String, Vec<String>> {
+        let commands: std::collections::BTreeSet<String> = self
+            .bindings
+            .values()
+            .map(|command| command.to_ascii_lowercase())
+            .collect();
+        commands
+            .into_iter()
+            .map(|command| {
+                let shortcuts = self.shortcuts_for_command(&command);
+                (command, shortcuts)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -398,5 +414,8 @@ mod tests {
             map.shortcuts_for_command("collect"),
             vec!["Ctrl+G (Directory)", "Ctrl+G (File Set)", "Ctrl+G (Search)"]
         );
+        let all = map.shortcut_map();
+        assert_eq!(all.get("locate"), Some(&vec!["Ctrl+P".to_string()]));
+        assert_eq!(all.get("more"), Some(&vec!["Ctrl+Shift+P".to_string()]));
     }
 }
