@@ -5,6 +5,7 @@ pub mod app;
 pub mod buffer;
 pub mod commands;
 pub mod dispatch;
+pub mod file_view;
 pub mod fs_ops;
 pub mod headless;
 pub mod ipc;

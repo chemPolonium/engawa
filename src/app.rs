@@ -16,6 +16,7 @@ use crate::commands::{InvocationContext, analyze_command_bar, is_command_name};
 use crate::dispatch::{
     ActionRequest, ActionSource, CommandAvailability, check_context_availability, command_summary,
 };
+use crate::file_view::{FileView, FileViewKind, FileViewOpenTarget};
 use crate::fs_ops::{SearchHit, SearchOptions};
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse, IpcValue, PanelInfo};
 use crate::keymap::{KeyChord, KeyScope, Keymap};
@@ -1599,15 +1600,18 @@ impl EngawaApp {
         None
     }
 
+    fn panel_is_file_view(&self, pid: PanelId) -> bool {
+        self.workspace
+            .panel(pid)
+            .is_some_and(|panel| panel.content.is_file_view())
+    }
+
     fn file_scope_panel_for_context(&self, context: &InvocationContext) -> Result<PanelId, String> {
         if let Some(pid) = Self::context_panel_id(context) {
             let Some(panel) = self.workspace.panel(pid) else {
                 return Err("context panel no longer exists".into());
             };
-            return if matches!(
-                panel.content,
-                PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
-            ) {
+            return if panel.content.is_file_view() {
                 Ok(pid)
             } else {
                 Err("command requires a directory, file set, or search panel".into())
@@ -1615,14 +1619,7 @@ impl EngawaApp {
         }
         if matches!(context, InvocationContext::Global) {
             if let Some(pid) = self.workspace.focus_panel
-                && self.workspace.panel(pid).is_some_and(|panel| {
-                    matches!(
-                        panel.content,
-                        PanelContent::Directory(_)
-                            | PanelContent::FileSet(_)
-                            | PanelContent::Search(_)
-                    )
-                })
+                && self.panel_is_file_view(pid)
             {
                 return Ok(pid);
             }
@@ -1646,92 +1643,45 @@ impl EngawaApp {
         let Some(panel) = self.workspace.panel(pid) else {
             return Err("panel no longer exists".into());
         };
-        match &panel.content {
-            PanelContent::Directory(dir) => {
-                if !dir.selected.is_empty() {
-                    let paths = dir.selected_paths();
-                    if !paths.is_empty() {
-                        return Ok(FileScope {
-                            panel: pid,
-                            source: FileScopeSource::Directory,
-                            kind: FileScopeKind::Selection,
-                            paths,
-                            hidden_selected: Vec::new(),
-                        });
-                    }
-                }
-                let paths: Vec<PathBuf> = dir.cursor_path().into_iter().collect();
-                if paths.is_empty() {
-                    Err("directory has no entries".into())
-                } else {
-                    Ok(FileScope {
-                        panel: pid,
-                        source: FileScopeSource::Directory,
-                        kind: FileScopeKind::Cursor,
-                        paths,
-                        hidden_selected: Vec::new(),
-                    })
-                }
-            }
-            PanelContent::FileSet(file_set) => {
-                if !file_set.selected.is_empty() {
-                    let paths = file_set.selected_paths();
-                    if !paths.is_empty() {
-                        return Ok(FileScope {
-                            panel: pid,
-                            source: FileScopeSource::FileSet,
-                            kind: FileScopeKind::Selection,
-                            paths,
-                            hidden_selected: Vec::new(),
-                        });
-                    }
-                }
-                let paths: Vec<PathBuf> = file_set.selected_path().cloned().into_iter().collect();
-                if paths.is_empty() {
-                    Err("file set is empty".into())
-                } else {
-                    Ok(FileScope {
-                        panel: pid,
-                        source: FileScopeSource::FileSet,
-                        kind: FileScopeKind::Cursor,
-                        paths,
-                        hidden_selected: Vec::new(),
-                    })
-                }
-            }
-            PanelContent::Search(search) => {
-                if !search.selected.is_empty() {
-                    let paths = search.visible_selected_paths();
-                    let hidden_selected = search.hidden_selected_paths();
-                    if paths.is_empty() {
-                        return Err(format!(
-                            "{} selected item(s) are hidden by the current filter; clear the filter to operate on them",
-                            hidden_selected.len()
-                        ));
-                    }
-                    return Ok(FileScope {
-                        panel: pid,
-                        source: FileScopeSource::Search,
-                        kind: FileScopeKind::Selection,
-                        paths,
-                        hidden_selected,
-                    });
-                }
-                let paths: Vec<PathBuf> = search.cursor_path().into_iter().collect();
-                if paths.is_empty() {
-                    Err("no search result selected".into())
-                } else {
-                    Ok(FileScope {
-                        panel: pid,
-                        source: FileScopeSource::Search,
-                        kind: FileScopeKind::Cursor,
-                        paths,
-                        hidden_selected: Vec::new(),
-                    })
-                }
-            }
-            _ => Err("command requires a directory, file set, or search panel".into()),
+        let Some(view) = panel.content.file_view() else {
+            return Err("command requires a directory, file set, or search panel".into());
+        };
+        let source = match view.kind() {
+            FileViewKind::Directory => FileScopeSource::Directory,
+            FileViewKind::Search => FileScopeSource::Search,
+            FileViewKind::FileSet => FileScopeSource::FileSet,
+        };
+        let selection = view.selection();
+        if selection.explicit && selection.paths.is_empty() && view.kind() == FileViewKind::Search {
+            return Err(format!(
+                "{} selected item(s) are hidden by the current filter; clear the filter to operate on them",
+                selection.hidden_selected.len()
+            ));
         }
+        let paths = if selection.paths.is_empty() {
+            view.cursor_path().into_iter().collect()
+        } else {
+            selection.paths
+        };
+        if paths.is_empty() {
+            return Err(match source {
+                FileScopeSource::Directory => "directory has no entries",
+                FileScopeSource::FileSet => "file set is empty",
+                FileScopeSource::Search => "no search result selected",
+            }
+            .into());
+        }
+        Ok(FileScope {
+            panel: pid,
+            source,
+            kind: if selection.explicit {
+                FileScopeKind::Selection
+            } else {
+                FileScopeKind::Cursor
+            },
+            paths,
+            hidden_selected: selection.hidden_selected,
+        })
     }
 
     fn resolve_file_scope(&self, context: &InvocationContext) -> Result<FileScope, String> {
@@ -1915,42 +1865,32 @@ impl EngawaApp {
         let Some(panel) = self.workspace.panel(pid) else {
             return Err("panel no longer exists".into());
         };
-        if matches!(
-            panel.content,
-            PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
-        ) {
+        if panel.content.is_file_view() {
             Ok(pid)
         } else {
             Err("selection requires a directory, file set, or search panel".into())
         }
     }
 
-    fn apply_selection_all(&mut self, context: &InvocationContext) -> Result<usize, String> {
+    fn file_view_mut_for_selection(
+        &mut self,
+        context: &InvocationContext,
+    ) -> Result<&mut dyn FileView, String> {
         let pid = self.selection_panel_id(context)?;
-        let panel = self
-            .workspace
+        self.workspace
             .panel_mut(pid)
-            .ok_or_else(|| "panel no longer exists".to_string())?;
-        match &mut panel.content {
-            PanelContent::Directory(dir) => Ok(dir.select_all()),
-            PanelContent::FileSet(file_set) => Ok(file_set.select_all()),
-            PanelContent::Search(search) => Ok(search.select_all()),
-            _ => Err("selection requires a directory, file set, or search panel".into()),
-        }
+            .and_then(|panel| panel.content.file_view_mut())
+            .ok_or_else(|| "selection requires a directory, file set, or search panel".into())
+    }
+
+    fn apply_selection_all(&mut self, context: &InvocationContext) -> Result<usize, String> {
+        Ok(self.file_view_mut_for_selection(context)?.select_all())
     }
 
     fn apply_selection_invert(&mut self, context: &InvocationContext) -> Result<usize, String> {
-        let pid = self.selection_panel_id(context)?;
-        let panel = self
-            .workspace
-            .panel_mut(pid)
-            .ok_or_else(|| "panel no longer exists".to_string())?;
-        match &mut panel.content {
-            PanelContent::Directory(dir) => Ok(dir.invert_selection()),
-            PanelContent::FileSet(file_set) => Ok(file_set.invert_selection()),
-            PanelContent::Search(search) => Ok(search.invert_selection()),
-            _ => Err("selection requires a directory, file set, or search panel".into()),
-        }
+        Ok(self
+            .file_view_mut_for_selection(context)?
+            .invert_selection())
     }
 
     fn apply_select_pattern(
@@ -1959,15 +1899,14 @@ impl EngawaApp {
         pattern: &str,
         regex: bool,
     ) -> Result<usize, String> {
-        let Some(panel) = self.workspace.panel_mut(panel) else {
+        let Some(view) = self
+            .workspace
+            .panel_mut(panel)
+            .and_then(|panel| panel.content.file_view_mut())
+        else {
             return Err("panel no longer exists".into());
         };
-        match &mut panel.content {
-            PanelContent::Directory(dir) => dir.select_matching(pattern, regex),
-            PanelContent::FileSet(file_set) => file_set.select_matching(pattern, regex),
-            PanelContent::Search(search) => search.select_matching(pattern, regex),
-            _ => Err("selection requires a directory, file set, or search panel".into()),
-        }
+        view.select_matching(pattern, regex)
     }
 
     fn find_other_fileset_paths(&self, current: PanelId) -> Option<Vec<PathBuf>> {
@@ -2682,27 +2621,11 @@ impl EngawaApp {
             }
             "preview" => {
                 let source = Self::context_panel_id(context)
-                    .filter(|pid| {
-                        self.workspace.panel(*pid).is_some_and(|panel| {
-                            matches!(
-                                panel.content,
-                                PanelContent::Directory(_)
-                                    | PanelContent::FileSet(_)
-                                    | PanelContent::Search(_)
-                            )
-                        })
-                    })
+                    .filter(|pid| self.panel_is_file_view(*pid))
                     .or_else(|| {
-                        self.workspace.focus_panel.filter(|pid| {
-                            self.workspace.panel(*pid).is_some_and(|panel| {
-                                matches!(
-                                    panel.content,
-                                    PanelContent::Directory(_)
-                                        | PanelContent::FileSet(_)
-                                        | PanelContent::Search(_)
-                                )
-                            })
-                        })
+                        self.workspace
+                            .focus_panel
+                            .filter(|pid| self.panel_is_file_view(*pid))
                     });
                 let source_path = source.and_then(|pid| self.workspace.cursor_path_for_panel(pid));
                 let id = if let Some(pid) = self.workspace.preview_panel() {
@@ -2772,16 +2695,7 @@ impl EngawaApp {
             }
             "follow" => {
                 let context_pid = Self::context_panel_id(context);
-                let file_view = context_pid.filter(|pid| {
-                    self.workspace.panel(*pid).is_some_and(|panel| {
-                        matches!(
-                            panel.content,
-                            PanelContent::Directory(_)
-                                | PanelContent::FileSet(_)
-                                | PanelContent::Search(_)
-                        )
-                    })
-                });
+                let file_view = context_pid.filter(|pid| self.panel_is_file_view(*pid));
                 let preview_pid = context_pid
                     .filter(|pid| {
                         self.workspace.panel(*pid).is_some_and(|panel| {
@@ -2790,16 +2704,10 @@ impl EngawaApp {
                     })
                     .or_else(|| self.workspace.preview_panel())
                     .ok_or_else(|| "no Preview panel; run `preview` first".to_string())?;
-                let focus_source = self.workspace.focus_panel.filter(|pid| {
-                    self.workspace.panel(*pid).is_some_and(|panel| {
-                        matches!(
-                            panel.content,
-                            PanelContent::Directory(_)
-                                | PanelContent::FileSet(_)
-                                | PanelContent::Search(_)
-                        )
-                    })
-                });
+                let focus_source = self
+                    .workspace
+                    .focus_panel
+                    .filter(|pid| self.panel_is_file_view(*pid));
                 let current_source = self
                     .workspace
                     .panel(preview_pid)
@@ -2807,16 +2715,7 @@ impl EngawaApp {
                         PanelContent::Preview(preview) => preview.follow_source,
                         _ => None,
                     })
-                    .filter(|source| {
-                        self.workspace.panel(*source).is_some_and(|panel| {
-                            matches!(
-                                panel.content,
-                                PanelContent::Directory(_)
-                                    | PanelContent::FileSet(_)
-                                    | PanelContent::Search(_)
-                            )
-                        })
-                    });
+                    .filter(|source| self.panel_is_file_view(*source));
                 let source = file_view.or(current_source).or(focus_source);
                 let path = source.and_then(|source| self.workspace.cursor_path_for_panel(source));
                 if let Some(panel) = self.workspace.panel_mut(preview_pid)
@@ -3906,33 +3805,36 @@ impl EngawaApp {
     }
 
     fn open_directory_cursor(&mut self, pid: PanelId) -> Result<(), String> {
-        let Some((column, entry_path, is_dir)) = ({
-            let Some((ci, _)) = self.workspace.panel_location(pid) else {
-                return Err("directory panel no longer exists".into());
-            };
-            let column = self.workspace.columns[ci].id;
-            let entry = match self.workspace.panel(pid).map(|p| &p.content) {
-                Some(PanelContent::Directory(dir)) => {
-                    dir.cursor_entry().map(|e| (e.path.clone(), e.is_dir))
-                }
-                _ => None,
-            };
-            entry.map(|(path, is_dir)| (column, path, is_dir))
-        }) else {
-            return Err("no item selected".into());
+        let target = self
+            .workspace
+            .panel(pid)
+            .and_then(|panel| panel.content.file_view())
+            .and_then(|view| view.open_target())
+            .ok_or_else(|| "no item selected".to_string())?;
+        self.open_file_view_target(pid, target)
+    }
+
+    /// Activate the cursor item of a Directory / Search / File Set panel via
+    /// the shared [`FileView`] contract.
+    fn activate_file_view(&mut self, pid: PanelId) -> Result<(), String> {
+        let Some(target) = self
+            .workspace
+            .panel(pid)
+            .and_then(|panel| panel.content.file_view())
+            .and_then(|view| view.open_target())
+        else {
+            return Ok(());
         };
-        if is_dir {
-            if let Some(panel) = self.workspace.panel_mut(pid)
-                && let PanelContent::Directory(dir) = &mut panel.content
-            {
-                dir.set_path(&entry_path);
-            }
-            self.workspace.note_directory_visit(&entry_path);
-            self.set_status(format!("Directory: {}", entry_path.display()));
-            Ok(())
-        } else {
-            self.open_path(&entry_path, Some(column), Some(pid))
-        }
+        self.open_file_view_target(pid, target)
+    }
+
+    fn open_file_view_target(
+        &mut self,
+        pid: PanelId,
+        target: FileViewOpenTarget,
+    ) -> Result<(), String> {
+        let column = self.workspace.panel_column(pid);
+        self.open_path_at(&target.path, column, Some(pid), target.location())
     }
 
     fn open_path(
@@ -6107,9 +6009,7 @@ impl EngawaApp {
         let content_height = layout.panel(pid).map(|p| p.content.h).unwrap_or(10).max(1);
         let mut status_update: Option<String> = None;
         let mut visited_directory: Option<PathBuf> = None;
-        let mut open_dir = false;
-        let mut open_path_from_panel: Option<PathBuf> = None;
-        let mut open_location: Option<OpenLocation> = None;
+        let mut activate_file_view = false;
         let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut submit_repl = false;
         let mut parent_dir = false;
@@ -6172,7 +6072,7 @@ impl EngawaApp {
                                         Some(format!("Go to: {}", dir.type_ahead_query()));
                                 }
                             }
-                            Key::Enter => open_dir = true,
+                            Key::Enter => activate_file_view = true,
                             Key::Backspace => parent_dir = true,
                             Key::Esc => dir.clear_selection(),
                             Key::Delete => {
@@ -6242,14 +6142,7 @@ impl EngawaApp {
                     Key::Home => search.move_cursor(i32::MIN),
                     Key::End => search.move_cursor(i32::MAX),
                     Key::Enter if !key.ctrl && !key.alt => {
-                        if let Some(hit) = search.cursor_match() {
-                            open_path_from_panel = Some(hit.path.clone());
-                            if let (Some(line), Some(column)) = (hit.line, hit.column) {
-                                open_location = Some((line, column, hit.match_len));
-                            }
-                        } else if let Some(path) = search.cursor_path() {
-                            open_path_from_panel = Some(path);
-                        }
+                        activate_file_view = true;
                     }
                     _ => {}
                 },
@@ -6264,9 +6157,7 @@ impl EngawaApp {
                         file_set.move_cursor(max);
                     }
                     Key::Enter => {
-                        if let Some(path) = file_set.selected_path().cloned() {
-                            open_path_from_panel = Some(path);
-                        }
+                        activate_file_view = true;
                     }
                     _ => {}
                 },
@@ -6382,14 +6273,8 @@ impl EngawaApp {
                 _ => {}
             }
         }
-        if open_dir && let Err(err) = self.open_directory_cursor(pid) {
+        if activate_file_view && let Err(err) = self.activate_file_view(pid) {
             self.set_error(err);
-        }
-        if let Some(path) = open_path_from_panel {
-            let column = self.workspace.panel_column(pid);
-            if let Err(err) = self.open_path_at(&path, column, Some(pid), open_location) {
-                self.set_error(err);
-            }
         }
         if rename_cursor {
             self.begin_inline_rename(pid);
@@ -7864,12 +7749,7 @@ impl EngawaApp {
         };
         self.workspace
             .panel(pid)
-            .map(|panel| match &panel.content {
-                PanelContent::Directory(dir) => dir.selected.len(),
-                PanelContent::FileSet(file_set) => file_set.selected.len(),
-                PanelContent::Search(search) => search.selected.len(),
-                _ => 0,
-            })
+            .and_then(|panel| panel.content.file_view().map(|view| view.selected_count()))
             .unwrap_or(0)
     }
 
@@ -8048,13 +7928,12 @@ impl EngawaApp {
             return;
         }
         let mut open_cursor = false;
+        let mut activate_file_view = false;
         let mut task_action: Option<(u64, TaskHotspot)> = None;
         let mut ipc_region: Option<String> = None;
         let mut navigated_path: Option<PathBuf> = None;
         let mut navigated_place: Option<PathBuf> = None;
         let mut edit_path_panel: Option<PanelId> = None;
-        let mut search_open: Option<(PathBuf, Option<OpenLocation>)> = None;
-        let mut file_set_open: Option<PathBuf> = None;
         let mut help_execute: Option<(String, InvocationContext)> = None;
         let mut pending_paths: Option<Vec<PathBuf>> = None;
         let mut handle_edit = false;
@@ -8159,20 +8038,15 @@ impl EngawaApp {
                                     search.click_path(&path, m.ctrl, m.shift);
                                 } else {
                                     search.click_path(&path, false, false);
-                                    search_open = Some((path, None));
+                                    activate_file_view = true;
                                 }
                             }
                             Some(HotspotAction::SearchMatch { index }) => {
-                                if let Some(hit) = search.hits.get(index).cloned() {
-                                    if m.ctrl || m.shift {
-                                        search.click_hit(index, m.ctrl, m.shift);
-                                    } else {
-                                        search.click_hit(index, false, false);
-                                        let location = hit
-                                            .location()
-                                            .map(|(line, column)| (line, column, hit.match_len));
-                                        search_open = Some((hit.path, location));
-                                    }
+                                if m.ctrl || m.shift {
+                                    search.click_hit(index, m.ctrl, m.shift);
+                                } else if search.hits.get(index).is_some() {
+                                    search.click_hit(index, false, false);
+                                    activate_file_view = true;
                                 }
                             }
                             Some(HotspotAction::IpcRegion { command }) => {
@@ -8188,9 +8062,9 @@ impl EngawaApp {
                             Some(HotspotAction::FileSetEntry(index)) => {
                                 if m.ctrl || m.shift {
                                     file_set.click_row(index, m.ctrl, m.shift);
-                                } else if let Some(path) = file_set.paths.get(index).cloned() {
+                                } else if index < file_set.paths.len() {
                                     file_set.click_row(index, false, false);
-                                    file_set_open = Some(path);
+                                    activate_file_view = true;
                                 }
                             }
                             Some(HotspotAction::IpcRegion { command }) => {
@@ -8299,17 +8173,8 @@ impl EngawaApp {
                 self.set_error(err);
             }
         }
-        if let Some((path, location)) = search_open {
-            let column = self.workspace.panel_column(pid);
-            if let Err(err) = self.open_path_at(&path, column, Some(pid), location) {
-                self.set_error(err);
-            }
-        }
-        if let Some(path) = file_set_open {
-            let column = self.workspace.panel_column(pid);
-            if let Err(err) = self.open_path(&path, column, Some(pid)) {
-                self.set_error(err);
-            }
+        if activate_file_view && let Err(err) = self.activate_file_view(pid) {
+            self.set_error(err);
         }
         if let Some((name, target_context)) = help_execute
             && let Err(err) = self.dispatch_action(ActionRequest::new(

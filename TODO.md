@@ -30,7 +30,8 @@ shared command/dispatch/operation pipeline.
 - [ ] Show/update shortcut hints from keymap or Help
 
 ### 2. Resource / Buffer / Panel boundaries
-- [ ] Define a lightweight `FileView` contract shared by Directory / Search / File Set (paths, cursor, selection, filter, refresh, open)
+- [x] Define a lightweight `FileView` contract shared by Directory / Search / File Set (visible paths, cursor, unified selection, optional filter, refresh, open target)
+- [x] Route app busy/selection/scope/activation, preview follow/sync, and refresh through `FileView` (`src/file_view.rs`) while keeping panel-specific behavior local
 - [ ] Separate resource state from panel presentation where practical (shared directory views, multiple views on one directory)
 - [ ] Keep panel-specific behavior/state local; avoid a heavy inheritance hierarchy
 
@@ -117,6 +118,8 @@ reliability) and Phase 2 items for the persistent Preview panel
 (Follow/Pin/Manual, text/JSON/CSV/image/ZIP/directory/hex previews, F3,
 layout persistence) plus richer Search results (match line/column snippets,
 highlighting, case/regex modes, Files/Matches views, editor jumps).
-Next: remaining Phase 1 architecture work (Resource/Buffer/Panel boundary,
-splitting `app.rs`/`panels.rs`, Operation Plan panel) or the quick command/file
-pickers and Properties/Disk Usage panels.
+Completed the lightweight `FileView` contract (`src/file_view.rs`) and routed
+unified scope, selection commands, activation, preview follow/sync, and refresh
+through it. Next: remaining Phase 1 architecture work (separate resource state
+from panel presentation, incremental split of `app.rs`/`panels.rs`, Operation
+Plan panel) or the quick command/file pickers and Properties/Disk Usage panels.

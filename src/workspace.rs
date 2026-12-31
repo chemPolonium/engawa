@@ -11,6 +11,7 @@ use canvat::{Rect, RepaintHandle, text_width};
 
 use crate::buffer::LogicalBuffer;
 use crate::commands::InvocationContext;
+use crate::file_view::FileView;
 use crate::layout::{
     ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
     compute_layout,
@@ -55,6 +56,30 @@ impl PanelContent {
 
     pub fn is_editor(&self) -> bool {
         matches!(self, PanelContent::Editor(_))
+    }
+
+    /// Borrow this panel as a file-collection view when it is a Directory,
+    /// Search, or File Set panel.
+    pub fn file_view(&self) -> Option<&dyn FileView> {
+        match self {
+            PanelContent::Directory(dir) => Some(dir),
+            PanelContent::Search(search) => Some(search),
+            PanelContent::FileSet(file_set) => Some(file_set),
+            _ => None,
+        }
+    }
+
+    pub fn file_view_mut(&mut self) -> Option<&mut dyn FileView> {
+        match self {
+            PanelContent::Directory(dir) => Some(dir),
+            PanelContent::Search(search) => Some(search),
+            PanelContent::FileSet(file_set) => Some(file_set),
+            _ => None,
+        }
+    }
+
+    pub fn is_file_view(&self) -> bool {
+        self.file_view().is_some()
     }
 }
 
@@ -466,21 +491,12 @@ impl Workspace {
     }
 
     pub fn cursor_path_for_panel(&self, panel: PanelId) -> Option<PathBuf> {
-        match &self.panel(panel)?.content {
-            PanelContent::Directory(dir) => dir.cursor_path(),
-            PanelContent::FileSet(set) => set.selected_path().cloned(),
-            PanelContent::Search(search) => search.cursor_path(),
-            _ => None,
-        }
+        self.panel(panel)?.content.file_view()?.cursor_path()
     }
 
     fn is_file_cursor_panel(&self, panel: PanelId) -> bool {
-        self.panel(panel).is_some_and(|panel| {
-            matches!(
-                panel.content,
-                PanelContent::Directory(_) | PanelContent::FileSet(_) | PanelContent::Search(_)
-            )
-        })
+        self.panel(panel)
+            .is_some_and(|panel| panel.content.is_file_view())
     }
 
     /// Refresh Follow/Pin/Manual preview panels without changing focus.
@@ -491,14 +507,7 @@ impl Workspace {
             self.columns
                 .iter()
                 .flat_map(|column| column.panels.iter())
-                .find(|panel| {
-                    matches!(
-                        panel.content,
-                        PanelContent::Directory(_)
-                            | PanelContent::FileSet(_)
-                            | PanelContent::Search(_)
-                    )
-                })
+                .find(|panel| panel.content.is_file_view())
                 .map(|panel| panel.id)
         });
         let ids: Vec<PanelId> = self
@@ -1017,12 +1026,8 @@ impl Workspace {
 
     pub fn refresh_directories(&mut self) {
         for panel in self.columns.iter_mut().flat_map(|c| c.panels.iter_mut()) {
-            match &mut panel.content {
-                PanelContent::Directory(dir) => dir.refresh(),
-                PanelContent::FileSet(file_set) => {
-                    file_set.refresh_existence();
-                }
-                _ => {}
+            if let Some(view) = panel.content.file_view_mut() {
+                view.refresh();
             }
         }
     }
