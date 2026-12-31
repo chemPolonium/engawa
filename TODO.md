@@ -17,6 +17,7 @@ semantics.
 - [x] Unified file scope across Directory / File Set / Search: explicit selection → cursor item; never implicit whole set / all results
 - [x] Explicit whole File Set operations report scope and count (`export`, `clear`, set algebra)
 - [x] Unified `FileOperationPlan` for `cp`/`mv`/`rm`, drag move/copy/link, and paste; dangerous confirmations list scope/count/objects/target
+- [x] Operation Plan panel for complex multi-entry plans (`apply`, `skip`, `overwrite`, `rename`, `cancel`)
 - [x] Hidden selected search results are ignored and reported; hidden-only selections are refused
 - [x] File Sets: add/remove, union/intersect/exclude, persistence, search/directory conversion, Scheme file predicates
 - [x] `HeadlessSession` / headless context for automation and rendered-frame tests
@@ -69,7 +70,7 @@ semantics.
 - [x] External-modification consistency: directory entry metadata signature polling (files up to 1024 entries) + File Set existence polling + refresh after task completion
 - [x] Post-copy verification (written byte length, recursive destination tree/link verification)
 - [x] Safer conditional undo for move/copy: refuse if destination/content changed or source path occupied; non-overwriting copy/move tasks attach destination fingerprints; a persisted operation journal (`src/operation_journal.rs`) restores undo metadata across sessions
-- [ ] Operation Plan panel (★★★★★) for complex plans: review target paths, exclude entries, resolve conflicts, edit targets, show expected space and irreversible steps; commands `apply skip overwrite rename cancel`
+- [x] Operation Plan panel (★★★★★) for complex (multi-entry) plans: review source/target paths and states, `skip` entries, `overwrite` conflicts, `rename`/retarget entries, show estimated bytes and irreversible warnings; commands `apply skip overwrite rename cancel`; simple single-entry plans keep the compact modal flows
 - [ ] Task improvements: retry / retry failed files only, task details and per-task logs, remaining time, live speed, completed file count, open source/destination directory, reorder queue, priorities, bandwidth limit, resumable large-file copy, disk/resource-aware concurrency scheduling
 
 ### 5. Mouse & interaction consistency
@@ -99,7 +100,7 @@ semantics.
 - [ ] Native Windows file clipboard (`CF_HDROP`) alongside text path clipboard, cross-app drag/drop; clarify/unify Directory `Ctrl+C`/`Ctrl+X` file vs path semantics and `Ctrl+Shift+C` copypath
 - [x] Persisted operation journal and safe conditional undo for rename and non-overwriting copy/move tasks
 - [ ] History panel unifying recent directories/files/commands/closed panels/operations; operation log filtering and skip/retry controls
-- [ ] Task details/retry/ETA/speed UI and Operation Plan/conflict panel integration (see Phase 1 reliability)
+- [ ] Task details/retry/ETA/speed UI; Operation Plan polish (bulk selection/actions, persisted draft plans, deeper conflict review) (see Phase 1 reliability)
 - [ ] Command bars:
   - [ ] Lightweight visual grouping separators (`up view find | cp mv ren | mkdir touch`) that do not participate in Scheme evaluation
   - [ ] Local command-bar edit mode (`Ctrl+E` current bar, double-click blank bar, `Enter` apply, `Esc` revert) plus `Ctrl+Shift+E` global edit
@@ -167,6 +168,6 @@ integrated above. Extracted cohesive modules from `app.rs` (`file_view.rs`,
 incremental split step. Disk Usage was deliberately dropped for expected
 performance risk (ignore Astra's suggestion for that item). Next: continue
 splitting `app.rs`/`panels.rs` with headless regression coverage, separate
-shared resource state from panel presentation, and build the Operation Plan
-panel, then Properties / Compare panels and the shortcut/command-bar/theme
-polish backlog.
+shared resource state from panel presentation, and extend the Operation Plan
+panel (bulk actions/persisted drafts), then Properties / Compare panels and
+the shortcut/command-bar/theme polish backlog.

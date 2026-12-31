@@ -15,6 +15,7 @@ use crate::buffer::{
 };
 use crate::commands::{COMMAND_CATALOG, CommandContext, InvocationContext};
 use crate::fs_ops::{self, DirEntry, SearchHit, SearchOptions, format_size};
+use crate::operation_plan::{FileOperationPlan, OperationKind, PlanEntry, PlanEntryState};
 use crate::tasks::{TaskKind, TaskRecord, TaskStatus, TaskUnit};
 
 fn palette() -> Theme {
@@ -3106,6 +3107,221 @@ impl HelpPanel {
             self.buffer
                 .ensure_logical_row_visible(self.selected, height);
         }
+    }
+}
+
+/// Interactive review buffer for a `FileOperationPlan`. Entries can be
+/// skipped, conflicting targets overwritten, and target paths edited before
+/// `apply` dispatches the plan.
+pub struct OperationPlanPanel {
+    pub plan: FileOperationPlan,
+    pub cursor: usize,
+    pub buffer: LogicalBuffer,
+    result_start_row: usize,
+}
+
+impl OperationPlanPanel {
+    pub fn new(plan: FileOperationPlan) -> Self {
+        let mut buffer = LogicalBuffer::readonly();
+        buffer.set_wrap(true);
+        buffer.set_show_scrollbar(true);
+        let mut panel = Self {
+            plan,
+            cursor: 0,
+            buffer,
+            result_start_row: 0,
+        };
+        panel.rebuild();
+        panel
+    }
+
+    pub fn len(&self) -> usize {
+        self.plan.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plan.entries.is_empty()
+    }
+
+    pub fn current_entry(&self) -> Option<&PlanEntry> {
+        self.plan.entries.get(self.cursor)
+    }
+
+    pub fn move_cursor(&mut self, delta: i32) {
+        if self.plan.entries.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let max = self.plan.entries.len().saturating_sub(1) as i32;
+        self.cursor = (self.cursor as i32 + delta).clamp(0, max) as usize;
+        self.rebuild();
+        self.ensure_cursor_visible(self.buffer.last_content_height());
+    }
+
+    pub fn set_cursor(&mut self, index: usize) {
+        if self.plan.entries.is_empty() {
+            self.cursor = 0;
+        } else {
+            self.cursor = index.min(self.plan.entries.len() - 1);
+        }
+        self.rebuild();
+        self.ensure_cursor_visible(self.buffer.last_content_height());
+    }
+
+    pub fn ensure_cursor_visible(&mut self, height: u16) {
+        if height > 0 && !self.plan.entries.is_empty() {
+            self.buffer
+                .ensure_logical_row_visible(self.result_start_row + self.cursor, height);
+        }
+    }
+
+    pub fn toggle_skip(&mut self) -> Result<&'static str, String> {
+        let Some(entry) = self.plan.entries.get_mut(self.cursor) else {
+            return Err("no plan entry selected".into());
+        };
+        if entry.state == PlanEntryState::Skip {
+            entry.state = PlanEntryState::Pending;
+            self.rebuild();
+            Ok("included")
+        } else {
+            entry.state = PlanEntryState::Skip;
+            self.rebuild();
+            Ok("skipped")
+        }
+    }
+
+    pub fn toggle_overwrite(&mut self) -> Result<&'static str, String> {
+        if self.plan.kind == OperationKind::Delete {
+            return Err("delete entries have no overwrite target".into());
+        }
+        let Some(entry) = self.plan.entries.get_mut(self.cursor) else {
+            return Err("no plan entry selected".into());
+        };
+        if entry.state == PlanEntryState::Overwrite {
+            entry.state = PlanEntryState::Pending;
+            self.rebuild();
+            return Ok("overwrite cleared");
+        }
+        if entry.target.as_ref().is_none_or(|target| !target.exists()) {
+            return Err("cursor entry has no existing target to overwrite".into());
+        }
+        entry.state = PlanEntryState::Overwrite;
+        self.rebuild();
+        Ok("marked for overwrite")
+    }
+
+    pub fn set_target(&mut self, index: usize, target: PathBuf) -> Result<(), String> {
+        let Some(entry) = self.plan.entries.get_mut(index) else {
+            return Err("plan entry no longer exists".into());
+        };
+        if entry.target.is_none() {
+            return Err("delete entries have no target path".into());
+        }
+        entry.target = Some(target);
+        entry.state = PlanEntryState::Pending;
+        self.rebuild();
+        Ok(())
+    }
+
+    pub fn rebuild(&mut self) {
+        let p = palette().palette;
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut hotspots = Vec::new();
+        let skipped = self
+            .plan
+            .entries
+            .iter()
+            .filter(|entry| entry.state == PlanEntryState::Skip)
+            .count();
+        let overwritten = self
+            .plan
+            .entries
+            .iter()
+            .filter(|entry| entry.state == PlanEntryState::Overwrite)
+            .count();
+        let conflicts = self.plan.pending_conflicts().len();
+        text.push_str(&format!(
+            "plan: {} {} item(s) · {}\n",
+            self.plan.kind.verb(),
+            self.plan.entries.len(),
+            self.plan.scope_label
+        ));
+        if let Some(target) = &self.plan.target {
+            text.push_str(&format!("target: {}\n", target.display()));
+        }
+        text.push_str(&format!(
+            "estimated: {} · conflict(s): {} · skipped: {} · overwritten: {}\n",
+            format_size(self.plan.estimated_bytes()),
+            conflicts,
+            skipped,
+            overwritten
+        ));
+        text.push_str(if self.plan.kind.destructive() {
+            "warning: irreversible move/delete — review entries before apply\n"
+        } else {
+            "review entries, then run `apply` (or `skip` / `overwrite` / `rename` / `cancel`)\n"
+        });
+        text.push('\n');
+        self.result_start_row = text.matches('\n').count();
+        for (index, entry) in self.plan.entries.iter().enumerate() {
+            let state = if entry.state == PlanEntryState::Skip {
+                "Skip"
+            } else if entry.state == PlanEntryState::Overwrite {
+                "Overwrite"
+            } else if self.plan.kind != OperationKind::Delete && entry.target_exists() {
+                "Conflict"
+            } else {
+                "Ready"
+            };
+            let line_start = text.chars().count();
+            if self.plan.kind == OperationKind::Delete {
+                text.push_str(&format!(
+                    "{:>2}. [{:<8}] Delete {} ({})\n",
+                    index + 1,
+                    state,
+                    entry.source.display(),
+                    format_size(entry.source_len)
+                ));
+            } else {
+                let target = entry
+                    .target
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".into());
+                text.push_str(&format!(
+                    "{:>2}. [{:<8}] {} {} -> {} ({})\n",
+                    index + 1,
+                    state,
+                    self.plan.kind.verb(),
+                    entry.source.display(),
+                    target,
+                    format_size(entry.source_len)
+                ));
+            }
+            let line_end = text.chars().count().saturating_sub(1);
+            let style = if index == self.cursor {
+                Style::new().fg(p.strong).bg(p.panel_alt).bold()
+            } else {
+                match (entry.state, state) {
+                    (PlanEntryState::Skip, _) => Style::new().fg(p.muted),
+                    (PlanEntryState::Overwrite, _) => Style::new().fg(p.warning).bold(),
+                    (_, "Conflict") => Style::new().fg(p.error).bold(),
+                    _ => Style::new().fg(p.text),
+                }
+            };
+            spans.push(BufferSpan::new(line_start, line_end, style));
+            hotspots.push(BufferHotspot::new(
+                line_start,
+                line_end,
+                HotspotAction::OperationPlanRow(index),
+            ));
+        }
+        let prev_view_row = self.buffer.view_row();
+        self.buffer.set_text(&text);
+        self.buffer.set_spans(spans);
+        self.buffer.set_hotspots(hotspots);
+        self.buffer.set_view_row(prev_view_row);
     }
 }
 

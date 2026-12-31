@@ -475,6 +475,10 @@ fn register_builtins(
     action!("preview");
     action!("pin");
     action!("follow");
+    action!("apply");
+    action!("skip");
+    action!("overwrite");
+    action!("rename");
     action!("pause");
     action!("cancel");
     action!("hidden");
@@ -981,6 +985,10 @@ const BUILTIN_NAMES: &[&str] = &[
     "help",
     "more",
     "locate",
+    "apply",
+    "skip",
+    "overwrite",
+    "rename",
     "preview",
     "pin",
     "follow",

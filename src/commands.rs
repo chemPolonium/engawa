@@ -28,6 +28,7 @@ pub enum CommandContext {
     FileSet,
     Output,
     Preview,
+    OperationPlan,
     Terminal,
     Help,
 }
@@ -45,6 +46,7 @@ impl CommandContext {
             CommandContext::FileSet => "File Set",
             CommandContext::Output => "Output",
             CommandContext::Preview => "Preview",
+            CommandContext::OperationPlan => "Operation Plan",
             CommandContext::Terminal => "Terminal",
             CommandContext::Help => "Help",
         }
@@ -62,6 +64,7 @@ impl CommandContext {
             "fileset" => CommandContext::FileSet,
             "output" => CommandContext::Output,
             "preview" => CommandContext::Preview,
+            "operation-plan" => CommandContext::OperationPlan,
             "terminal" => CommandContext::Terminal,
             "help" => CommandContext::Help,
             _ => CommandContext::Output,
@@ -91,6 +94,7 @@ impl CommandMeta {
 const COLUMN: &[CommandContext] = &[CommandContext::Column];
 const DIRECTORY: &[CommandContext] = &[CommandContext::Directory];
 const TASKS: &[CommandContext] = &[CommandContext::Tasks];
+const OPERATION_PLAN: &[CommandContext] = &[CommandContext::OperationPlan];
 const FILESET: &[CommandContext] = &[CommandContext::FileSet];
 const ANY_PANEL: &[CommandContext] = &[
     CommandContext::Column,
@@ -102,6 +106,7 @@ const ANY_PANEL: &[CommandContext] = &[
     CommandContext::FileSet,
     CommandContext::Output,
     CommandContext::Preview,
+    CommandContext::OperationPlan,
     CommandContext::Terminal,
     CommandContext::Help,
 ];
@@ -116,6 +121,7 @@ const ALL: &[CommandContext] = &[
     CommandContext::FileSet,
     CommandContext::Output,
     CommandContext::Preview,
+    CommandContext::OperationPlan,
     CommandContext::Terminal,
     CommandContext::Help,
 ];
@@ -645,9 +651,41 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         asynchronous: true,
     },
     CommandMeta {
+        name: "apply",
+        summary: "Apply the reviewed Operation Plan",
+        contexts: OPERATION_PLAN,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: true,
+    },
+    CommandMeta {
+        name: "skip",
+        summary: "Toggle skipping the cursor entry in the Operation Plan",
+        contexts: OPERATION_PLAN,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "overwrite",
+        summary: "Mark or clear overwrite for a conflicting Operation Plan target",
+        contexts: OPERATION_PLAN,
+        needs_selection: false,
+        destructive: true,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "rename",
+        summary: "Edit the target path of the cursor Operation Plan entry",
+        contexts: OPERATION_PLAN,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
         name: "cancel",
-        summary: "Cancel the selected task",
-        contexts: TASKS,
+        summary: "Cancel the selected task or discard the Operation Plan",
+        contexts: &[CommandContext::Tasks, CommandContext::OperationPlan],
         needs_selection: true,
         destructive: true,
         asynchronous: true,

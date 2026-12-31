@@ -46,6 +46,7 @@ pub enum HotspotAction {
     SearchMatch { index: usize },
     FileSetEntry(usize),
     HelpEntry(usize),
+    OperationPlanRow(usize),
     IpcRegion { command: String },
 }
 

@@ -208,6 +208,7 @@ enum ScrollTarget {
     Help,
     Output,
     Preview,
+    OperationPlan,
     Places,
 }
 
@@ -306,6 +307,10 @@ enum PromptPurpose {
     },
     Rename {
         path: PathBuf,
+    },
+    RenamePlanTarget {
+        panel: PanelId,
+        index: usize,
     },
     Mkdir {
         column: ColumnId,
@@ -2783,26 +2788,102 @@ impl EngawaApp {
                 }
                 self.workspace.update_task_panels(&self.tasks.snapshot());
             }
+            "apply" => {
+                let pid = self.operation_plan_panel_for_action(context)?;
+                let plan = match self.workspace.panel(pid).map(|panel| &panel.content) {
+                    Some(PanelContent::OperationPlan(plan)) => plan.plan.clone(),
+                    _ => return Err("operation plan panel no longer exists".into()),
+                };
+                self.workspace.remove_panel(pid);
+                self.continue_operation_plan(plan);
+            }
+            "skip" => {
+                let pid = self.operation_plan_panel_for_action(context)?;
+                let message = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content)
+                {
+                    Some(PanelContent::OperationPlan(plan)) => {
+                        let kind = plan.toggle_skip()?;
+                        format!("Plan entry {}: {kind}", plan.cursor + 1)
+                    }
+                    _ => return Err("operation plan panel no longer exists".into()),
+                };
+                self.set_status(message);
+            }
+            "overwrite" => {
+                let pid = self.operation_plan_panel_for_action(context)?;
+                let message = match self.workspace.panel_mut(pid).map(|panel| &mut panel.content)
+                {
+                    Some(PanelContent::OperationPlan(plan)) => {
+                        let kind = plan.toggle_overwrite()?;
+                        format!("Plan entry {}: {kind}", plan.cursor + 1)
+                    }
+                    _ => return Err("operation plan panel no longer exists".into()),
+                };
+                self.set_status(message);
+            }
+            "rename" => {
+                let pid = self.operation_plan_panel_for_action(context)?;
+                let (index, initial) = match self.workspace.panel(pid).map(|panel| &panel.content)
+                {
+                    Some(PanelContent::OperationPlan(panel)) => {
+                        let Some(entry) = panel.current_entry() else {
+                            return Err("no plan entry selected".into());
+                        };
+                        let Some(target) = entry.target.as_ref() else {
+                            return Err("delete entries have no target path to rename".into());
+                        };
+                        (panel.cursor, target.display().to_string())
+                    }
+                    _ => return Err("operation plan panel no longer exists".into()),
+                };
+                self.open_prompt(
+                    "Plan target path:",
+                    &initial,
+                    PromptPurpose::RenamePlanTarget { panel: pid, index },
+                );
+            }
             "cancel" => {
-                let pid = self.tasks_context_panel(context)?;
-                let task_id = self
-                    .workspace
-                    .panel(pid)
-                    .and_then(|panel| match &panel.content {
-                        PanelContent::Tasks(tasks) => tasks.selected_task_id(),
-                        _ => None,
+                if let Some(pid) = Self::context_panel_id(context)
+                    .filter(|pid| {
+                        self.workspace.panel(*pid).is_some_and(|panel| {
+                            matches!(panel.content, PanelContent::OperationPlan(_))
+                        })
                     })
-                    .ok_or_else(|| "no task selected".to_string())?;
-                if !self.tasks.cancel(task_id) {
-                    return Err("selected task cannot be cancelled".into());
-                }
-                let st = self.tasks.get(task_id).map(|task| task.status);
-                self.set_status(if st == Some(TaskStatus::Cancelled) {
-                    format!("Cancelled task #{task_id}")
+                    .or_else(|| {
+                        if matches!(context, InvocationContext::Global) {
+                            self.workspace.focus_panel.filter(|pid| {
+                                self.workspace.panel(*pid).is_some_and(|panel| {
+                                    matches!(panel.content, PanelContent::OperationPlan(_))
+                                })
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    self.workspace.remove_panel(pid);
+                    self.set_status("Operation plan cancelled");
                 } else {
-                    format!("Cancelling task #{task_id}")
-                });
-                self.workspace.update_task_panels(&self.tasks.snapshot());
+                    let pid = self.tasks_context_panel(context)?;
+                    let task_id = self
+                        .workspace
+                        .panel(pid)
+                        .and_then(|panel| match &panel.content {
+                            PanelContent::Tasks(tasks) => tasks.selected_task_id(),
+                            _ => None,
+                        })
+                        .ok_or_else(|| "no task selected".to_string())?;
+                    if !self.tasks.cancel(task_id) {
+                        return Err("selected task cannot be cancelled".into());
+                    }
+                    let st = self.tasks.get(task_id).map(|task| task.status);
+                    self.set_status(if st == Some(TaskStatus::Cancelled) {
+                        format!("Cancelled task #{task_id}")
+                    } else {
+                        format!("Cancelling task #{task_id}")
+                    });
+                    self.workspace.update_task_panels(&self.tasks.snapshot());
+                }
             }
             "fset" => {
                 let source_pid = Self::context_panel_id(context).or(
@@ -3333,7 +3414,9 @@ impl EngawaApp {
                             preview.refresh_if_changed();
                             message = "Preview cleared".into();
                         }
-                        PanelContent::Editor(_) | PanelContent::Output(_) => {
+                        PanelContent::Editor(_)
+                        | PanelContent::Output(_)
+                        | PanelContent::OperationPlan(_) => {
                             return Err("clear is not available in this panel".into());
                         }
                     }
@@ -4127,6 +4210,33 @@ impl EngawaApp {
                     }
                 }
             }
+            PromptPurpose::RenamePlanTarget { panel, index } => (|| -> Result<(), String> {
+                let Some(old_target) =
+                    self.workspace
+                        .panel(panel)
+                        .and_then(|panel| match &panel.content {
+                            PanelContent::OperationPlan(plan) => plan
+                                .plan
+                                .entries
+                                .get(index)
+                                .and_then(|entry| entry.target.clone()),
+                            _ => None,
+                        })
+                else {
+                    return Err("operation plan entry no longer exists".into());
+                };
+                let base = old_target.parent().unwrap_or(Path::new(".")).to_path_buf();
+                let target = resolve_path(&value, Some(&base));
+                let Some(panel_mut) = self.workspace.panel_mut(panel) else {
+                    return Err("operation plan panel no longer exists".into());
+                };
+                let PanelContent::OperationPlan(plan) = &mut panel_mut.content else {
+                    return Err("operation plan panel no longer exists".into());
+                };
+                plan.set_target(index, target.clone())?;
+                self.set_status(format!("Plan target updated: {}", target.display()));
+                Ok(())
+            })(),
             PromptPurpose::Mkdir { column, dir } => {
                 let target = resolve_path(&value, Some(&dir));
                 std::fs::create_dir(&target)
@@ -4469,6 +4579,24 @@ impl EngawaApp {
     }
 
     fn begin_operation_plan(&mut self, plan: FileOperationPlan) {
+        // Simple plans keep the lightweight confirmation/conflict flow.
+        // Multi-entry plans expand into an Operation Plan panel for review.
+        if plan.entries.len() > 1 {
+            let column = plan
+                .source_panel
+                .and_then(|pid| self.workspace.panel_column(pid))
+                .or_else(|| self.target_column_for_context(&InvocationContext::Global));
+            let id = self.workspace.add_operation_plan_panel(column, plan);
+            if let Some(column) = self.workspace.panel_column(id) {
+                self.workspace.active_column = Some(column);
+            }
+            self.workspace.focus_panel = Some(id);
+            self.workspace.focus_command = None;
+            self.set_status(
+                "Operation plan: review entries, then run `apply` (or `skip` / `overwrite` / `rename` / `cancel`)",
+            );
+            return;
+        }
         if plan.confirmation == ConfirmationPolicy::Danger {
             let (title, message) = plan.confirm_text();
             self.modal = Some(Modal::Confirm {
@@ -4480,6 +4608,29 @@ impl EngawaApp {
             return;
         }
         self.continue_operation_plan(plan);
+    }
+
+    fn operation_plan_panel_for_action(
+        &self,
+        context: &InvocationContext,
+    ) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(panel) if matches!(panel.content, PanelContent::OperationPlan(_)) => Ok(pid),
+                Some(_) => Err("command requires an Operation Plan panel context".into()),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && self
+                .workspace
+                .panel(pid)
+                .is_some_and(|panel| matches!(panel.content, PanelContent::OperationPlan(_)))
+        {
+            return Ok(pid);
+        }
+        Err("command requires an Operation Plan panel context".into())
     }
 
     fn continue_operation_plan(&mut self, plan: FileOperationPlan) {
@@ -6381,6 +6532,18 @@ impl EngawaApp {
                     }
                     _ => {}
                 },
+                PanelContent::OperationPlan(plan) => match key.key {
+                    Key::Up => plan.move_cursor(-1),
+                    Key::Down => plan.move_cursor(1),
+                    Key::PageUp => plan.move_cursor(-(content_height as i32)),
+                    Key::PageDown => plan.move_cursor(content_height as i32),
+                    Key::Home => plan.set_cursor(0),
+                    Key::End => {
+                        let max = plan.len().saturating_sub(1);
+                        plan.set_cursor(max);
+                    }
+                    _ => {}
+                },
                 PanelContent::Terminal(_) => {}
                 PanelContent::Places(places) => match key.key {
                     Key::Up => {
@@ -6425,6 +6588,7 @@ impl EngawaApp {
             match &mut panel.content {
                 PanelContent::Directory(dir) => dir.ensure_cursor_visible(content_height),
                 PanelContent::FileSet(file_set) => file_set.ensure_cursor_visible(content_height),
+                PanelContent::OperationPlan(plan) => plan.ensure_cursor_visible(content_height),
                 _ => {}
             }
         }
@@ -7119,6 +7283,7 @@ impl EngawaApp {
             PanelContent::Help(help) => Some(&help.buffer),
             PanelContent::Output(output) => Some(&output.buffer),
             PanelContent::Preview(preview) => Some(&preview.buffer),
+            PanelContent::OperationPlan(plan) => Some(&plan.buffer),
             PanelContent::Places(places) => Some(&places.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -7136,6 +7301,7 @@ impl EngawaApp {
             PanelContent::Help(help) => Some(&mut help.buffer),
             PanelContent::Output(output) => Some(&mut output.buffer),
             PanelContent::Preview(preview) => Some(&mut preview.buffer),
+            PanelContent::OperationPlan(plan) => Some(&mut plan.buffer),
             PanelContent::Places(places) => Some(&mut places.buffer),
             PanelContent::Terminal(_) => None,
         }
@@ -7495,6 +7661,7 @@ impl EngawaApp {
                 PanelContent::Help(help) => help.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Output(output) => output.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Preview(preview) => preview.buffer.hotspot_at(m.x, m.y),
+                PanelContent::OperationPlan(plan) => plan.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Places(places) => places.buffer.hotspot_at(m.x, m.y),
                 PanelContent::Repl(_) | PanelContent::Terminal(_) => None,
             };
@@ -7507,6 +7674,7 @@ impl EngawaApp {
                         | HotspotAction::SearchMatch { .. }
                         | HotspotAction::FileSetEntry(_)
                         | HotspotAction::HelpEntry(_)
+                        | HotspotAction::OperationPlanRow(_)
                         | HotspotAction::IpcRegion { .. }
                         | HotspotAction::Command { .. }
                         | HotspotAction::TaskAction { .. }
@@ -7574,6 +7742,7 @@ impl EngawaApp {
             PanelContent::Help(help) => (ScrollTarget::Help, &help.buffer),
             PanelContent::Output(output) => (ScrollTarget::Output, &output.buffer),
             PanelContent::Preview(preview) => (ScrollTarget::Preview, &preview.buffer),
+            PanelContent::OperationPlan(plan) => (ScrollTarget::OperationPlan, &plan.buffer),
             PanelContent::Places(places) => (ScrollTarget::Places, &places.buffer),
             PanelContent::Terminal(_) => return None,
         };
@@ -7596,6 +7765,9 @@ impl EngawaApp {
             (PanelContent::Help(help), ScrollTarget::Help) => Some(&mut help.buffer),
             (PanelContent::Output(output), ScrollTarget::Output) => Some(&mut output.buffer),
             (PanelContent::Preview(preview), ScrollTarget::Preview) => Some(&mut preview.buffer),
+            (PanelContent::OperationPlan(plan), ScrollTarget::OperationPlan) => {
+                Some(&mut plan.buffer)
+            }
             (PanelContent::Places(places), ScrollTarget::Places) => Some(&mut places.buffer),
             _ => None,
         }
@@ -7639,6 +7811,9 @@ impl EngawaApp {
                 }
                 PanelContent::Preview(preview) => {
                     preview.buffer.scroll_by(delta);
+                }
+                PanelContent::OperationPlan(plan) => {
+                    plan.buffer.scroll_by(delta);
                 }
                 PanelContent::Places(places) => {
                     places.buffer.scroll_by(delta);
@@ -8282,6 +8457,14 @@ impl EngawaApp {
                     }
                 }
                 PanelContent::Preview(_) => {}
+                PanelContent::OperationPlan(plan) => {
+                    if left_button
+                        && let Some(HotspotAction::OperationPlanRow(index)) =
+                            plan.buffer.hotspot_at(m.x, m.y)
+                    {
+                        plan.set_cursor(index);
+                    }
+                }
                 PanelContent::Places(places) => {
                     if left_button
                         && let Some(HotspotAction::DirectoryPath(path)) =
@@ -9009,6 +9192,9 @@ impl EngawaApp {
                         }
                         PromptPurpose::Rename { .. } => {
                             "Enter new name (Tab completes)  ·  Enter confirm  ·  Esc cancel"
+                        }
+                        PromptPurpose::RenamePlanTarget { .. } => {
+                            "Enter plan target path (Tab completes)  ·  Enter update  ·  Esc cancel"
                         }
                         PromptPurpose::Mkdir { .. } => {
                             "Enter directory name (Tab completes)  ·  Enter confirm  ·  Esc cancel"
@@ -9815,6 +10001,22 @@ fn prompt_completion_context(
         PromptPurpose::Rename { path } => {
             Some((path.parent().unwrap_or(Path::new(".")).to_path_buf(), false))
         }
+        PromptPurpose::RenamePlanTarget { panel, index } => {
+            let target = workspace
+                .panel(*panel)
+                .and_then(|panel| match &panel.content {
+                    PanelContent::OperationPlan(plan) => plan
+                        .plan
+                        .entries
+                        .get(*index)
+                        .and_then(|entry| entry.target.clone()),
+                    _ => None,
+                })?;
+            Some((
+                target.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                false,
+            ))
+        }
         PromptPurpose::Mkdir { dir, .. } | PromptPurpose::NewFile { dir, .. } => {
             Some((dir.clone(), false))
         }
@@ -10015,6 +10217,7 @@ impl EngawaApp {
                     PanelContent::FileSet(file_set) => file_set.len(),
                     PanelContent::Search(search) => search.visible_result_count(),
                     PanelContent::Help(help) => help.entries.len(),
+                    PanelContent::OperationPlan(plan) => plan.len(),
                     _ => 0,
                 };
                 out.push_str(&format!(
@@ -10368,6 +10571,16 @@ impl App for EngawaApp {
                             self.ticks,
                         );
                     }
+                    PanelContent::OperationPlan(plan) => {
+                        plan.buffer.render(
+                            view,
+                            panel_geom.content,
+                            &p,
+                            p.panel,
+                            focused,
+                            self.ticks,
+                        );
+                    }
                     PanelContent::Places(places) => {
                         places.buffer.render(
                             view,
@@ -10634,6 +10847,7 @@ mod tests {
             "help",
             "output",
             "preview",
+            "operation-plan",
             "terminal",
         ] {
             let mut buf = LogicalBuffer::editable(true);
@@ -10646,6 +10860,7 @@ mod tests {
                 "fileset" => "add remove cp mv ren close",
                 "help" => "filter clear close",
                 "preview" => "pin follow close",
+                "operation-plan" => "apply skip overwrite rename cancel",
                 "terminal" => "clear close",
                 _ => "close",
             };
@@ -10661,7 +10876,7 @@ mod tests {
                     token.name
                 );
                 assert!(
-                    token.name.chars().count() <= 8,
+                    token.name.chars().count() <= 10,
                     "command name too long: {}",
                     token.name
                 );
@@ -11316,20 +11531,23 @@ mod tests {
             _ => panic!("move prompt missing"),
         }
         app.execute_action("rm", &context).unwrap();
-        match app.modal.take() {
-            Some(Modal::Confirm {
-                message,
-                purpose: ConfirmPurpose::Operation { plan },
-                ..
-            }) => {
-                assert_eq!(plan.kind, OperationKind::Delete);
-                assert_eq!(plan.source_paths(), vec![alpha.clone(), beta.clone()]);
-                assert!(message.contains("2 selected item(s) in File Set"));
-                assert!(message.contains(&alpha.display().to_string()));
-                assert!(message.contains(&beta.display().to_string()));
+        let plan_panel = app.workspace.focus_panel.expect("plan panel focused");
+        match &app.workspace.panel(plan_panel).unwrap().content {
+            PanelContent::OperationPlan(panel) => {
+                assert_eq!(panel.plan.kind, OperationKind::Delete);
+                assert_eq!(panel.plan.source_paths(), vec![alpha.clone(), beta.clone()]);
+                let text = panel.buffer.text();
+                assert!(text.contains("2 item(s)"), "{text}");
+                assert!(text.contains("2 selected item(s) in File Set"), "{text}");
+                assert!(text.contains(&alpha.display().to_string()), "{text}");
+                assert!(text.contains(&beta.display().to_string()), "{text}");
+                assert!(text.contains("irreversible"), "{text}");
             }
-            _ => panic!("delete confirmation missing"),
+            _ => panic!("expected operation plan panel"),
         }
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("cancel", &plan_context).unwrap();
+        assert!(app.workspace.panel(plan_panel).is_none());
         app.execute_action("hash", &context).unwrap();
         assert_eq!(app.tasks.snapshot().len(), 3);
         app.execute_action("clear", &context).unwrap();
@@ -12395,6 +12613,9 @@ mod tests {
         app.workspace = Workspace::new(&source);
         let mut ctx = crate::headless::HeadlessContext::new(120, 34);
         app.request_transfer(vec![first, second, fresh], target.clone(), false);
+        let plan_panel = app.workspace.focus_panel.expect("operation plan panel");
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("apply", &plan_context).unwrap();
         match &app.modal {
             Some(Modal::Confirm { title, purpose, .. }) => {
                 assert!(title.contains("File conflict 1/2"), "{title}");
@@ -13264,6 +13485,9 @@ mod tests {
         // K skips every conflicting file while still copying non-conflicting
         // files from the same plan.
         app.request_transfer(sources.clone(), dst.clone(), false);
+        let plan_panel = app.workspace.focus_panel.expect("operation plan panel");
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("apply", &plan_context).unwrap();
         assert!(matches!(
             app.modal,
             Some(Modal::Confirm {
@@ -13290,6 +13514,9 @@ mod tests {
         // O overwrites all conflicts and copies the non-conflicting file.
         app.tasks.clear_finished();
         app.request_transfer(sources, dst.clone(), false);
+        let plan_panel = app.workspace.focus_panel.expect("operation plan panel");
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("apply", &plan_context).unwrap();
         app.handle_key(&mut ctx, test_key(Key::Char('o')));
         let tasks = app.tasks.snapshot();
         assert_eq!(tasks.len(), 3);
@@ -13714,6 +13941,116 @@ mod tests {
     }
 
     #[test]
+    fn operation_plan_panel_reviews_skips_overwrites_renames_and_applies() {
+        let base = temp_base("plan-panel");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let first = src.join("a.txt");
+        let second = src.join("b.txt");
+        let renamed = dst.join("renamed.txt");
+        std::fs::write(&first, b"new-a").unwrap();
+        std::fs::write(&second, b"new-b").unwrap();
+        std::fs::write(dst.join("b.txt"), b"old-b").unwrap();
+        let mut app = EngawaApp::new();
+        app.workspace = Workspace::new(&src);
+        let mut ctx = crate::headless::HeadlessContext::new(120, 34);
+
+        app.request_transfer(vec![first.clone(), second.clone()], dst.clone(), false);
+        let panel = app.workspace.focus_panel.expect("operation plan panel");
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::OperationPlan(plan) => {
+                assert_eq!(plan.plan.kind, OperationKind::Copy);
+                assert_eq!(plan.len(), 2);
+                let text = plan.buffer.text();
+                assert!(text.contains("plan: Copy 2 item(s)"), "{text}");
+                assert!(text.contains("conflict(s): 1"), "{text}");
+                assert!(text.contains("[Conflict]"), "{text}");
+                assert!(text.contains(&first.display().to_string()), "{text}");
+                assert!(text.contains(&second.display().to_string()), "{text}");
+            }
+            _ => panic!("expected operation plan panel"),
+        }
+        let plan_ctx = app.workspace.context_for_panel(panel).unwrap();
+        assert!(matches!(
+            plan_ctx,
+            InvocationContext::Panel { ref kind, .. } if kind == "operation-plan"
+        ));
+        assert_eq!(app.workspace.panel(panel).unwrap().title(), "Plan Copy (2)");
+
+        // Navigate to the conflicting entry and exercise skip/overwrite toggles.
+        app.handle_key(&mut ctx, test_key(Key::Down));
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::OperationPlan(plan) => assert_eq!(plan.cursor, 1),
+            _ => panic!("expected operation plan panel"),
+        }
+        app.execute_action("skip", &plan_ctx).unwrap();
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::OperationPlan(plan) => {
+                assert_eq!(plan.plan.entries[1].state, PlanEntryState::Skip);
+                assert!(plan.buffer.text().contains("[Skip"));
+            }
+            _ => panic!("expected operation plan panel"),
+        }
+        app.execute_action("skip", &plan_ctx).unwrap();
+        app.execute_action("overwrite", &plan_ctx).unwrap();
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::OperationPlan(plan) => {
+                assert_eq!(plan.plan.entries[1].state, PlanEntryState::Overwrite);
+                assert!(plan.buffer.text().contains("[Overwrite]"));
+            }
+            _ => panic!("expected operation plan panel"),
+        }
+
+        // Rename the target path through the prompt; state resets to Pending.
+        app.execute_action("rename", &plan_ctx).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Prompt {
+                purpose: PromptPurpose::RenamePlanTarget { panel: p, index: 1 },
+                ..
+            }) if p == panel
+        ));
+        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
+            input.set_text(renamed.display().to_string());
+        }
+        app.submit_prompt(&mut ctx);
+        match &app.workspace.panel(panel).unwrap().content {
+            PanelContent::OperationPlan(plan) => {
+                assert_eq!(
+                    plan.plan.entries[1].target.as_deref(),
+                    Some(renamed.as_path())
+                );
+                assert_eq!(plan.plan.entries[1].state, PlanEntryState::Pending);
+                assert!(plan.buffer.text().contains("renamed.txt"));
+            }
+            _ => panic!("expected operation plan panel"),
+        }
+        let err = app.execute_action("overwrite", &plan_ctx).unwrap_err();
+        assert!(err.contains("no existing target"), "{err}");
+
+        // Skip the first entry, then apply: only the renamed second entry runs.
+        app.handle_key(&mut ctx, test_key(Key::Home));
+        app.execute_action("skip", &plan_ctx).unwrap();
+        app.execute_action("apply", &plan_ctx).unwrap();
+        assert!(app.workspace.panel(panel).is_none());
+        let tasks = app.tasks.snapshot();
+        assert_eq!(tasks.len(), 1, "skipped entry must not spawn a task");
+        for task in tasks {
+            let rec = app
+                .tasks
+                .wait_for(task.id, std::time::Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done, "{:?}", rec.message);
+        }
+        assert!(!dst.join("a.txt").exists());
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"new-b");
+        assert_eq!(std::fs::read(dst.join("b.txt")).unwrap(), b"old-b");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn move_confirmation_lists_scope_count_sources_and_destination() {
         let base = temp_base("move-confirm");
         let source_dir = base.join("src");
@@ -13779,58 +14116,48 @@ mod tests {
             input.set_text(dest_dir.display().to_string());
         }
         app.submit_prompt(&mut ctx);
-        match app.modal.as_ref() {
-            Some(Modal::Confirm {
-                title,
-                message,
-                purpose: ConfirmPurpose::Operation { plan },
-                allow_skip,
-            }) => {
-                assert!(!allow_skip);
-                assert_eq!(plan.kind, OperationKind::Move);
-                let sources = plan.source_paths();
+        let plan_panel = app.workspace.focus_panel.expect("plan panel focused");
+        match &app.workspace.panel(plan_panel).unwrap().content {
+            PanelContent::OperationPlan(panel) => {
+                assert_eq!(panel.plan.kind, OperationKind::Move);
+                let sources = panel.plan.source_paths();
                 assert_eq!(sources.len(), 2);
                 assert!(sources.contains(&first) && sources.contains(&second));
-                assert_eq!(plan.target.as_deref(), Some(dest_dir.as_path()));
-                assert!(title.contains("Confirm move of 2 item(s)"), "{title}");
-                assert!(
-                    message.contains("2 selected item(s) in Directory"),
-                    "{message}"
-                );
-                assert!(message.contains(&dest_dir.display().to_string()));
-                assert!(message.contains(&first.display().to_string()));
-                assert!(message.contains(&second.display().to_string()));
+                assert_eq!(panel.plan.target.as_deref(), Some(dest_dir.as_path()));
+                let text = panel.buffer.text();
+                assert!(text.contains("Move 2 item(s)"), "{text}");
+                assert!(text.contains("2 selected item(s) in Directory"), "{text}");
+                assert!(text.contains(&dest_dir.display().to_string()), "{text}");
+                assert!(text.contains(&first.display().to_string()), "{text}");
+                assert!(text.contains(&second.display().to_string()), "{text}");
+                assert!(text.contains("irreversible"), "{text}");
             }
-            _ => panic!("expected move confirmation"),
+            _ => panic!("expected operation plan panel"),
         }
-        // Cancelling the confirmation moves nothing.
-        app.handle_key(&mut ctx, test_key(Key::Esc));
-        assert!(app.modal.is_none());
+        // Cancelling the plan moves nothing.
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("cancel", &plan_context).unwrap();
+        assert!(app.workspace.panel(plan_panel).is_none());
         assert!(first.exists() && second.exists());
 
-        // Confirming performs the move for exactly the listed files.
+        // Applying performs the move for exactly the listed files.
         app.execute_action("mv", &context).unwrap();
         if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
             input.set_text(dest_dir.display().to_string());
         }
         app.submit_prompt(&mut ctx);
+        let plan_panel = app.workspace.focus_panel.expect("plan panel focused");
         let mut screen = Buffer::new(100, 30);
         let mut view = screen.view();
         app.draw(&mut view);
-        let (mrect, _, _) = modal_confirm_rects(100, 30);
-        let title: String = (mrect.x..mrect.right())
-            .map(|x| screen.cell(x, mrect.y + 1).ch)
-            .collect();
-        assert!(title.contains("DANGER"), "{title:?}");
-        assert!(title.contains("Confirm move"), "{title:?}");
-        // Re-open the confirmation cleanly before submitting it.
-        app.modal = None;
-        app.execute_action("mv", &context).unwrap();
-        if let Some(Modal::Prompt { input, .. }) = app.modal.as_mut() {
-            input.set_text(dest_dir.display().to_string());
-        }
-        app.submit_prompt(&mut ctx);
-        app.submit_confirm(&mut ctx, false);
+        let rendered: String = (0..30)
+            .map(|y| (0..100).map(|x| screen.cell(x, y).ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Plan Move (2)"), "{rendered}");
+        assert!(rendered.contains("irreversible"), "{rendered}");
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("apply", &plan_context).unwrap();
         let tasks = app.tasks.snapshot();
         assert_eq!(tasks.len(), 2, "one move task per source file");
         for task in &tasks {
@@ -13900,23 +14227,23 @@ mod tests {
         // Explicitly selecting all results widens operations to that selection.
         app.execute_action("all", &context).unwrap();
         app.execute_action("rm", &context).unwrap();
-        match app.modal.take() {
-            Some(Modal::Confirm {
-                message,
-                purpose: ConfirmPurpose::Operation { plan },
-                ..
-            }) => {
-                assert_eq!(plan.kind, OperationKind::Delete);
-                assert_eq!(plan.source_paths(), vec![first.clone(), second.clone()]);
-                assert!(
-                    message.contains("2 selected item(s) in Search"),
-                    "{message}"
+        let plan_panel = app.workspace.focus_panel.expect("plan panel focused");
+        match &app.workspace.panel(plan_panel).unwrap().content {
+            PanelContent::OperationPlan(panel) => {
+                assert_eq!(panel.plan.kind, OperationKind::Delete);
+                assert_eq!(
+                    panel.plan.source_paths(),
+                    vec![first.clone(), second.clone()]
                 );
-                assert!(message.contains(&first.display().to_string()));
-                assert!(message.contains(&second.display().to_string()));
+                let text = panel.buffer.text();
+                assert!(text.contains("2 selected item(s) in Search"), "{text}");
+                assert!(text.contains(&first.display().to_string()), "{text}");
+                assert!(text.contains(&second.display().to_string()), "{text}");
             }
-            _ => panic!("expected search selection delete confirmation"),
+            _ => panic!("expected operation plan panel"),
         }
+        let plan_context = app.workspace.context_for_panel(plan_panel).unwrap();
+        app.execute_action("cancel", &plan_context).unwrap();
         app.execute_action("fset", &context).unwrap();
         let from_selection = app.workspace.focus_panel.unwrap();
         match &app.workspace.panel(from_selection).unwrap().content {

@@ -17,8 +17,8 @@ use crate::layout::{
     compute_layout,
 };
 use crate::panels::{
-    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OutputPanel, PlacesPanel, PreviewMode,
-    PreviewPanel, ReplPanel, SearchPanel, TasksPanel,
+    DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OperationPlanPanel, OutputPanel,
+    PlacesPanel, PreviewMode, PreviewPanel, ReplPanel, SearchPanel, TasksPanel,
 };
 use crate::terminal::TerminalPanel;
 
@@ -33,6 +33,7 @@ pub enum PanelContent {
     Help(HelpPanel),
     Output(OutputPanel),
     Preview(PreviewPanel),
+    OperationPlan(OperationPlanPanel),
     Terminal(TerminalPanel),
     Places(PlacesPanel),
 }
@@ -49,6 +50,7 @@ impl PanelContent {
             PanelContent::Help(_) => "help",
             PanelContent::Output(_) => "output",
             PanelContent::Preview(_) => "preview",
+            PanelContent::OperationPlan(_) => "operation-plan",
             PanelContent::Terminal(_) => "terminal",
             PanelContent::Places(_) => "places",
         }
@@ -109,6 +111,9 @@ impl Panel {
             PanelContent::Help(help) => format!("Commands / {}", help.scope.label()),
             PanelContent::Output(output) => format!("Out {}", output.title),
             PanelContent::Preview(preview) => format!("Preview [{}]", preview.mode.label()),
+            PanelContent::OperationPlan(plan) => {
+                format!("Plan {} ({})", plan.plan.kind.verb(), plan.len())
+            }
             PanelContent::Terminal(terminal) => format!("Term {}", terminal.title()),
             PanelContent::Places(_) => "Places".into(),
         }
@@ -138,6 +143,7 @@ impl Panel {
             "help" => "filter clear close",
             "output" => "close",
             "preview" => "pin follow close",
+            "operation-plan" => "apply skip overwrite rename cancel",
             "terminal" => "clear close",
             "places" => "close",
             _ => "close",
@@ -679,6 +685,17 @@ impl Workspace {
         text: String,
     ) -> PanelId {
         self.add_panel(column, PanelContent::Output(OutputPanel::new(title, text)))
+    }
+
+    pub fn add_operation_plan_panel(
+        &mut self,
+        column: Option<ColumnId>,
+        plan: crate::operation_plan::FileOperationPlan,
+    ) -> PanelId {
+        self.add_panel(
+            column,
+            PanelContent::OperationPlan(OperationPlanPanel::new(plan)),
+        )
     }
 
     pub fn add_terminal_panel(
