@@ -2420,22 +2420,86 @@ fn render_preview_text(mode: PreviewMode, path: Option<&Path>) -> String {
             return out;
         }
     };
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let read_limit = if extension == "zip" && meta.len() <= 32 * 1024 * 1024 {
+        meta.len().max(1)
+    } else {
+        PREVIEW_LIMIT
+    };
     let mut bytes = Vec::new();
-    if let Err(err) = file
-        .by_ref()
-        .take(PREVIEW_LIMIT + 1)
-        .read_to_end(&mut bytes)
-    {
+    if let Err(err) = file.by_ref().take(read_limit + 1).read_to_end(&mut bytes) {
         out.push_str(&format!("\n(read error: {err})\n"));
         return out;
     }
-    let truncated = bytes.len() as u64 > PREVIEW_LIMIT;
+    let truncated = bytes.len() as u64 > read_limit;
     if truncated {
-        bytes.truncate(PREVIEW_LIMIT as usize);
+        bytes.truncate(read_limit as usize);
     }
     let binary =
         bytes.iter().take(4096).any(|byte| *byte == 0) || std::str::from_utf8(&bytes).is_err();
     out.push('\n');
+    if extension == "zip"
+        && let Some(entries) = parse_zip_entries(&bytes)
+    {
+        out.push_str("--- zip archive ---\n");
+        out.push_str(&format!("entries: {}\n\n", entries.len()));
+        for (name, size, is_dir) in entries.iter().take(200) {
+            if *is_dir {
+                out.push_str(&format!("d  {name}\n"));
+            } else {
+                out.push_str(&format!("   {}  {name}\n", format_size(*size)));
+            }
+        }
+        if entries.len() > 200 {
+            out.push_str(&format!("… {} more entries\n", entries.len() - 200));
+        }
+        return out;
+    }
+    if let Some((format, width, height)) = image_metadata(&extension, &bytes) {
+        out.push_str("--- image ---\n");
+        out.push_str(&format!(
+            "format: {format}\ndimensions: {width} x {height}\n"
+        ));
+        return out;
+    }
+    if !binary && !truncated {
+        let text = String::from_utf8_lossy(&bytes);
+        if matches!(extension.as_str(), "json" | "jsonc" | "geojson")
+            && let Some(pretty) = format_json(&text)
+        {
+            out.push_str("--- json ---\n");
+            out.push_str(&pretty);
+            if !pretty.ends_with('\n') {
+                out.push('\n');
+            }
+            return out;
+        }
+        if matches!(extension.as_str(), "csv" | "tsv" | "tab") {
+            let delimiter = if extension == "csv" {
+                if text.lines().next().is_some_and(|line| line.contains(';'))
+                    && !text.lines().next().is_some_and(|line| line.contains(','))
+                {
+                    ';'
+                } else {
+                    ','
+                }
+            } else {
+                '\t'
+            };
+            if let Some(table) = format_delimited_table(&text, delimiter) {
+                out.push_str("--- table ---\n");
+                out.push_str(&table);
+                if !table.ends_with('\n') {
+                    out.push('\n');
+                }
+                return out;
+            }
+        }
+    }
     if binary {
         out.push_str("--- hex dump ---\n");
         for (row, chunk) in bytes.chunks(16).take(PREVIEW_HEX_LIMIT / 16).enumerate() {
@@ -2470,6 +2534,338 @@ fn render_preview_text(mode: PreviewMode, path: Option<&Path>) -> String {
         }
     }
     out
+}
+
+fn parse_zip_entries(data: &[u8]) -> Option<Vec<(String, u64, bool)>> {
+    if data.len() < 22 {
+        return None;
+    }
+    let search_start = data.len().saturating_sub(22 + 65_535);
+    let mut eocd = None;
+    for pos in (search_start..=data.len() - 22).rev() {
+        if data[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd?;
+    let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let central_offset = u32::from_le_bytes([
+        data[eocd + 16],
+        data[eocd + 17],
+        data[eocd + 18],
+        data[eocd + 19],
+    ]) as usize;
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    if central_offset >= data.len() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(total.min(4096));
+    let mut pos = central_offset;
+    for _ in 0..total {
+        if pos + 46 > data.len() || data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let uncompressed = u32::from_le_bytes([
+            data[pos + 24],
+            data[pos + 25],
+            data[pos + 26],
+            data[pos + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end > data.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&data[name_start..name_end]).to_string();
+        let is_dir = name.ends_with('/');
+        entries.push((name, uncompressed, is_dir));
+        pos = name_end
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+fn image_metadata(extension: &str, data: &[u8]) -> Option<(&'static str, u32, u32)> {
+    if data.len() >= 24
+        && data[..8] == [137, 80, 78, 71, 13, 10, 26, 10]
+        && &data[12..16] == b"IHDR"
+    {
+        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        return Some(("PNG", width, height));
+    }
+    if data.len() >= 10 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        let width = u16::from_le_bytes([data[6], data[7]]) as u32;
+        let height = u16::from_le_bytes([data[8], data[9]]) as u32;
+        return Some(("GIF", width, height));
+    }
+    if data.len() >= 26 && &data[..2] == b"BM" {
+        let width = i32::from_le_bytes([data[18], data[19], data[20], data[21]]).unsigned_abs();
+        let height = i32::from_le_bytes([data[22], data[23], data[24], data[25]]).unsigned_abs();
+        return Some(("BMP", width, height));
+    }
+    if data.len() >= 4 && data[..2] == [0xff, 0xd8] {
+        let mut pos = 2usize;
+        while pos + 9 < data.len() {
+            if data[pos] != 0xff {
+                pos += 1;
+                continue;
+            }
+            let mut marker_pos = pos + 1;
+            while marker_pos < data.len() && data[marker_pos] == 0xff {
+                marker_pos += 1;
+            }
+            if marker_pos >= data.len() {
+                break;
+            }
+            let marker = data[marker_pos];
+            if matches!(marker, 0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7) {
+                pos = marker_pos + 1;
+                continue;
+            }
+            if marker_pos + 9 >= data.len() {
+                break;
+            }
+            let segment_len =
+                u16::from_be_bytes([data[marker_pos + 1], data[marker_pos + 2]]) as usize;
+            if segment_len < 2 {
+                break;
+            }
+            if matches!(
+                marker,
+                0xc0 | 0xc1
+                    | 0xc2
+                    | 0xc3
+                    | 0xc5
+                    | 0xc6
+                    | 0xc7
+                    | 0xc9
+                    | 0xca
+                    | 0xcb
+                    | 0xcd
+                    | 0xce
+                    | 0xcf
+            ) {
+                let height =
+                    u16::from_be_bytes([data[marker_pos + 4], data[marker_pos + 5]]) as u32;
+                let width = u16::from_be_bytes([data[marker_pos + 6], data[marker_pos + 7]]) as u32;
+                return Some(("JPEG", width, height));
+            }
+            pos = marker_pos + 1 + segment_len;
+        }
+    }
+    if matches!(extension, "webp")
+        && data.len() >= 30
+        && &data[..4] == b"RIFF"
+        && &data[8..12] == b"WEBP"
+    {
+        // Basic VP8/VP8L/VP8X dimension extraction.
+        return match &data[12..16] {
+            b"VP8X" if data.len() >= 30 => {
+                let width = 1 + (u32::from_le_bytes([data[24], data[25], data[26], 0]) & 0xff_ffff);
+                let height =
+                    1 + (u32::from_le_bytes([data[27], data[28], data[29], 0]) & 0xff_ffff);
+                Some(("WebP", width, height))
+            }
+            b"VP8 " if data.len() >= 30 => {
+                let width = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3fff;
+                let height = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3fff;
+                Some(("WebP", width, height))
+            }
+            b"VP8L" if data.len() >= 25 => {
+                let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+                let width = 1 + (bits & 0x3fff);
+                let height = 1 + ((bits >> 14) & 0x3fff);
+                Some(("WebP", width, height))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+fn format_json(input: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut indent = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut stack = Vec::new();
+    let mut tokens = 0usize;
+    let push_indent = |out: &mut String, indent: usize| {
+        for _ in 0..indent {
+            out.push_str("  ");
+        }
+    };
+    for ch in input.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                tokens += 1;
+                out.push('"');
+            }
+            '{' | '[' => {
+                tokens += 1;
+                out.push(ch);
+                indent += 1;
+                stack.push(ch);
+                out.push('\n');
+                push_indent(&mut out, indent);
+            }
+            '}' | ']' => {
+                let expected = if ch == '}' { '{' } else { '[' };
+                if stack.pop() != Some(expected) {
+                    return None;
+                }
+                indent = indent.saturating_sub(1);
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push(ch);
+                tokens += 1;
+            }
+            ',' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(',');
+                out.push('\n');
+                push_indent(&mut out, indent);
+            }
+            ':' => {
+                out.push_str(": ");
+            }
+            ch if ch.is_whitespace() => {}
+            ch => {
+                tokens += 1;
+                out.push(ch);
+            }
+        }
+    }
+    if in_string || !stack.is_empty() || tokens == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_delimited_line(line: &str, delimiter: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.trim().is_empty() {
+            current.clear();
+            in_quotes = true;
+        } else if ch == delimiter {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
+}
+
+fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .take(200)
+        .map(|line| parse_delimited_line(line, delimiter))
+        .collect();
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0).min(8);
+    if columns == 0 || (columns == 1 && rows.len() == 1 && delimiter != '\t') {
+        return None;
+    }
+    let mut widths = vec![0usize; columns];
+    for row in &rows {
+        for (index, cell) in row.iter().take(columns).enumerate() {
+            widths[index] = widths[index].max(usize::from(text_width(cell)).min(32));
+        }
+    }
+    let mut out = String::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut line = String::new();
+        for (index, width) in widths.iter().enumerate() {
+            if index > 0 {
+                line.push_str(" │ ");
+            }
+            let cell = row.get(index).map(String::as_str).unwrap_or("");
+            let mut clipped = String::new();
+            let mut used = 0usize;
+            for ch in cell.chars() {
+                let w = usize::from(text_width(&ch.to_string()));
+                if used + w > *width {
+                    break;
+                }
+                used += w;
+                clipped.push(ch);
+            }
+            line.push_str(&clipped);
+            for _ in used..*width {
+                line.push(' ');
+            }
+        }
+        while line.ends_with(' ') {
+            line.pop();
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+        if row_index == 0 && rows.len() > 1 {
+            let total = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 3;
+            out.push_str(&"─".repeat(total));
+            out.push('\n');
+        }
+    }
+    if lines.len() > 200 {
+        out.push_str(&format!("… {} more row(s)\n", lines.len() - 200));
+    }
+    Some(out)
 }
 
 pub struct HelpItem {
@@ -4393,6 +4789,78 @@ mod tests {
         assert!(body.contains("hex dump"), "{body}");
         assert!(body.contains("00000000"), "{body}");
         assert!(body.contains("00 01 02 ff 41 42"), "{body}");
+
+        // JSON is pretty-printed when valid.
+        let json = dir.join("data.json");
+        std::fs::write(&json, br#"{"a":1,"b":[true,"x"]}"#).unwrap();
+        let json_preview = PreviewPanel::with_state(PreviewMode::Manual, Some(json), None);
+        let body = json_preview.buffer.text().to_string();
+        assert!(body.contains("--- json ---"), "{body}");
+        assert!(body.contains("\"a\": 1"), "{body}");
+        assert!(body.contains("\"b\": ["), "{body}");
+        assert!(body.contains("true"), "{body}");
+
+        // CSV becomes an aligned table with quoted cells handled.
+        let csv = dir.join("table.csv");
+        std::fs::write(
+            &csv,
+            "name,note\n\"alpha, one\",\"say \"\"hi\"\"\"\nbeta,plain\n",
+        )
+        .unwrap();
+        let csv_preview = PreviewPanel::with_state(PreviewMode::Manual, Some(csv), None);
+        let body = csv_preview.buffer.text().to_string();
+        assert!(body.contains("--- table ---"), "{body}");
+        assert!(body.contains("name"), "{body}");
+        assert!(body.contains("│"), "{body}");
+        assert!(body.contains("alpha, one"), "{body}");
+        assert!(body.contains("say \"hi\""), "{body}");
+
+        // Image metadata for PNG.
+        let png = dir.join("pixel.png");
+        let mut png_bytes = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&320u32.to_be_bytes());
+        png_bytes.extend_from_slice(&200u32.to_be_bytes());
+        std::fs::write(&png, png_bytes).unwrap();
+        let png_preview = PreviewPanel::with_state(PreviewMode::Manual, Some(png), None);
+        let body = png_preview.buffer.text().to_string();
+        assert!(body.contains("--- image ---"), "{body}");
+        assert!(body.contains("format: PNG"), "{body}");
+        assert!(body.contains("dimensions: 320 x 200"), "{body}");
+
+        // ZIP central directory listing without extracting files.
+        let zip = dir.join("archive.zip");
+        let name = b"folder/example.txt";
+        let mut zip_bytes = Vec::new();
+        zip_bytes.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        zip_bytes.extend_from_slice(&20u16.to_le_bytes()); // made by
+        zip_bytes.extend_from_slice(&20u16.to_le_bytes()); // needed
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // method
+        zip_bytes.extend_from_slice(&[0u8; 12]); // time/date/crc/comp size
+        zip_bytes.extend_from_slice(&123u32.to_le_bytes()); // uncompressed size
+        zip_bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // extra
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // comment
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // disk
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // internal
+        zip_bytes.extend_from_slice(&0u32.to_le_bytes()); // external
+        zip_bytes.extend_from_slice(&0u32.to_le_bytes()); // offset
+        zip_bytes.extend_from_slice(name);
+        let central_size = zip_bytes.len() as u32;
+        zip_bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        zip_bytes.extend_from_slice(&[0u8; 4]); // disks
+        zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&central_size.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u32.to_le_bytes()); // central offset
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        std::fs::write(&zip, zip_bytes).unwrap();
+        let zip_preview = PreviewPanel::with_state(PreviewMode::Manual, Some(zip), None);
+        let body = zip_preview.buffer.text().to_string();
+        assert!(body.contains("--- zip archive ---"), "{body}");
+        assert!(body.contains("folder/example.txt"), "{body}");
+        assert!(body.contains("123 B"), "{body}");
 
         // Updating a followed file's metadata refreshes the preview content.
         let watched = dir.join("watched.txt");

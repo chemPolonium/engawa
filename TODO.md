@@ -62,7 +62,8 @@ shared command/dispatch/operation pipeline.
 
 - [x] Persistent **Preview** panel: Follow / Pin / Manual modes; does not steal focus (`preview`, `pin`, `follow`, `F3`)
   - [x] Text files, directory overview, binary hex dump, symlink/missing metadata
-  - [ ] Image metadata/preview, zip listing, JSON/CSV formatting, PDF/executable summary
+  - [x] JSON pretty-printing, CSV/TSV aligned tables, PNG/GIF/BMP/JPEG/WebP metadata, ZIP central-directory listing
+  - [ ] PDF/executable summary, archive content extraction/decompression, richer image/CSV rendering
 - [x] Follow preview updates as the source Directory/File Set/Search cursor changes; no focus theft
 - [x] Preview content/mode/source persists with layout; dropping/opening a file on Preview switches to Manual
 - [ ] Richer Search results: line/column, snippet/context, highlighting, regex, case options, `Files` vs `Matches` views
