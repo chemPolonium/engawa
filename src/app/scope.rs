@@ -1,6 +1,25 @@
 use super::*;
 
 impl EngawaApp {
+    pub(super) fn panel_state_target(
+        &self,
+        context: &InvocationContext,
+    ) -> Result<PanelId, String> {
+        if let Some(pid) = Self::context_panel_id(context) {
+            return match self.workspace.panel(pid) {
+                Some(_) => Ok(pid),
+                None => Err("context panel no longer exists".into()),
+            };
+        }
+        if matches!(context, InvocationContext::Global)
+            && let Some(pid) = self.workspace.focus_panel
+            && self.workspace.panel(pid).is_some()
+        {
+            return Ok(pid);
+        }
+        Err("command requires a focused panel".into())
+    }
+
     pub(super) fn target_column_for_context(
         &self,
         context: &InvocationContext,

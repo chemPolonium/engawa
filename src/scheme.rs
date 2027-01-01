@@ -448,6 +448,8 @@ fn register_builtins(
     action!("touch");
     action!("save");
     action!("close");
+    action!("collapse");
+    action!("maximize");
     action!("col");
     action!("dir");
     action!("edit");
@@ -969,6 +971,8 @@ const BUILTIN_NAMES: &[&str] = &[
     "touch",
     "save",
     "close",
+    "collapse",
+    "maximize",
     "col",
     "dir",
     "edit",

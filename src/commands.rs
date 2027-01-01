@@ -104,6 +104,21 @@ const OPERATION_PLAN: &[CommandContext] = &[CommandContext::OperationPlan];
 const FILESET: &[CommandContext] = &[CommandContext::FileSet];
 const FILESET_OR_COMPARE: &[CommandContext] = &[CommandContext::FileSet, CommandContext::Compare];
 const COMPARE: &[CommandContext] = &[CommandContext::Compare];
+const PANEL_KINDS: &[CommandContext] = &[
+    CommandContext::Directory,
+    CommandContext::Editor,
+    CommandContext::Repl,
+    CommandContext::Tasks,
+    CommandContext::Search,
+    CommandContext::FileSet,
+    CommandContext::Output,
+    CommandContext::Preview,
+    CommandContext::Properties,
+    CommandContext::Compare,
+    CommandContext::OperationPlan,
+    CommandContext::Terminal,
+    CommandContext::Help,
+];
 const ANY_PANEL: &[CommandContext] = &[
     CommandContext::Column,
     CommandContext::Directory,
@@ -709,6 +724,22 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         needs_selection: true,
         destructive: true,
         asynchronous: true,
+    },
+    CommandMeta {
+        name: "collapse",
+        summary: "Toggle Collapsed (title bar only) for the focused panel",
+        contexts: PANEL_KINDS,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
+    },
+    CommandMeta {
+        name: "maximize",
+        summary: "Toggle Maximized (column, or whole window when alone) for the focused panel",
+        contexts: PANEL_KINDS,
+        needs_selection: false,
+        destructive: false,
+        asynchronous: false,
     },
     CommandMeta {
         name: "next",

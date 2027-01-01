@@ -178,13 +178,48 @@ impl EngawaApp {
         self.set_status(format!("Previewing {}", path.display()));
     }
 
-    pub(super) fn cycle_focus_panel(&mut self, reverse: bool) {
-        let ids: Vec<PanelId> = self
+    pub(super) fn toggle_panel_state_action(
+        &mut self,
+        pid: PanelId,
+        maximize: bool,
+    ) -> Result<(), String> {
+        let state = if maximize {
+            self.workspace.toggle_panel_maximized(pid)
+        } else {
+            self.workspace.toggle_panel_collapsed(pid)
+        };
+        let Some(state) = state else {
+            return Err("panel no longer exists".into());
+        };
+        self.workspace.focus_panel = Some(pid);
+        if let Some(column) = self.workspace.panel_column(pid) {
+            self.workspace.active_column = Some(column);
+        }
+        self.workspace.focus_command = None;
+        self.repl_completion = None;
+        let title = self
             .workspace
-            .columns
-            .iter()
-            .flat_map(|column| column.panels.iter().map(|panel| panel.id))
-            .collect();
+            .panel(pid)
+            .map(|panel| panel.title())
+            .unwrap_or_default();
+        let detail = match state {
+            PanelState::Normal => "Normal".to_string(),
+            PanelState::Collapsed => "Collapsed (title bar only)".to_string(),
+            PanelState::Maximized => match self
+                .workspace
+                .panel_maximize_scope(pid)
+                .unwrap_or(MaximizeScope::Column)
+            {
+                MaximizeScope::Column => "Maximized (column)".to_string(),
+                MaximizeScope::Window => "Maximized (window)".to_string(),
+            },
+        };
+        self.set_status(format!("Panel '{title}': {detail}"));
+        Ok(())
+    }
+
+    pub(super) fn cycle_focus_panel(&mut self, reverse: bool) {
+        let ids: Vec<PanelId> = self.workspace.visible_panel_ids();
         if ids.is_empty() {
             return;
         }

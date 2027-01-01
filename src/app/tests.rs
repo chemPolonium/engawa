@@ -5184,3 +5184,165 @@ fn narrow_frame_clips_footer_banner_and_danger_modal() {
     assert_eq!(yes_cell.style.bg, p.error);
     assert_eq!(yes_cell.style.fg, p.background);
 }
+
+#[test]
+fn panel_states_collapse_maximize_via_commands_keyboard_and_mouse() {
+    let base = temp_base("panel-states-ui");
+    let mut app = EngawaApp::new();
+    app.workspace = Workspace::new(&base);
+    let mut ctx = crate::headless::HeadlessContext::new(140, 36);
+    let left_col = app.workspace.columns[0].id;
+    let dir_panel = app.workspace.columns[0].panels[0].id;
+    let repl_panel = app.workspace.add_repl_panel(Some(left_col));
+    app.workspace.focus_panel = Some(dir_panel);
+    let dir_ctx = app.workspace.context_for_panel(dir_panel).unwrap();
+
+    // collapse -> Collapsed (one title row), again -> Normal.
+    app.execute_action("collapse", &dir_ctx).unwrap();
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Collapsed)
+    );
+    assert!(
+        app.status.contains("Collapsed (title bar only)"),
+        "{}",
+        app.status
+    );
+    let layout = app.workspace.layout(140, 36, 0);
+    let collapsed = layout.panel(dir_panel).unwrap();
+    assert_eq!(collapsed.rect.h, 1);
+    assert_eq!(collapsed.header.h, 1);
+    assert_eq!(collapsed.content.h, 0);
+    assert!(layout.panel(repl_panel).is_some());
+    let mut screen = Buffer::new(140, 36);
+    let mut view = screen.view();
+    app.draw(&mut view);
+    app.execute_action("collapse", &dir_ctx).unwrap();
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Normal)
+    );
+
+    // maximize in a stacked column fills the column and hides siblings.
+    app.execute_action("maximize", &dir_ctx).unwrap();
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Maximized)
+    );
+    assert_eq!(
+        app.workspace.panel_maximize_scope(dir_panel),
+        Some(MaximizeScope::Column)
+    );
+    assert!(app.status.contains("Maximized (column)"), "{}", app.status);
+    let layout = app.workspace.layout(140, 36, 0);
+    assert_eq!(layout.columns[0].panels.len(), 1);
+    assert_eq!(layout.columns[0].panels[0].id, dir_panel);
+    assert!(layout.panel(repl_panel).is_none());
+    // Tab must not focus a sibling hidden by the maximized panel.
+    app.workspace.focus_panel = Some(dir_panel);
+    app.handle_key(&mut ctx, test_key(Key::Tab));
+    assert_eq!(app.workspace.focus_panel, Some(dir_panel));
+    app.execute_action("maximize", &dir_ctx).unwrap();
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Normal)
+    );
+
+    // A panel alone in its column maximizes over the whole workspace.
+    let right_col = app.workspace.columns[1].id;
+    let right_panel = app.workspace.add_repl_panel(Some(right_col));
+    let right_ctx = app.workspace.context_for_panel(right_panel).unwrap();
+    app.execute_action("maximize", &right_ctx).unwrap();
+    assert_eq!(
+        app.workspace.panel_state(right_panel),
+        Some(PanelState::Maximized)
+    );
+    assert_eq!(
+        app.workspace.panel_maximize_scope(right_panel),
+        Some(MaximizeScope::Window)
+    );
+    assert!(app.status.contains("Maximized (window)"), "{}", app.status);
+    let layout = app.workspace.layout(140, 36, 0);
+    assert_eq!(layout.columns.len(), 1);
+    assert_eq!(layout.columns[0].panels.len(), 1);
+    assert_eq!(layout.columns[0].panels[0].id, right_panel);
+    assert_eq!(layout.columns[0].panels[0].rect, layout.workspace);
+    let mut screen = Buffer::new(140, 36);
+    let mut view = screen.view();
+    app.draw(&mut view);
+
+    // Ctrl+M is bound to maximize and restores the focused panel.
+    app.handle_key(
+        &mut ctx,
+        KeyEvent {
+            key: Key::Char('m'),
+            ctrl: true,
+            alt: false,
+            shift: false,
+        },
+    );
+    assert_eq!(
+        app.workspace.panel_state(right_panel),
+        Some(PanelState::Normal)
+    );
+    assert_eq!(app.workspace.layout(140, 36, 0).columns.len(), 2);
+
+    // Middle-click the panel grip toggles Collapsed.
+    let layout = app.workspace.layout(140, 36, 0);
+    let grip = layout.panel(dir_panel).unwrap().grip;
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Middle)),
+    );
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Collapsed)
+    );
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(grip.x, grip.y, MouseKind::Up(MouseButton::Middle)),
+    );
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Middle)),
+    );
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Normal)
+    );
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(grip.x, grip.y, MouseKind::Up(MouseButton::Middle)),
+    );
+
+    // Double-click the grip maximizes; another double-click restores Normal.
+    let mut double_down = test_mouse(grip.x, grip.y, MouseKind::Down(MouseButton::Left));
+    double_down.clicks = 2;
+    app.handle_mouse(&mut ctx, double_down);
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Maximized)
+    );
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(grip.x, grip.y, MouseKind::Up(MouseButton::Left)),
+    );
+    let layout = app.workspace.layout(140, 36, 0);
+    let maxed_grip = layout.panel(dir_panel).unwrap().grip;
+    let mut double_down = test_mouse(
+        maxed_grip.x,
+        maxed_grip.y,
+        MouseKind::Down(MouseButton::Left),
+    );
+    double_down.clicks = 2;
+    app.handle_mouse(&mut ctx, double_down);
+    assert_eq!(
+        app.workspace.panel_state(dir_panel),
+        Some(PanelState::Normal)
+    );
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(maxed_grip.x, maxed_grip.y, MouseKind::Up(MouseButton::Left)),
+    );
+    let _ = std::fs::remove_dir_all(base);
+}

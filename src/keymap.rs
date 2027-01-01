@@ -247,6 +247,7 @@ impl Keymap {
         let defaults: &[(KeyScope, &str, &str)] = &[
             (KeyScope::Global, "Ctrl+S", "save"),
             (KeyScope::Global, "Ctrl+W", "close"),
+            (KeyScope::Global, "Ctrl+M", "maximize"),
             (KeyScope::Global, "F1", "help"),
             (KeyScope::Global, "Ctrl+Shift+P", "more"),
             (KeyScope::Global, "Ctrl+P", "locate"),

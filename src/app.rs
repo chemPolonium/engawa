@@ -44,7 +44,9 @@ use crate::scheme::{
 };
 use crate::tasks::{TaskKind, TaskManager, TaskStatus, TaskUndo};
 use crate::terminal::default_shell_command;
-use crate::workspace::{CommandTarget, PanelContent, Workspace, WorkspaceSnapshot};
+use crate::workspace::{
+    CommandTarget, MaximizeScope, PanelContent, PanelState, Workspace, WorkspaceSnapshot,
+};
 
 /// 1-based line, 1-based character column, and optional matched span length.
 type OpenLocation = (u64, u64, Option<usize>);

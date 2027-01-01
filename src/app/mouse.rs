@@ -279,6 +279,20 @@ impl EngawaApp {
                 }
                 // Panel drag squares take precedence over the column grip.
                 if let Some(geom) = layout.grip_at(m.x, m.y) {
+                    // Double-click maximizes/restores; middle-click toggles the
+                    // compact title-bar-only Collapsed state.
+                    if primary && m.clicks >= 2 {
+                        if let Err(err) = self.toggle_panel_state_action(geom.id, true) {
+                            self.set_error(err);
+                        }
+                        return;
+                    }
+                    if matches!(m.kind, MouseKind::Down(MouseButton::Middle)) {
+                        if let Err(err) = self.toggle_panel_state_action(geom.id, false) {
+                            self.set_error(err);
+                        }
+                        return;
+                    }
                     match gesture {
                         DragGesture::Left => self.begin_panel_drag(geom, &layout, m),
                         DragGesture::Right => self.begin_panel_swap(geom, &layout, m),
@@ -395,7 +409,9 @@ impl EngawaApp {
                 } else {
                     3
                 };
-                if let Some(geom) = layout.panel_at(m.x, m.y) {
+                if let Some(geom) = layout.panel_at(m.x, m.y)
+                    && self.workspace.panel_state(geom.id) != Some(PanelState::Collapsed)
+                {
                     self.scroll_panel(geom.id, geom, m, delta);
                 }
             }
@@ -686,11 +702,16 @@ impl EngawaApp {
         let entry_hit = self.directory_entry_at(layout, m.x, m.y);
         self.update_directory_entry_hover(layout, entry_hit);
         self.update_list_hover(layout, m);
-        if layout.grip_at(m.x, m.y).is_some() {
-            self.hover_hint = Some(
-                "Panel █ — left-drag: move/resize · right-drag: swap · both: equalize · Esc cancels"
-                    .into(),
-            );
+        if let Some(geom) = layout.grip_at(m.x, m.y) {
+            let state = self.workspace.panel_state(geom.id);
+            let state_hint = match state {
+                Some(PanelState::Collapsed) => " · collapsed (middle-click to expand)",
+                Some(PanelState::Maximized) => " · maximized (double-click to restore)",
+                _ => "",
+            };
+            self.hover_hint = Some(format!(
+                "Panel █ — left-drag: move/resize · right-drag: swap · both: equalize · double-click: maximize/restore · middle-click: collapse · Esc cancels{state_hint}"
+            ));
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }

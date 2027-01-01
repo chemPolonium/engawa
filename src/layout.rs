@@ -22,6 +22,70 @@ pub const MIN_PANEL_HEIGHT: u16 = 3;
 /// Width of the global edit/use toggle button.
 pub const MODE_BUTTON_WIDTH: u16 = 6;
 
+/// Display state of a panel. Collapsed panels keep only their title/command
+/// row; maximized panels temporarily take over their column or the workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelState {
+    #[default]
+    Normal,
+    Collapsed,
+    Maximized,
+}
+
+impl PanelState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PanelState::Normal => "Normal",
+            PanelState::Collapsed => "Collapsed",
+            PanelState::Maximized => "Maximized",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            PanelState::Normal => "normal",
+            PanelState::Collapsed => "collapsed",
+            PanelState::Maximized => "maximized",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "normal" => Some(PanelState::Normal),
+            "collapsed" => Some(PanelState::Collapsed),
+            "maximized" => Some(PanelState::Maximized),
+            _ => None,
+        }
+    }
+}
+
+/// Scope used while a panel is in [`PanelState::Maximized`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaximizeScope {
+    /// Fill the panel's current column; sibling panels are hidden.
+    #[default]
+    Column,
+    /// Temporarily fill the whole workspace across all columns.
+    Window,
+}
+
+impl MaximizeScope {
+    pub fn code(self) -> &'static str {
+        match self {
+            MaximizeScope::Column => "column",
+            MaximizeScope::Window => "window",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "column" => Some(MaximizeScope::Column),
+            "window" => Some(MaximizeScope::Window),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LayoutPanel {
     pub id: PanelId,
@@ -30,6 +94,8 @@ pub struct LayoutPanel {
     pub title_text_width: u16,
     /// Display width of the panel command text, flowed after the title.
     pub command_width: u16,
+    pub state: PanelState,
+    pub maximize_scope: MaximizeScope,
 }
 
 fn wrapped_line_count(text_width: u16, available: u16) -> u16 {
@@ -241,6 +307,59 @@ fn split_weighted(weights: &[u32], total: u16, min_each: u16) -> Vec<u16> {
     out.into_iter().map(|v| v as u16).collect()
 }
 
+fn panel_geometry_for(
+    panel: &LayoutPanel,
+    column_index: usize,
+    index_in_column: usize,
+    rect: Rect,
+) -> PanelGeometry {
+    let has_grip = rect.w > 0 && rect.h > 0;
+    let tag_w = if rect.w > 0 {
+        rect.w.saturating_sub(1)
+    } else {
+        0
+    };
+    let (header_h, content_h) = if rect.w == 0 || rect.h == 0 {
+        (0, 0)
+    } else if panel.state == PanelState::Collapsed {
+        // Collapsed panels keep exactly one title/command row and no content.
+        (1, 0)
+    } else {
+        // Like Acme/Anvil tag lines, the title and menu commands flow
+        // together across the full header width, wrapping to new rows at
+        // the left edge. Only the rightmost cell on the first row is
+        // reserved for the drag square.
+        let gap = u16::from(panel.title_text_width > 0 && panel.command_width > 0);
+        let flow_width = panel
+            .title_text_width
+            .saturating_add(gap)
+            .saturating_add(panel.command_width);
+        let needed = wrapped_line_count(flow_width, tag_w).max(1);
+        // Keep at least one content row when the panel itself is short.
+        let max_header_h = rect.h.saturating_sub(1).max(1);
+        let header_h = needed.min(max_header_h);
+        (header_h, rect.h.saturating_sub(header_h))
+    };
+    let header = Rect::new(rect.x, rect.y, rect.w, header_h);
+    let grip = if has_grip && header_h > 0 {
+        Rect::new(header.right().saturating_sub(1), header.y, 1, 1)
+    } else {
+        Rect::default()
+    };
+    let command_bar = Rect::new(header.x, header.y, tag_w, header_h);
+    let content = Rect::new(rect.x, rect.y.saturating_add(header_h), rect.w, content_h);
+    PanelGeometry {
+        id: panel.id,
+        column_index,
+        index_in_column,
+        rect,
+        header,
+        command_bar,
+        grip,
+        content,
+    }
+}
+
 pub fn compute_layout(
     width: u16,
     height: u16,
@@ -305,6 +424,35 @@ pub fn compute_layout(
         return out;
     }
 
+    // A window-maximized panel temporarily replaces the whole column strip:
+    // the global bar and footer stay, while the panel spans the workspace.
+    if let Some((column_index, panel_index, column, panel)) =
+        columns.iter().enumerate().find_map(|(ci, column)| {
+            column
+                .panels
+                .iter()
+                .enumerate()
+                .find(|(_, panel)| {
+                    panel.state == PanelState::Maximized
+                        && panel.maximize_scope == MaximizeScope::Window
+                })
+                .map(|(pi, panel)| (ci, pi, column, panel))
+        })
+    {
+        let rect = out.workspace;
+        let geometry = panel_geometry_for(panel, column_index, panel_index, rect);
+        out.columns.push(ColumnGeometry {
+            id: column.id,
+            index: column_index,
+            rect,
+            command_bar: Rect::default(),
+            grip: Rect::default(),
+            body: rect,
+            panels: vec![geometry],
+        });
+        return out;
+    }
+
     // Convert floating weights into integer proportions.
     let raw_weights: Vec<u32> = columns
         .iter()
@@ -366,68 +514,71 @@ pub fn compute_layout(
             rect.w,
             rect.h.saturating_sub(cmd_h),
         );
-        let panel_weights: Vec<u32> = column
+        // A column-maximized panel owns the whole column body and hides its
+        // siblings until it is restored. Other columns stay visible.
+        if let Some((pi, panel)) = column
             .panels
             .iter()
-            .map(|p| u32::from(p.weight.max(1)))
+            .enumerate()
+            .find(|(_, panel)| panel.state == PanelState::Maximized)
+        {
+            let geometry = panel_geometry_for(panel, index, pi, body);
+            out.columns.push(ColumnGeometry {
+                id: column.id,
+                index,
+                rect,
+                command_bar,
+                grip,
+                body,
+                panels: vec![geometry],
+            });
+            continue;
+        }
+
+        // Collapsed panels reserve exactly one row first; normal panels share
+        // the remaining height by weight (preserving the old min-height rule).
+        let collapsed_budget = column
+            .panels
+            .iter()
+            .filter(|panel| panel.state == PanelState::Collapsed)
+            .count() as u16;
+        let collapsed_total = collapsed_budget.min(body.h);
+        let normal_weights: Vec<u32> = column
+            .panels
+            .iter()
+            .filter(|panel| panel.state != PanelState::Collapsed)
+            .map(|panel| u32::from(panel.weight.max(1)))
             .collect();
-        let heights = split_weighted(&panel_weights, body.h, MIN_PANEL_HEIGHT);
+        let remaining = body.h.saturating_sub(collapsed_total);
+        let normal_heights = split_weighted(
+            &normal_weights,
+            remaining,
+            if normal_weights.is_empty() {
+                0
+            } else {
+                MIN_PANEL_HEIGHT
+            },
+        );
+        let mut collapsed_left = collapsed_total;
+        let mut normal_index = 0usize;
         let mut y = body.y;
         let mut panels = Vec::with_capacity(column.panels.len());
         for (pi, panel) in column.panels.iter().enumerate() {
-            let h = heights.get(pi).copied().unwrap_or(0);
+            let h = if panel.state == PanelState::Collapsed {
+                if collapsed_left > 0 {
+                    collapsed_left -= 1;
+                    1
+                } else {
+                    0
+                }
+            } else {
+                let h = normal_heights.get(normal_index).copied().unwrap_or(0);
+                normal_index += 1;
+                h
+            };
             let prect = Rect::new(body.x, y, body.w, h);
             y = y.saturating_add(h);
-            // Like Acme/Anvil tag lines, the title and menu commands flow
-            // together across the full header width, wrapping to new rows at
-            // the left edge. Only the rightmost cell on the first row is
-            // reserved for the drag square.
-            let has_grip = prect.w > 0 && prect.h > 0;
-            let tag_w = if prect.w > 0 {
-                prect.w.saturating_sub(1)
-            } else {
-                0
-            };
-            let gap = u16::from(panel.title_text_width > 0 && panel.command_width > 0);
-            let flow_width = panel
-                .title_text_width
-                .saturating_add(gap)
-                .saturating_add(panel.command_width);
-            let needed = wrapped_line_count(flow_width, tag_w).max(1);
-            // Keep at least one content row when the panel itself is short.
-            let max_header_h = if prect.h > 0 {
-                prect.h.saturating_sub(1).max(1)
-            } else {
-                0
-            };
-            let header_h = if prect.h > 0 {
-                needed.min(max_header_h)
-            } else {
-                0
-            };
-            let header = Rect::new(prect.x, prect.y, prect.w, header_h);
-            let grip = if has_grip && header_h > 0 {
-                Rect::new(header.right().saturating_sub(1), header.y, 1, 1)
-            } else {
-                Rect::default()
-            };
-            let command_bar = Rect::new(header.x, header.y, tag_w, header_h);
-            let content = Rect::new(
-                prect.x,
-                prect.y.saturating_add(header_h),
-                prect.w,
-                prect.h.saturating_sub(header_h),
-            );
-            panels.push(PanelGeometry {
-                id: panel.id,
-                column_index: index,
-                index_in_column: pi,
-                rect: prect,
-                header,
-                command_bar,
-                grip,
-                content,
-            });
+            panels.push(panel_geometry_for(panel, index, pi, prect));
         }
         out.columns.push(ColumnGeometry {
             id: column.id,
@@ -458,6 +609,8 @@ mod tests {
                     weight: *w,
                     title_text_width: 0,
                     command_width: 0,
+                    state: PanelState::Normal,
+                    maximize_scope: MaximizeScope::Column,
                 })
                 .collect(),
         }
@@ -532,6 +685,8 @@ mod tests {
                 weight: 10,
                 title_text_width: 0,
                 command_width: 0,
+                state: PanelState::Normal,
+                maximize_scope: MaximizeScope::Column,
             }],
         }];
         let layout = compute_layout(30, 20, 0, 0, &columns);
@@ -554,6 +709,8 @@ mod tests {
                 weight: 10,
                 title_text_width: 20,
                 command_width: 60,
+                state: PanelState::Normal,
+                maximize_scope: MaximizeScope::Column,
             }],
         }];
         let layout = compute_layout(30, 20, 0, 0, &columns);
@@ -645,6 +802,8 @@ mod tests {
                 weight: 10,
                 title_text_width: 60,
                 command_width: 200,
+                state: PanelState::Normal,
+                maximize_scope: MaximizeScope::Column,
             }],
         }];
         let layout = compute_layout(24, 20, 0, 0, &columns);
@@ -714,12 +873,16 @@ mod tests {
                         weight: 5,
                         title_text_width: 40,
                         command_width: 80,
+                        state: PanelState::Normal,
+                        maximize_scope: MaximizeScope::Column,
                     },
                     LayoutPanel {
                         id: PanelId(12),
                         weight: 5,
                         title_text_width: 40,
                         command_width: 80,
+                        state: PanelState::Normal,
+                        maximize_scope: MaximizeScope::Column,
                     },
                 ],
             },
@@ -732,6 +895,8 @@ mod tests {
                     weight: 10,
                     title_text_width: 40,
                     command_width: 80,
+                    state: PanelState::Normal,
+                    maximize_scope: MaximizeScope::Column,
                 }],
             },
         ];
@@ -775,5 +940,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collapsed_panel_is_one_title_row_and_normal_panels_share_the_rest() {
+        let mut columns = vec![col(1, 1.0, &[(1, 10), (2, 10), (3, 10)])];
+        columns[0].panels[1].state = PanelState::Collapsed;
+        let layout = compute_layout(80, 30, 0, 0, &columns);
+        let column = &layout.columns[0];
+        let collapsed = &column.panels[1];
+        assert_eq!(collapsed.rect.h, 1);
+        assert_eq!(collapsed.header.h, 1);
+        assert_eq!(collapsed.content.h, 0);
+        assert_eq!(collapsed.command_bar.h, 1);
+        assert_eq!(
+            collapsed.grip,
+            Rect::new(collapsed.rect.right() - 1, collapsed.rect.y, 1, 1)
+        );
+        assert!(column.panels[0].rect.h > 3);
+        assert!(column.panels[2].rect.h > 3);
+        assert_eq!(
+            column.panels[0].rect.h + collapsed.rect.h + column.panels[2].rect.h,
+            column.body.h
+        );
+        // Collapsed panels do not claim weight from normal panels.
+        let mut second = vec![col(1, 1.0, &[(1, 10), (2, 10), (3, 10)])];
+        second[0].panels[1].state = PanelState::Collapsed;
+        let mut third = second.clone();
+        third[0].panels[1].weight = 100;
+        let a = compute_layout(80, 30, 0, 0, &second);
+        let b = compute_layout(80, 30, 0, 0, &third);
+        assert_eq!(a.columns[0].panels[0].rect.h, b.columns[0].panels[0].rect.h);
+        assert_eq!(a.columns[0].panels[2].rect.h, b.columns[0].panels[2].rect.h);
+    }
+
+    #[test]
+    fn column_maximized_panel_fills_its_column_and_hides_siblings() {
+        let mut columns = vec![col(1, 1.0, &[(1, 10), (2, 20)]), col(2, 1.0, &[(3, 10)])];
+        columns[0].panels[1].state = PanelState::Maximized;
+        columns[0].panels[1].maximize_scope = MaximizeScope::Column;
+        let layout = compute_layout(100, 30, 0, 0, &columns);
+        assert_eq!(layout.columns.len(), 2);
+        let left = &layout.columns[0];
+        assert_eq!(left.panels.len(), 1);
+        let maxed = &left.panels[0];
+        assert_eq!(maxed.id, PanelId(2));
+        assert_eq!(maxed.rect, left.body);
+        assert_eq!(maxed.rect.h, left.body.h);
+        assert_eq!(maxed.header.h + maxed.content.h, maxed.rect.h);
+        assert!(layout.panel(PanelId(1)).is_none());
+        // Other columns remain untouched.
+        assert_eq!(layout.columns[1].panels.len(), 1);
+        assert_eq!(layout.columns[1].panels[0].id, PanelId(3));
+    }
+
+    #[test]
+    fn window_maximized_panel_spans_the_whole_workspace() {
+        let mut columns = vec![col(1, 1.0, &[(1, 10)]), col(2, 1.0, &[(2, 10), (3, 10)])];
+        columns[1].panels[0].state = PanelState::Maximized;
+        columns[1].panels[0].maximize_scope = MaximizeScope::Window;
+        let layout = compute_layout(100, 30, 0, 0, &columns);
+        assert_eq!(layout.columns.len(), 1);
+        assert!(layout.dividers.is_empty());
+        let column = &layout.columns[0];
+        assert_eq!(column.id, ColumnId(2));
+        assert_eq!(column.rect, layout.workspace);
+        assert!(column.command_bar.is_empty());
+        assert_eq!(column.panels.len(), 1);
+        let panel = &column.panels[0];
+        assert_eq!(panel.id, PanelId(2));
+        assert_eq!(panel.rect, layout.workspace);
+        assert_eq!(panel.header.h + panel.content.h, panel.rect.h);
+        assert!(layout.panel(PanelId(1)).is_none());
+        assert!(layout.panel(PanelId(3)).is_none());
     }
 }

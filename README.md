@@ -32,6 +32,7 @@ cargo run --release
 ## Interface and Interaction
 
 - **Column workspace**: several columns arranged horizontally; each column has its own command bar and vertically stacked panels. The default startup has two columns: the left opens a panel for the current directory, and the right is empty waiting for content.
+- **Panel states**: each panel is `Normal`, `Collapsed`, or `Maximized`. `Collapsed` keeps only the one-row title/command bar and hides the content — useful for rarely inspected Terminal, Tasks, or REPL panels. `collapse` toggles it; middle-clicking the panel drag square also toggles collapse/expand. `Maximized` temporarily hides siblings and fills the current column, or fills the whole workspace when the panel is alone in its column; `maximize` or `Ctrl+M` toggles it, and left-double-clicking the panel drag square toggles maximize/restore. Only one panel is maximized at a time; restoring returns to the previous state (including Collapsed when appropriate). Panel states persist with the layout. Grip hover hints describe all drag/double-click/middle-click actions.
 - **Three command-bar levels**:
   - The global command bar sits at the left of row 0.
   - The column command bar sits at the top of each column and wraps automatically when the column is narrow; the area below shifts down accordingly.
@@ -113,6 +114,8 @@ cargo run --release
 | Quick picker modal | Type to fuzzy filter (paste supported); `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`/`Tab` select; `Enter` runs/opens; `Esc` cancels; click selects, double-click submits |
 | `F3` | Open or focus the persistent Preview panel (Follow mode) |
 | `Ctrl+E` | Toggle command-bar edit/use mode |
+| `Ctrl+M` | Toggle Maximized for the focused panel (column, or whole workspace when alone) |
+| Panel drag square double-click / middle-click | Toggle Maximized / Collapsed (title bar only) |
 | `Ctrl+Space` (command-bar edit mode) | Open command fuzzy completion; `Tab`/`Enter` accepts, `Esc` closes |
 | `Enter` (command-bar edit mode) | Switch back to use mode |
 | `Ctrl+S` | Save the focused editor panel |
@@ -179,7 +182,7 @@ Command names are kept short to fit narrow columns. The default bars are minimal
 - Output panel: `close`
 - Terminal panel: `clear close`
 
-Optional commands such as `up ls touch paste sort dirfirst filter hidden bren wdir hash cmp next prev mode diff left right sync run colleft colright fset grep case regex more locate props apply skip overwrite rename all invert select select-regex add remove union intersect exclude export clear undo log places fav sysopen reveal copypath`, and the destructive `rm` in file panels, are intentionally not shown in every default bar; type them in edit mode (`Ctrl+Space` completion), use the quick command selector (`Ctrl+Shift+P`), or find them in `help`.
+Optional commands such as `up ls touch paste sort dirfirst filter hidden bren wdir hash cmp next prev mode diff left right sync run colleft colright fset grep case regex more locate props collapse maximize apply skip overwrite rename all invert select select-regex add remove union intersect exclude export clear undo log places fav sysopen reveal copypath`, and the destructive `rm` in file panels, are intentionally not shown in every default bar; type them in edit mode (`Ctrl+Space` completion), use the quick command selector (`Ctrl+Shift+P`), or find them in `help`.
 
 All built-in commands can be edited into any command bar (the only syntax restriction is space-separated function names, case-insensitive):
 
@@ -227,6 +230,8 @@ All built-in commands can be edited into any command bar (the only syntax restri
 | `more` | Open the modal quick command selector with fuzzy filtering, shortcuts, and availability reasons (`Ctrl+Shift+P`) |
 | `locate` | Open the quick file locator scanning the current context root in the background (`Ctrl+P`) |
 | `props` | Open metadata Properties for selected/cursor item(s), or refresh the focused Properties panel |
+| `collapse` | Toggle the focused panel between Normal and Collapsed (one-row title/command bar only) |
+| `maximize` | Toggle the focused panel between Normal/Collapsed and Maximized (fills its column, or the whole workspace when alone) |
 | `preview` | Open/focus the persistent Preview panel, following the current Directory/File Set/Search cursor |
 | `next` / `prev` | In a Compare panel, jump to the next / previous difference (wrapping around) |
 | `mode` | In a Compare panel, cycle content / size / time comparison mode and recompute in the background |

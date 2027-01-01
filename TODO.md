@@ -30,6 +30,7 @@ semantics.
 - [x] Shared lightweight `FileView` contract (`src/file_view.rs`) for Directory / Search / File Set
 - [x] Quick command selector (`Ctrl+Shift+P` / `more`) and quick file locator (`Ctrl+P` / `locate`)
 - [x] Split the `app.rs` and `panels.rs` monoliths into focused submodules while preserving the public API and headless tests
+- [x] Panel display states: Normal, Collapsed (title bar only; important for rare Terminal/Tasks/REPL panels), Maximized (current column or whole workspace when alone), persisted with layouts and available through commands, `Ctrl+M`, and grip double/middle-click
 - [x] Interactive Compare panel (`cmp`): bounded background file/directory comparison, content/size/time modes, text diff and binary first-difference, differences-only, per-entry selective sync (`left`/`right`/`sync`), export differences to File Set, layout persistence
 
 ## Phase 1 — Core architecture (priority: highest)
@@ -53,7 +54,7 @@ semantics.
 - [ ] Separate resource state from panel presentation: shared Directory resource/Buffer with multiple views (per-panel sort/filter/cursor/scroll, shared loading/refresh)
 - [ ] Allow multiple Editor views on one file/buffer and preserve structured path objects (spaces, newlines, non-UTF-8 and Windows special paths; do not force everything through plain text)
 - [ ] Keep panel-specific behavior/state local; avoid a heavy inheritance hierarchy
-- [ ] Panel lifecycle consistency: maximize/restore, collapse/expand, closed-panel reopen stack and recent-panel switching
+- [ ] Panel lifecycle consistency: closed-panel reopen stack and recent-panel switching (maximize/restore and collapse/expand states are implemented)
 
 ### 3. Split large modules (incremental)
 - [x] Extract cohesive, testable modules out of the `app.rs`/`panels.rs` monoliths: `FileView` contract (`src/file_view.rs`), operation journal (`src/operation_journal.rs`), operation plan model (`src/operation_plan.rs`), quick picker state/filtering/fuzzy matcher/scanner/geometry (`src/quick_pick.rs`)
@@ -79,7 +80,7 @@ semantics.
 ### 5. Mouse & interaction consistency
 - [ ] Decide/preset left-drag semantics (`move` current vs `copy`-first safer default), configurable via Scheme; keep left-click select, double-click open, Ctrl/Shift selection, middle-click open in new panel
 - [ ] Panel border vs drag-square responsibility: square reorders/swaps/balances, separators resize; expand separator hit zones
-- [ ] Panel square extra actions: double-click maximize/restore, middle-click collapse/expand, hover hints
+- [x] Panel square extra actions: double-click maximize/restore, middle-click collapse/expand, hover hints
 - [ ] Consistent drag target drops: directory content/name/breadcrumb, File Set, blank column, panel title, Terminal, Editor, Preview, Archive, REPL Scheme path objects, and **command names as command arguments** (`hash`, `cmp`, etc.)
 - [ ] Drag blank-area box selection and right-click context command menu (files/background)
 - [ ] Mouse side-button/back-forward support where available

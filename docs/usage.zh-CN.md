@@ -16,6 +16,7 @@ cargo run --release
 - **常用浏览命令**：`view` 切换紧凑/详细列表，`filter` 过滤，`hidden` 显示隐藏文件，`sort` 切换排序，`dirfirst` 目录优先，`F5` 刷新。
 - **选择文件**：`Ctrl+Click` 多选，`Shift+Arrow` 范围选择，`Ctrl+Space` 切换当前项选中；`Space` 快速预览，`F2` 内联重命名。
 - **布局**：`col` 新建列；列命令栏用 `dir` / `edit` / `repl` / `tasks` / `term` 创建面板；拖动面板右上角方块移动/交换，拖动分隔线调整大小。
+- **面板状态**：每个面板支持 `Normal` / `Collapsed` / `Maximized`。`collapse` 或中键点击右上角方块切换 **Collapsed**，只保留一行标题和命令栏（适合 Terminal、Tasks、REPL 等不常看的面板）；再次切换恢复原状态。`maximize`、`Ctrl+M` 或左键双击右上角方块切换 **Maximized**：面板在堆叠列中占满当前列，独立一列时占满整个工作区；只保留一个最大化面板。面板状态随布局持久化。
 
 ## 2. 命令选择器与 Scheme
 
@@ -84,6 +85,8 @@ cargo run --release
 | 快捷键 | 作用 |
 | --- | --- |
 | `Ctrl+E` | 切换命令栏 USE / EDIT 模式 |
+| `Ctrl+M` | 最大化/恢复当前面板 |
+| 双击 / 中键点击面板右上角方块 | 最大化/恢复 / 折叠展开为仅标题栏 |
 | `Ctrl+Space` | 命令栏或输入框补全；Directory 中切换多选 |
 | `Ctrl+Shift+P` / `Ctrl+P` | 快速命令选择器 / 快速文件定位器 |
 | `F1` / `F3` | 帮助 / 预览 |

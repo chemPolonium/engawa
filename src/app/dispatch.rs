@@ -861,6 +861,10 @@ impl EngawaApp {
                 };
                 self.request_close_panel(pid);
             }
+            "collapse" | "maximize" => {
+                let pid = self.panel_state_target(context)?;
+                self.toggle_panel_state_action(pid, name == "maximize")?;
+            }
             "col" => {
                 let id = self.workspace.add_column();
                 self.set_status(format!(

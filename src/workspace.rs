@@ -16,6 +16,7 @@ use crate::layout::{
     ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
     compute_layout,
 };
+pub use crate::layout::{MaximizeScope, PanelState};
 use crate::panels::{
     ComparePanel, DirectoryPanel, EditorPanel, FileSetPanel, HelpPanel, OperationPlanPanel,
     OutputPanel, PlacesPanel, PreviewMode, PreviewPanel, PropertiesPanel, ReplPanel, SearchPanel,
@@ -93,6 +94,12 @@ impl PanelContent {
 pub struct Panel {
     pub id: PanelId,
     pub weight: u16,
+    /// Current display state: Normal, Collapsed (title bar only), or Maximized.
+    pub state: PanelState,
+    /// State restored when leaving Collapsed or Maximized.
+    pub restore_state: PanelState,
+    /// Whether a Maximized panel fills its column or the whole workspace.
+    pub maximize_scope: MaximizeScope,
     pub command: LogicalBuffer,
     pub content: PanelContent,
 }
@@ -367,6 +374,9 @@ impl Workspace {
         Panel {
             id,
             weight: weight.max(4),
+            state: PanelState::Normal,
+            restore_state: PanelState::Normal,
+            maximize_scope: MaximizeScope::Column,
             command,
             content,
         }
@@ -375,8 +385,19 @@ impl Workspace {
     fn push_panel_into(&mut self, column: ColumnId, content: PanelContent, weight: u16) -> PanelId {
         let panel = self.make_panel(content, weight);
         let id = panel.id;
-        if let Some(col) = self.columns.iter_mut().find(|c| c.id == column) {
-            col.panels.push(panel);
+        if let Some(target_ci) = self.columns.iter().position(|c| c.id == column) {
+            // A newly added panel must be visible: lift any window overlay and
+            // any column overlay in the destination column before inserting.
+            for (ci, col) in self.columns.iter_mut().enumerate() {
+                for panel in &mut col.panels {
+                    if panel.state == PanelState::Maximized
+                        && (panel.maximize_scope == MaximizeScope::Window || ci == target_ci)
+                    {
+                        Self::restore_temporary_panel_state(panel);
+                    }
+                }
+            }
+            self.columns[target_ci].panels.push(panel);
             self.focus_panel = Some(id);
             self.focus_command = None;
             self.active_column = Some(column);
@@ -385,6 +406,16 @@ impl Workspace {
     }
 
     pub fn add_column(&mut self) -> ColumnId {
+        // New columns are visible immediately; drop any window-wide maximize.
+        for column in &mut self.columns {
+            for panel in &mut column.panels {
+                if panel.state == PanelState::Maximized
+                    && panel.maximize_scope == MaximizeScope::Window
+                {
+                    Self::restore_temporary_panel_state(panel);
+                }
+            }
+        }
         let id = self.make_column();
         // Rebalance horizontal space equally across all columns.
         for c in &mut self.columns {
@@ -425,6 +456,12 @@ impl Workspace {
                 .get(pos.min(self.columns.len() - 1))
                 .map(|c| c.id);
         }
+        if self
+            .focus_panel
+            .is_none_or(|id| !self.visible_panel_ids().contains(&id))
+        {
+            self.focus_panel = self.visible_panel_ids().first().copied();
+        }
         true
     }
 
@@ -452,6 +489,114 @@ impl Workspace {
             .iter_mut()
             .flat_map(|c| c.panels.iter_mut())
             .find(|p| p.id == id)
+    }
+
+    /// Restore a temporary Collapsed/Maximized state to whatever was active
+    /// before it. Returns the new state.
+    fn restore_temporary_panel_state(panel: &mut Panel) -> PanelState {
+        let mut target = panel.restore_state;
+        if target == panel.state {
+            target = PanelState::Normal;
+        }
+        panel.state = target;
+        panel.restore_state = PanelState::Normal;
+        if target != PanelState::Maximized {
+            panel.maximize_scope = MaximizeScope::Column;
+        }
+        target
+    }
+
+    /// Toggle Collapsed (title bar only) for a panel, preserving the previous
+    /// Normal/Maximized state for the next toggle.
+    pub fn toggle_panel_collapsed(&mut self, id: PanelId) -> Option<PanelState> {
+        let panel = self.panel_mut(id)?;
+        if panel.state == PanelState::Collapsed {
+            Some(Self::restore_temporary_panel_state(panel))
+        } else {
+            let previous = panel.state;
+            panel.restore_state = previous;
+            panel.state = PanelState::Collapsed;
+            Some(PanelState::Collapsed)
+        }
+    }
+
+    /// Toggle Maximized for a panel. A panel in a stacked column fills that
+    /// column; a panel alone in its column expands across the whole workspace.
+    /// Only one panel is maximized at a time.
+    pub fn toggle_panel_maximized(&mut self, id: PanelId) -> Option<PanelState> {
+        let (ci, pi) = self.panel_location(id)?;
+        if self.columns[ci].panels[pi].state == PanelState::Maximized {
+            let panel = &mut self.columns[ci].panels[pi];
+            return Some(Self::restore_temporary_panel_state(panel));
+        }
+        let scope = if self.columns[ci].panels.len() > 1 {
+            MaximizeScope::Column
+        } else {
+            MaximizeScope::Window
+        };
+        for column in &mut self.columns {
+            for panel in &mut column.panels {
+                if panel.id != id && panel.state == PanelState::Maximized {
+                    Self::restore_temporary_panel_state(panel);
+                }
+            }
+        }
+        let panel = &mut self.columns[ci].panels[pi];
+        let previous = panel.state;
+        panel.restore_state = previous;
+        panel.state = PanelState::Maximized;
+        panel.maximize_scope = scope;
+        Some(PanelState::Maximized)
+    }
+
+    /// Restore a panel to Normal regardless of its previous temporary state.
+    pub fn set_panel_normal(&mut self, id: PanelId) -> bool {
+        let Some(panel) = self.panel_mut(id) else {
+            return false;
+        };
+        let changed = panel.state != PanelState::Normal
+            || panel.restore_state != PanelState::Normal
+            || panel.maximize_scope != MaximizeScope::Column;
+        panel.state = PanelState::Normal;
+        panel.restore_state = PanelState::Normal;
+        panel.maximize_scope = MaximizeScope::Column;
+        changed
+    }
+
+    pub fn panel_state(&self, id: PanelId) -> Option<PanelState> {
+        self.panel(id).map(|panel| panel.state)
+    }
+
+    pub fn panel_maximize_scope(&self, id: PanelId) -> Option<MaximizeScope> {
+        self.panel(id).map(|panel| panel.maximize_scope)
+    }
+
+    /// Panels currently reachable in the layout, respecting Maximized overlays.
+    pub fn visible_panel_ids(&self) -> Vec<PanelId> {
+        if let Some(panel) = self
+            .columns
+            .iter()
+            .flat_map(|c| c.panels.iter())
+            .find(|panel| {
+                panel.state == PanelState::Maximized
+                    && panel.maximize_scope == MaximizeScope::Window
+            })
+        {
+            return vec![panel.id];
+        }
+        let mut ids = Vec::new();
+        for column in &self.columns {
+            if let Some(panel) = column
+                .panels
+                .iter()
+                .find(|panel| panel.state == PanelState::Maximized)
+            {
+                ids.push(panel.id);
+            } else {
+                ids.extend(column.panels.iter().map(|panel| panel.id));
+            }
+        }
+        ids
     }
 
     pub fn panel_location(&self, id: PanelId) -> Option<(usize, usize)> {
@@ -803,6 +948,12 @@ impl Workspace {
         {
             // Keep active column; empty columns are valid.
         }
+        if self
+            .focus_panel
+            .is_none_or(|id| !self.visible_panel_ids().contains(&id))
+        {
+            self.focus_panel = self.visible_panel_ids().first().copied();
+        }
         Some(removed)
     }
 
@@ -818,6 +969,20 @@ impl Workspace {
         let Some(target_ci) = self.column_index(target_column) else {
             return false;
         };
+        // Moving panels is a layout-topology change; lift Maximized overlays in
+        // the affected columns (and any window overlay) so the moved panel and
+        // its new neighbors remain reachable.
+        for (ci, col) in self.columns.iter_mut().enumerate() {
+            for panel in &mut col.panels {
+                if panel.state == PanelState::Maximized
+                    && (panel.maximize_scope == MaximizeScope::Window
+                        || ci == source_ci
+                        || ci == target_ci)
+                {
+                    Self::restore_temporary_panel_state(panel);
+                }
+            }
+        }
         let mut index = target_index.min(self.columns[target_ci].panels.len());
         if source_ci == target_ci {
             if source_pi < index {
@@ -1018,6 +1183,8 @@ impl Workspace {
                         weight: p.weight,
                         title_text_width: text_width(&p.title()),
                         command_width: text_width(p.command.text()),
+                        state: p.state,
+                        maximize_scope: p.maximize_scope,
                     })
                     .collect(),
             })
@@ -1248,13 +1415,16 @@ impl Workspace {
                     _ => (String::new(), String::new(), String::new()),
                 };
                 lines.push(format!(
-                    "panel\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "panel\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     panel.content.kind_name(),
                     panel.weight,
                     hex_encode(panel.command.text()),
                     hex_encode(&first),
                     hex_encode(&second),
-                    hex_encode(&third)
+                    hex_encode(&third),
+                    panel.state.code(),
+                    panel.restore_state.code(),
+                    panel.maximize_scope.code()
                 ));
             }
         }
@@ -1511,9 +1681,30 @@ impl Workspace {
                     command.set_show_scrollbar(false);
                     command.set_wrap(true);
                     command.set_text(command_text);
+                    let state = fields
+                        .get(7)
+                        .and_then(|code| PanelState::from_code(code))
+                        .unwrap_or(PanelState::Normal);
+                    let mut restore_state = fields
+                        .get(8)
+                        .and_then(|code| PanelState::from_code(code))
+                        .unwrap_or(PanelState::Normal);
+                    if restore_state == state && restore_state != PanelState::Normal {
+                        restore_state = PanelState::Normal;
+                    }
+                    if state == PanelState::Normal {
+                        restore_state = PanelState::Normal;
+                    }
+                    let maximize_scope = fields
+                        .get(9)
+                        .and_then(|code| MaximizeScope::from_code(code))
+                        .unwrap_or(MaximizeScope::Column);
                     column.panels.push(Panel {
                         id: PanelId(next_panel_id),
                         weight,
+                        state,
+                        restore_state,
+                        maximize_scope,
                         command,
                         content,
                     });
@@ -1546,11 +1737,10 @@ impl Workspace {
         self.recent_dirs = restored_recent;
         self.active_column = self.columns.first().map(|c| c.id);
         self.focus_panel = self
-            .columns
-            .iter()
-            .flat_map(|c| c.panels.iter())
-            .map(|p| p.id)
-            .next();
+            .visible_panel_ids()
+            .first()
+            .copied()
+            .or_else(|| self.panel_ids().first().copied());
         self.focus_command = None;
         true
     }
@@ -2181,6 +2371,118 @@ mod tests {
             Workspace::command_target_from_hit(hit),
             CommandTarget::Panel(dir_panel)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn panel_states_toggle_collapse_maximize_and_persist() {
+        let dir = temp_dir("panel-states");
+        let mut workspace = Workspace::new(&dir);
+        let left = workspace.columns[0].id;
+        let dir_panel = workspace.columns[0].panels[0].id;
+        let second = workspace.add_repl_panel(Some(left));
+        assert_eq!(workspace.panel_state(dir_panel), Some(PanelState::Normal));
+
+        // Collapsed keeps only one title row; content disappears.
+        assert_eq!(
+            workspace.toggle_panel_collapsed(dir_panel),
+            Some(PanelState::Collapsed)
+        );
+        let layout = workspace.layout(120, 36, 0);
+        let collapsed = layout.panel(dir_panel).expect("collapsed geometry");
+        assert_eq!(collapsed.rect.h, 1);
+        assert_eq!(collapsed.header.h, 1);
+        assert_eq!(collapsed.content.h, 0);
+        assert_eq!(
+            workspace.toggle_panel_collapsed(dir_panel),
+            Some(PanelState::Normal)
+        );
+        assert_eq!(workspace.panel_state(dir_panel), Some(PanelState::Normal));
+
+        // A stacked panel maximizes within its column and hides siblings.
+        assert_eq!(
+            workspace.toggle_panel_maximized(dir_panel),
+            Some(PanelState::Maximized)
+        );
+        assert_eq!(
+            workspace.panel_maximize_scope(dir_panel),
+            Some(MaximizeScope::Column)
+        );
+        let layout = workspace.layout(120, 36, 0);
+        assert_eq!(layout.columns.len(), 2);
+        assert_eq!(layout.columns[0].panels.len(), 1);
+        let maxed = layout.columns[0].panels[0];
+        assert_eq!(maxed.id, dir_panel);
+        assert_eq!(maxed.rect, layout.columns[0].body);
+        assert!(layout.panel(second).is_none());
+
+        // Maximizing another panel restores the previous maximized one.
+        assert_eq!(
+            workspace.toggle_panel_maximized(second),
+            Some(PanelState::Maximized)
+        );
+        assert_eq!(workspace.panel_state(dir_panel), Some(PanelState::Normal));
+        assert_eq!(workspace.panel_state(second), Some(PanelState::Maximized));
+
+        // Collapsing a maximized panel keeps Maximized as its restore state.
+        assert_eq!(
+            workspace.toggle_panel_collapsed(second),
+            Some(PanelState::Collapsed)
+        );
+        assert_eq!(
+            workspace.toggle_panel_collapsed(second),
+            Some(PanelState::Maximized)
+        );
+        assert_eq!(workspace.panel_state(second), Some(PanelState::Maximized));
+        assert_eq!(
+            workspace.toggle_panel_maximized(second),
+            Some(PanelState::Normal)
+        );
+
+        // A panel alone in its column maximizes over the whole workspace.
+        let right = workspace.columns[1].id;
+        let right_panel = workspace.add_repl_panel(Some(right));
+        assert_eq!(
+            workspace.toggle_panel_maximized(right_panel),
+            Some(PanelState::Maximized)
+        );
+        assert_eq!(
+            workspace.panel_maximize_scope(right_panel),
+            Some(MaximizeScope::Window)
+        );
+        assert_eq!(workspace.visible_panel_ids(), vec![right_panel]);
+        let layout = workspace.layout(120, 36, 0);
+        assert_eq!(layout.columns.len(), 1);
+        assert!(layout.dividers.is_empty());
+        assert_eq!(layout.columns[0].panels.len(), 1);
+        assert_eq!(layout.columns[0].panels[0].id, right_panel);
+        assert_eq!(layout.columns[0].panels[0].rect, layout.workspace);
+
+        // Adding a panel lifts the window overlay so the new panel is visible.
+        let third = workspace.add_repl_panel(Some(left));
+        assert_eq!(workspace.panel_state(right_panel), Some(PanelState::Normal));
+        assert_eq!(workspace.focus_panel, Some(third));
+        assert!(workspace.visible_panel_ids().contains(&third));
+
+        // Persist Collapsed and Maximized(Window) panel states.
+        workspace.set_panel_normal(third);
+        workspace.set_panel_normal(right_panel);
+        workspace.toggle_panel_collapsed(dir_panel);
+        workspace.toggle_panel_maximized(right_panel);
+        let serialized = workspace.serialize_persistence();
+        let mut restored = Workspace::new(&dir);
+        assert!(restored.restore_persistence(&serialized));
+        assert_eq!(restored.panel_state(dir_panel), Some(PanelState::Collapsed));
+        let restored_right = restored.columns[1].panels[0].id;
+        assert_eq!(
+            restored.panel_state(restored_right),
+            Some(PanelState::Maximized)
+        );
+        assert_eq!(
+            restored.panel_maximize_scope(restored_right),
+            Some(MaximizeScope::Window)
+        );
+        assert_eq!(restored.focus_panel, Some(restored_right));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
