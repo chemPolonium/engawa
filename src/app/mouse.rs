@@ -121,6 +121,11 @@ impl EngawaApp {
                         self.scroll_drag = None;
                         self.drag_feedback = None;
                         ctx.reset_cursor();
+                        let layout = self.layout(ctx);
+                        let hover = self
+                            .scrollbar_target_at(&layout, m.x, m.fy())
+                            .map(|(panel, target, _)| (panel, target));
+                        self.set_hovered_scrollbar(hover);
                     }
                     return;
                 }
@@ -255,6 +260,7 @@ impl EngawaApp {
                         row = buffer.view_row();
                     }
                     self.scroll_drag = Some(state);
+                    self.set_hovered_scrollbar(Some((pid, target)));
                     self.drag_feedback = Some(DragFeedback {
                         message: format!(
                             "SCROLLBAR DRAG — view row {row} · release to finish · Esc cancels"
@@ -689,6 +695,7 @@ impl EngawaApp {
         }
         self.hovered_panel = None;
         self.hovered_grip = None;
+        self.set_hovered_scrollbar(None);
         self.hover_hint = None;
     }
 
@@ -700,6 +707,15 @@ impl EngawaApp {
     ) {
         self.hovered_panel = layout.panel_at(m.x, m.y).map(|geom| geom.id);
         self.hovered_grip = None;
+        for column in &mut self.workspace.columns {
+            for panel in &mut column.panels {
+                if let PanelContent::Terminal(terminal) = &mut panel.content {
+                    terminal.clear_scrollbar_hover();
+                }
+            }
+        }
+        let scrollbar_hit = self.scrollbar_target_at(layout, m.x, m.fy());
+        self.set_hovered_scrollbar(scrollbar_hit.map(|(panel, target, _)| (panel, target)));
         self.hover_hint = None;
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
@@ -755,7 +771,8 @@ impl EngawaApp {
                 return;
             }
         }
-        if self.scrollbar_target_at(layout, m.x, m.fy()).is_some() {
+        if scrollbar_hit.is_some() {
+            self.hover_hint = Some("Scrollbar — drag to scroll · click track to jump".into());
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
@@ -883,12 +900,13 @@ impl EngawaApp {
         Some((geom.id, target, grab))
     }
 
-    pub(super) fn scroll_buffer_mut(
+    fn scroll_buffer_mut_for(
         &mut self,
-        drag: &ScrollDragState,
+        panel_id: PanelId,
+        target: ScrollTarget,
     ) -> Option<&mut LogicalBuffer> {
-        let panel = self.workspace.panel_mut(drag.panel)?;
-        match (&mut panel.content, drag.target) {
+        let panel = self.workspace.panel_mut(panel_id)?;
+        match (&mut panel.content, target) {
             (PanelContent::Directory(dir), ScrollTarget::Directory) => Some(&mut dir.buffer),
             (PanelContent::Directory(dir), ScrollTarget::DirectoryEdit) => {
                 dir.edit.as_mut().map(|edit| &mut edit.buffer)
@@ -910,6 +928,33 @@ impl EngawaApp {
             }
             (PanelContent::Places(places), ScrollTarget::Places) => Some(&mut places.buffer),
             _ => None,
+        }
+    }
+
+    pub(super) fn scroll_buffer_mut(
+        &mut self,
+        drag: &ScrollDragState,
+    ) -> Option<&mut LogicalBuffer> {
+        self.scroll_buffer_mut_for(drag.panel, drag.target)
+    }
+
+    pub(super) fn set_hovered_scrollbar(&mut self, target: Option<(PanelId, ScrollTarget)>) {
+        if self.hovered_scrollbar == target {
+            return;
+        }
+        if let Some((panel, target)) = self.hovered_scrollbar.take() {
+            let dragging_same = self
+                .scroll_drag
+                .is_some_and(|drag| drag.panel == panel && drag.target == target);
+            if !dragging_same && let Some(buffer) = self.scroll_buffer_mut_for(panel, target) {
+                buffer.clear_scrollbar_hover();
+            }
+        }
+        self.hovered_scrollbar = target;
+        if let Some((panel, target)) = target
+            && let Some(buffer) = self.scroll_buffer_mut_for(panel, target)
+        {
+            buffer.set_scrollbar_hover(true);
         }
     }
 

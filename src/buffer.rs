@@ -105,6 +105,7 @@ pub struct LogicalBuffer {
     composition: String,
     view_row: usize,
     view_col: usize,
+    scrollbar_state: ScrollState,
     scroll_to_cursor: bool,
     reveal_pending: bool,
     last_content: Rect,
@@ -139,6 +140,7 @@ impl LogicalBuffer {
             composition: String::new(),
             view_row: 0,
             view_col: 0,
+            scrollbar_state: ScrollState::new(),
             scroll_to_cursor: false,
             reveal_pending: false,
             last_content: Rect::default(),
@@ -173,6 +175,7 @@ impl LogicalBuffer {
             composition: String::new(),
             view_row: 0,
             view_col: 0,
+            scrollbar_state: ScrollState::new(),
             scroll_to_cursor: true,
             reveal_pending: false,
             last_content: Rect::default(),
@@ -210,6 +213,9 @@ impl LogicalBuffer {
 
     pub fn set_show_scrollbar(&mut self, show: bool) {
         self.show_scrollbar = show;
+        if !show {
+            self.scrollbar_state.clear_scrollbar_hover();
+        }
     }
 
     pub fn set_follow_tail(&mut self, follow: bool) {
@@ -606,6 +612,31 @@ impl LogicalBuffer {
             1,
             self.last_rect.h,
         ))
+    }
+
+    fn sync_scrollbar_state(&mut self, total_lines: usize, viewport: u16) {
+        self.scrollbar_state.set_len(total_lines);
+        self.scrollbar_state.set_viewport(viewport);
+        self.scrollbar_state.scroll_to(self.view_row);
+    }
+
+    /// Toggle the transient scrollbar hover/drag highlight. Rendering feeds
+    /// this into Canvat's `ScrollState::set_scrollbar_hover`, which selects the
+    /// theme's highlighted scrollbar style (accent thumb/border).
+    pub fn set_scrollbar_hover(&mut self, hovered: bool) {
+        if hovered && self.scrollbar_lane().is_some() {
+            self.scrollbar_state.set_scrollbar_hover(true);
+        } else {
+            self.scrollbar_state.clear_scrollbar_hover();
+        }
+    }
+
+    pub fn clear_scrollbar_hover(&mut self) {
+        self.scrollbar_state.clear_scrollbar_hover();
+    }
+
+    pub fn scrollbar_hovered(&self) -> bool {
+        self.scrollbar_state.is_scrollbar_hovered()
     }
 
     pub fn scrollbar_hit(&self, x: u16, y: u16) -> bool {
@@ -1262,12 +1293,10 @@ impl LogicalBuffer {
         }
 
         if has_scrollbar {
-            let mut scroll = ScrollState::with_len(total_lines);
-            scroll.set_viewport(content.h);
-            scroll.scroll_to(self.view_row);
+            self.sync_scrollbar_state(total_lines, content.h);
             let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
             let style = palette.scrollbar_style();
-            scroll.draw_scrollbar(view, lane, &style);
+            self.scrollbar_state.draw_scrollbar(view, lane, &style);
         }
 
         BufferMetrics {
@@ -1507,12 +1536,10 @@ impl LogicalBuffer {
 
         // Vertical scrollbar on the right.
         if has_scrollbar {
-            let mut scroll = ScrollState::with_len(total_lines);
-            scroll.set_viewport(content.h);
-            scroll.scroll_to(self.view_row);
+            self.sync_scrollbar_state(total_lines, content.h);
             let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
             let style = palette.scrollbar_style();
-            scroll.draw_scrollbar(view, lane, &style);
+            self.scrollbar_state.draw_scrollbar(view, lane, &style);
         }
 
         BufferMetrics {
@@ -1697,6 +1724,59 @@ mod tests {
         let bottom_grab = buf.scrollbar_grab_offset_frac(x, 7.99).unwrap();
         buf.scrollbar_drag_to_frac(7.99, bottom_grab);
         assert!(buf.view_row() >= 390, "fractional bottom reaches end");
+    }
+
+    #[test]
+    fn scrollbar_hover_highlight_survives_render_and_clears_without_overflow() {
+        let mut buf = LogicalBuffer::readonly();
+        let text = (0..120)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        buf.set_text(&text);
+        let theme = Theme::orange();
+        let mut screen = Buffer::new(40, 10);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 8),
+            &theme.palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        assert!(!buf.scrollbar_hovered());
+        buf.set_scrollbar_hover(true);
+        assert!(buf.scrollbar_hovered());
+        // Re-rendering syncs length/viewport/offset without dropping hover.
+        let mut screen = Buffer::new(40, 10);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 8),
+            &theme.palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        assert!(buf.scrollbar_hovered());
+        buf.set_scrollbar_hover(false);
+        assert!(!buf.scrollbar_hovered());
+
+        // A short buffer has no active lane and ignores hover requests.
+        buf.set_text("short");
+        let mut screen = Buffer::new(40, 10);
+        let mut view = screen.view();
+        buf.render(
+            &mut view,
+            Rect::new(0, 0, 40, 8),
+            &theme.palette,
+            Color::hex(0xFFFFFF),
+            false,
+            0,
+        );
+        buf.set_scrollbar_hover(true);
+        assert!(!buf.scrollbar_hovered());
     }
 
     #[test]

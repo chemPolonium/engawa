@@ -97,6 +97,7 @@ cargo run --release
 | `Ctrl+S` / `Ctrl+W` / `Ctrl+Q` | 保存编辑器 / 关闭面板 / 退出 |
 | `Alt+Left` / `Alt+Right` | Directory 后退 / 前进 |
 | `Tab` / `Shift+Tab` | 切换面板焦点 |
+| 滚动条悬停 / 拖动 | 高亮滚动条；点击轨道跳转，拖动滑块滚动，`Esc` 取消拖动 |
 
 ---
 

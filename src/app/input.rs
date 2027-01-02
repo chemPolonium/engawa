@@ -56,6 +56,7 @@ impl EngawaApp {
             if let Some(buffer) = self.scroll_buffer_mut(&drag) {
                 buffer.set_view_row(drag.start_row);
             }
+            self.set_hovered_scrollbar(None);
             message = Some("Scrollbar drag cancelled");
         }
         if self.file_drag.take().is_some() || self.pending_file_drag.take().is_some() {

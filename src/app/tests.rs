@@ -4517,6 +4517,67 @@ fn scrollbar_drag_uses_fractional_pointer_position() {
 }
 
 #[test]
+fn scrollbar_hover_and_drag_use_canvat_highlight_state() {
+    let mut app = EngawaApp::new();
+    let right = app.workspace.columns[1].id;
+    let output_text = (0..120)
+        .map(|index| format!("line {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let pid = app
+        .workspace
+        .add_output_panel(Some(right), "Long output".into(), output_text);
+    let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+    let mut screen = Buffer::new(120, 30);
+    let mut view = screen.view();
+    app.draw(&mut view);
+    let layout = app.workspace.layout(120, 30, 0);
+    let geom = layout.panel(pid).unwrap();
+    let sx = geom.content.right().saturating_sub(1);
+    let sy = geom.content.y.saturating_add(2);
+    let hovered = |app: &EngawaApp| match &app.workspace.panel(pid).unwrap().content {
+        PanelContent::Output(output) => output.buffer.scrollbar_hovered(),
+        _ => panic!("expected output panel"),
+    };
+
+    app.handle_mouse(&mut ctx, test_mouse(sx, sy, MouseKind::Move));
+    assert!(hovered(&app));
+    assert_eq!(ctx.cursor, PointerShape::ResizeVertical);
+    assert!(
+        app.hover_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("Scrollbar")),
+        "{:?}",
+        app.hover_hint
+    );
+
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(geom.content.x + 1, sy, MouseKind::Move),
+    );
+    assert!(!hovered(&app));
+
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(sx, sy, MouseKind::Down(MouseButton::Left)),
+    );
+    assert!(app.scroll_drag.is_some());
+    assert!(hovered(&app));
+    // Leaving the lane while dragging keeps the highlight until release.
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(geom.content.x + 1, sy, MouseKind::Drag(MouseButton::Left)),
+    );
+    assert!(hovered(&app));
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(geom.content.x + 1, sy, MouseKind::Up(MouseButton::Left)),
+    );
+    assert!(app.scroll_drag.is_none());
+    assert!(!hovered(&app));
+}
+
+#[test]
 fn scrollbar_drag_waits_for_both_buttons_before_release() {
     let mut app = EngawaApp::new();
     let right = app.workspace.columns[1].id;

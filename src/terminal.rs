@@ -279,6 +279,7 @@ pub struct TerminalEmulator {
     selection: Option<TermSelection>,
     selecting: bool,
     scrollbar_drag: Option<ScrollbarDragState>,
+    scrollbar_hovered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +402,7 @@ impl TerminalEmulator {
             selection: None,
             selecting: false,
             scrollbar_drag: None,
+            scrollbar_hovered: false,
         }
     }
 
@@ -555,6 +557,7 @@ impl TerminalEmulator {
         self.selection = None;
         self.selecting = false;
         self.scrollbar_drag = None;
+        self.scrollbar_hovered = false;
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -673,12 +676,18 @@ impl TerminalEmulator {
 
     fn clear_scrollbar_drag(&mut self) {
         self.scrollbar_drag = None;
+        self.scrollbar_hovered = false;
+    }
+
+    fn clear_scrollbar_hover(&mut self) {
+        self.scrollbar_hovered = false;
     }
 
     pub fn cancel_pointer_drag(&mut self) -> bool {
         if let Some(drag) = self.scrollbar_drag.take() {
             self.view_offset = drag.start_offset;
             self.selecting = false;
+            self.scrollbar_hovered = false;
             return true;
         }
         if self.selecting {
@@ -4176,6 +4185,12 @@ impl TerminalPanel {
             .unwrap_or(false)
     }
 
+    pub fn clear_scrollbar_hover(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.clear_scrollbar_hover();
+        }
+    }
+
     pub fn handle_mouse(
         &self,
         m: MouseEvent,
@@ -4196,11 +4211,14 @@ impl TerminalPanel {
             let Ok(mut state) = self.state.lock() else {
                 return false;
             };
+            let has_scrollback = !state.using_alt && !state.scrollback.is_empty();
+            let in_scrollbar = has_scrollback && is_scrollbar_col && content.contains(m.x, m.y);
             if state.scrollbar_drag.is_some() {
                 match m.kind {
                     MouseKind::Drag(MouseButton::Left)
                     | MouseKind::Drag(MouseButton::Right)
                     | MouseKind::Move => {
+                        state.scrollbar_hovered = true;
                         state.update_scrollbar_drag(local_y, content.h as usize);
                         return true;
                     }
@@ -4210,13 +4228,14 @@ impl TerminalPanel {
                     MouseKind::Up(_) => {
                         if !left_down && !right_down {
                             state.scrollbar_drag = None;
+                            state.scrollbar_hovered = in_scrollbar;
                         }
                         return true;
                     }
                     _ => {}
                 }
             }
-            let has_scrollback = !state.using_alt && !state.scrollback.is_empty();
+            state.scrollbar_hovered = in_scrollbar;
             if has_scrollback
                 && is_scrollbar_col
                 && left_down != right_down
@@ -4230,6 +4249,7 @@ impl TerminalPanel {
                 } else {
                     DragMode::Right
                 };
+                state.scrollbar_hovered = true;
                 state.begin_scrollbar_drag(mode, local_y, content.h as usize);
                 return true;
             }
@@ -4455,6 +4475,7 @@ impl TerminalPanel {
             let mut scroll = ScrollState::with_len(scrollback_len + emu_rows);
             scroll.set_viewport(rect.h);
             scroll.scroll_to(start_virtual);
+            scroll.set_scrollbar_hover(state.scrollbar_hovered || state.scrollbar_drag.is_some());
             let lane = Rect::new(rect.right().saturating_sub(1), rect.y, 1, rect.h);
             let style = palette.scrollbar_style();
             scroll.draw_scrollbar(view, lane, &style);
