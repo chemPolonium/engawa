@@ -1001,8 +1001,12 @@ impl EngawaApp {
             // original resize-stack grip behavior.
             if source_index > 0 {
                 let delta = i32::from(py) - i32::from(start_y);
-                self.workspace
-                    .resize_panel_boundary(source_column, source_index, delta);
+                self.workspace.resize_panel_boundary(
+                    source_column,
+                    source_index,
+                    delta,
+                    col_geom.body.h,
+                );
                 let column_number = self
                     .workspace
                     .column_index(source_column)

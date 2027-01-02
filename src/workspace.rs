@@ -13,8 +13,8 @@ use crate::buffer::LogicalBuffer;
 use crate::commands::InvocationContext;
 use crate::file_view::FileView;
 use crate::layout::{
-    ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, PanelId, WorkspaceLayout,
-    compute_layout,
+    ColumnId, CommandBarHit, LayoutColumn, LayoutPanel, MIN_COLUMN_WIDTH, MIN_PANEL_HEIGHT,
+    PanelId, WorkspaceLayout, compute_layout, split_weighted,
 };
 pub use crate::layout::{MaximizeScope, PanelState};
 use crate::panels::{
@@ -1019,24 +1019,123 @@ impl Workspace {
     }
 
     /// Resize the boundary between panel `boundary - 1` and `boundary` in a
-    /// column by `delta` character rows. Positive delta grows the upper panel.
-    pub fn resize_panel_boundary(&mut self, column: ColumnId, boundary: usize, delta: i32) -> bool {
+    /// column by `delta_cells` character rows. Positive delta grows the upper
+    /// panel. `available_height` is the column body height (the region split
+    /// between panels), so weight changes are converted to screen cells rather
+    /// than applying the drag delta 1:1 to arbitrary layout weights.
+    pub fn resize_panel_boundary(
+        &mut self,
+        column: ColumnId,
+        boundary: usize,
+        delta_cells: i32,
+        available_height: u16,
+    ) -> bool {
         let Some(col) = self.column_mut(column) else {
             return false;
         };
         if boundary == 0 || boundary >= col.panels.len() {
             return false;
         }
-        let upper = i32::from(col.panels[boundary - 1].weight);
-        let lower = i32::from(col.panels[boundary].weight);
-        let new_upper = (upper + delta).max(1);
-        let new_lower = (lower - delta).max(1);
-        if new_upper == upper && new_lower == lower {
+        if col.panels[boundary - 1].state == PanelState::Collapsed
+            || col.panels[boundary].state == PanelState::Collapsed
+        {
             return false;
         }
-        col.panels[boundary - 1].weight = new_upper as u16;
-        col.panels[boundary].weight = new_lower as u16;
-        true
+        let normal_indices: Vec<usize> = col
+            .panels
+            .iter()
+            .enumerate()
+            .filter(|(_, panel)| panel.state != PanelState::Collapsed)
+            .map(|(index, _)| index)
+            .collect();
+        if normal_indices.len() < 2 {
+            return false;
+        }
+        let Some(upper_pos) = normal_indices
+            .iter()
+            .position(|index| *index == boundary - 1)
+        else {
+            return false;
+        };
+        let Some(lower_pos) = normal_indices.iter().position(|index| *index == boundary) else {
+            return false;
+        };
+        let collapsed_count = col.panels.len() - normal_indices.len();
+        let remaining_height = available_height.saturating_sub(collapsed_count as u16);
+        let current_weights: Vec<u32> = normal_indices
+            .iter()
+            .map(|index| u32::from(col.panels[*index].weight.max(1)))
+            .collect();
+        // Reconstruct the exact row heights the layout engine currently gives
+        // these panels; this accounts for collapsed rows, minimum heights, and
+        // largest-remainder rounding.
+        let heights = split_weighted(&current_weights, remaining_height, MIN_PANEL_HEIGHT);
+        let Some(&upper_height) = heights.get(upper_pos) else {
+            return false;
+        };
+        let Some(&lower_height) = heights.get(lower_pos) else {
+            return false;
+        };
+        let pair_height = u32::from(upper_height) + u32::from(lower_height);
+        let min_height =
+            if remaining_height >= MIN_PANEL_HEIGHT.saturating_mul(normal_indices.len() as u16) {
+                u32::from(MIN_PANEL_HEIGHT)
+            } else if remaining_height >= normal_indices.len() as u16 {
+                1
+            } else {
+                0
+            };
+        if pair_height < min_height.saturating_mul(2) {
+            return false;
+        }
+        let target_upper = (i32::from(upper_height) + delta_cells)
+            .clamp(min_height as i32, (pair_height - min_height) as i32)
+            as u32;
+        if target_upper == u32::from(upper_height) {
+            return false;
+        }
+        let target_lower = pair_height - target_upper;
+        let mut desired = heights.clone();
+        desired[upper_pos] = target_upper as u16;
+        desired[lower_pos] = target_lower as u16;
+
+        // Convert desired row heights back into fine-grained integer weights:
+        // split_weighted distributes the surplus above MIN_PANEL_HEIGHT
+        // proportionally to weights.
+        let base =
+            if remaining_height >= MIN_PANEL_HEIGHT.saturating_mul(normal_indices.len() as u16) {
+                u32::from(MIN_PANEL_HEIGHT)
+            } else {
+                0
+            };
+        let surpluses: Vec<u32> = desired
+            .iter()
+            .map(|height| u32::from(*height).saturating_sub(base))
+            .collect();
+        let max_surplus = surpluses.iter().copied().max().unwrap_or(0);
+        if max_surplus == 0 {
+            return false;
+        }
+        let scale = (65_000 / max_surplus).max(1);
+        let new_weights: Vec<u16> = surpluses
+            .iter()
+            .map(|surplus| {
+                if *surplus == 0 {
+                    1
+                } else {
+                    surplus.saturating_mul(scale).min(65_535) as u16
+                }
+            })
+            .collect();
+        let mut changed = false;
+        for (position, panel_index) in normal_indices.iter().copied().enumerate() {
+            let weight = new_weights.get(position).copied().unwrap_or(1);
+            if col.panels[panel_index].weight != weight {
+                col.panels[panel_index].weight = weight;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn swap_panels_in_column(&mut self, column: ColumnId, a: usize, b: usize) -> bool {
@@ -2166,10 +2265,15 @@ mod tests {
         assert!(after.columns[0].rect.w > 0 && after.columns[1].rect.w > 0);
         let ws_weights = workspace.column_panel_weights(left);
         assert_eq!(ws_weights.len(), 2);
-        assert!(workspace.resize_panel_boundary(left, 1, 4));
-        let new_weights = workspace.column_panel_weights(left);
-        assert_eq!(new_weights[0], ws_weights[0] + 4);
-        assert_eq!(new_weights[1], ws_weights[1] - 4);
+        let before_panel_layout = workspace.layout(120, 36, 0);
+        let boundary_before = before_panel_layout.columns[0].panels[1].rect.y;
+        let body_h = before_panel_layout.columns[0].body.h;
+        assert!(workspace.resize_panel_boundary(left, 1, 4, body_h));
+        let after_panel_layout = workspace.layout(120, 36, 0);
+        assert_eq!(
+            i32::from(after_panel_layout.columns[0].panels[1].rect.y) - i32::from(boundary_before),
+            4
+        );
         let first = workspace.columns[0].panels[0].id;
         assert_eq!(workspace.panel_location(first), Some((0, 0)));
         assert_eq!(workspace.panel_location(second), Some((0, 1)));

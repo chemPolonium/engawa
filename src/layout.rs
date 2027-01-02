@@ -246,7 +246,7 @@ pub enum CommandBarHit {
 /// Split `total` cells proportionally to `weights` (largest remainder),
 /// optionally reserving `min_each` cells for every non-empty entry when the
 /// space allows it.
-fn split_weighted(weights: &[u32], total: u16, min_each: u16) -> Vec<u16> {
+pub(crate) fn split_weighted(weights: &[u32], total: u16, min_each: u16) -> Vec<u16> {
     let n = weights.len();
     if n == 0 {
         return Vec::new();

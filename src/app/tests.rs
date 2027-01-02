@@ -260,25 +260,37 @@ fn panel_drag_preview_resizes_stack_within_same_slot() {
     let mut app = EngawaApp::new();
     let left = app.workspace.columns[0].id;
     let second = app.workspace.add_repl_panel(Some(left));
-    let before = app.workspace.column_panel_weights(left);
-    assert_eq!(before.len(), 2);
-    let layout = app.workspace.layout(120, 34, 0);
+    // Equalized weights are tiny (1:1); the drag delta must still map to the
+    // same number of screen rows instead of racing ahead of the mouse.
+    app.workspace.equalize_panels(left);
     let snapshot = app.workspace.snapshot_layout();
-    let geom = layout.panel(second).unwrap();
-    let start_y = geom.grip.y;
-    assert!(before[1] > 5);
-    app.preview_panel_drag(
-        second,
-        left,
-        1,
-        (geom.grip.x, start_y),
-        &snapshot,
-        &layout,
-        (geom.grip.x, start_y + 4),
-    );
-    let after = app.workspace.column_panel_weights(left);
-    assert_eq!(after[0], before[0] + 4);
-    assert_eq!(after[1], before[1] - 4);
+    for delta in [1i32, 4, 7, -3] {
+        app.workspace.restore_layout(&snapshot);
+        let layout = app.workspace.layout(120, 34, 0);
+        let geom = layout.panel(second).unwrap();
+        let start_y = geom.grip.y;
+        app.preview_panel_drag(
+            second,
+            left,
+            1,
+            (geom.grip.x, start_y),
+            &snapshot,
+            &layout,
+            (geom.grip.x, (start_y as i32 + delta) as u16),
+        );
+        let after_y = app
+            .workspace
+            .layout(120, 34, 0)
+            .panel(second)
+            .unwrap()
+            .rect
+            .y;
+        assert_eq!(
+            i32::from(after_y) - i32::from(start_y),
+            delta,
+            "boundary must track the pointer exactly (delta {delta})"
+        );
+    }
     assert_eq!(app.workspace.panel_location(second), Some((0, 1)));
 }
 
