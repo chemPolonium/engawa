@@ -6,5 +6,5 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/chemPolonium/engawa"
 
 [dependencies]
-canvat = { git = "https://github.com/chemPolonium/canvat.git", rev = "d34c23c4f408c2ea4f7c68332f9c9635efacd852" }
+canvat = { git = "https://github.com/chemPolonium/canvat.git", rev = "86e9e43134e24accc4410d271dbd40f8552f0da5" }
 steel-core = "0.8.3"
