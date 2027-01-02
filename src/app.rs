@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use canvat::{
     App, Color, Context, Event, Key, KeyEvent, Line, MouseButton, MouseEvent, MouseKind,
-    PointerShape, Rect, RepaintHandle, Style, Theme, ThemePalette, View, text_width,
+    PointerShape, Rect, RepaintHandle, ResizeGripState, Style, Theme, ThemePalette, View,
+    render_resize_grip, text_width,
 };
 
 use crate::buffer::{BufferHotspot, BufferSpan, HotspotAction, LogicalBuffer, TaskHotspot};
@@ -481,9 +482,16 @@ struct DragFeedback {
     tone: DragTone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GripHover {
+    Panel(PanelId),
+    Column(ColumnId),
+}
+
 enum DragState {
     ColumnResize {
         index: usize,
+        source_column: ColumnId,
         direction: i32,
         start_x: u16,
         start_weights: Vec<f32>,
@@ -526,6 +534,7 @@ pub struct EngawaApp {
     drag: Option<DragState>,
     drag_feedback: Option<DragFeedback>,
     hovered_panel: Option<PanelId>,
+    hovered_grip: Option<GripHover>,
     hover_hint: Option<String>,
     mouse_buttons: u8,
     ticks: u64,
@@ -674,6 +683,7 @@ impl EngawaApp {
             drag: None,
             drag_feedback: None,
             hovered_panel: None,
+            hovered_grip: None,
             hover_hint: None,
             mouse_buttons: 0,
             ticks: 0,

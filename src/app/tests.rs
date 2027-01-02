@@ -4900,6 +4900,64 @@ fn file_drag_chord_links_only_after_both_buttons_release() {
 }
 
 #[test]
+fn grips_use_canvat_default_three_cell_strip_and_state_colors() {
+    let mut app = EngawaApp::new();
+    let pid = app.workspace.columns[0].panels[0].id;
+    let mut ctx = crate::headless::HeadlessContext::new(120, 30);
+    let layout = app.workspace.layout(120, 30, 0);
+    let col_grip = layout.columns[0].grip;
+    let panel_grip = layout.panel(pid).unwrap().grip;
+    let mut screen = Buffer::new(120, 30);
+    let mut view = screen.view();
+    app.draw(&mut view);
+    for grip in [col_grip, panel_grip] {
+        assert_eq!(grip.w, 3);
+        assert_eq!(screen.cell(grip.x, grip.y).ch, ' ');
+        assert_eq!(screen.cell(grip.x + 1, grip.y).ch, '■');
+        assert_eq!(screen.cell(grip.x + 2, grip.y).ch, ' ');
+        let backing = screen.cell(grip.x, grip.y).style.bg;
+        assert_eq!(screen.cell(grip.x + 1, grip.y).style.bg, backing);
+        assert_eq!(screen.cell(grip.x + 2, grip.y).style.bg, backing);
+        let center = screen.cell(grip.x + 1, grip.y);
+        assert_eq!(center.style.fg, ResizeGripState::Normal.fg_on(backing));
+        assert!(!center.style.mods.contains(canvat::Mods::BOLD));
+    }
+
+    // Hovering either spacer or the center cell switches the default grip to
+    // its Hovered state (different center foreground + bold).
+    app.handle_mouse(
+        &mut ctx,
+        test_mouse(col_grip.x + 1, col_grip.y, MouseKind::Move),
+    );
+    let mut screen = Buffer::new(120, 30);
+    let mut view = screen.view();
+    app.draw(&mut view);
+    let center = screen.cell(col_grip.x + 1, col_grip.y);
+    let backing = screen.cell(col_grip.x, col_grip.y).style.bg;
+    assert_eq!(center.ch, '■');
+    assert_eq!(center.style.fg, ResizeGripState::Hovered.fg_on(backing));
+    assert!(center.style.mods.contains(canvat::Mods::BOLD));
+
+    // An active panel drag switches its grip to Dragging.
+    let mut down = test_mouse(
+        panel_grip.x + 1,
+        panel_grip.y,
+        MouseKind::Down(MouseButton::Left),
+    );
+    down.clicks = 1;
+    app.handle_mouse(&mut ctx, down);
+    let mut screen = Buffer::new(120, 30);
+    let mut view = screen.view();
+    app.draw(&mut view);
+    let center = screen.cell(panel_grip.x + 1, panel_grip.y);
+    let backing = screen.cell(panel_grip.x, panel_grip.y).style.bg;
+    assert_eq!(center.ch, '■');
+    assert_eq!(center.style.fg, ResizeGripState::Dragging.fg_on(backing));
+    assert!(center.style.mods.contains(canvat::Mods::BOLD));
+    let _ = app.cancel_active_drag(&mut ctx);
+}
+
+#[test]
 fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
     let mut app = EngawaApp::new();
     app.set_status("Persistent status");
@@ -4920,8 +4978,9 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
             && hint.contains("Esc cancels"),
         "{hint}"
     );
-    assert_eq!(col_grip.w, 2);
+    assert_eq!(col_grip.w, 3);
     assert!(layout.column_grip_at(col_grip.x + 1, col_grip.y).is_some());
+    assert!(layout.column_grip_at(col_grip.x + 2, col_grip.y).is_some());
     let mut view = screen.view();
     app.draw(&mut view);
     let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
@@ -4945,8 +5004,9 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
             && hint.contains("Esc cancels"),
         "{hint}"
     );
-    assert_eq!(panel_grip.w, 2);
+    assert_eq!(panel_grip.w, 3);
     assert!(layout.grip_at(panel_grip.x + 1, panel_grip.y).is_some());
+    assert!(layout.grip_at(panel_grip.x + 2, panel_grip.y).is_some());
     let mut screen = Buffer::new(120, 30);
     let mut view = screen.view();
     app.draw(&mut view);

@@ -311,6 +311,7 @@ impl EngawaApp {
                             let direction = if column.index == last { -1 } else { 1 };
                             self.drag = Some(DragState::ColumnResize {
                                 index,
+                                source_column: column.id,
                                 direction,
                                 start_x: m.x,
                                 start_weights: self.workspace.column_weights(),
@@ -418,6 +419,7 @@ impl EngawaApp {
             MouseKind::Up(MouseButton::Left)
             | MouseKind::Up(MouseButton::Right)
             | MouseKind::Up(MouseButton::Middle) => {
+                self.hovered_grip = None;
                 ctx.reset_cursor();
             }
             MouseKind::ScrollLeft | MouseKind::ScrollRight => {}
@@ -686,6 +688,7 @@ impl EngawaApp {
             }
         }
         self.hovered_panel = None;
+        self.hovered_grip = None;
         self.hover_hint = None;
     }
 
@@ -696,6 +699,7 @@ impl EngawaApp {
         m: MouseEvent,
     ) {
         self.hovered_panel = layout.panel_at(m.x, m.y).map(|geom| geom.id);
+        self.hovered_grip = None;
         self.hover_hint = None;
         let path_hit = self.directory_path_segment_at(layout, m.x, m.y);
         self.update_directory_path_hover(layout, path_hit);
@@ -703,6 +707,7 @@ impl EngawaApp {
         self.update_directory_entry_hover(layout, entry_hit);
         self.update_list_hover(layout, m);
         if let Some(geom) = layout.grip_at(m.x, m.y) {
+            self.hovered_grip = Some(GripHover::Panel(geom.id));
             let state = self.workspace.panel_state(geom.id);
             let state_hint = match state {
                 Some(PanelState::Collapsed) => " · collapsed (middle-click to expand)",
@@ -715,7 +720,8 @@ impl EngawaApp {
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
-        if layout.column_grip_at(m.x, m.y).is_some() {
+        if let Some(column) = layout.column_grip_at(m.x, m.y) {
+            self.hovered_grip = Some(GripHover::Column(column.id));
             self.hover_hint = Some(
                 "Column ■ — left-drag: resize · right-drag: reorder · both: equalize · Esc cancels"
                     .into(),

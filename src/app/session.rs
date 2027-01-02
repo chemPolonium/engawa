@@ -22,6 +22,7 @@ impl EngawaApp {
             drag: None,
             drag_feedback: None,
             hovered_panel: None,
+            hovered_grip: None,
             hover_hint: None,
             mouse_buttons: 0,
             ticks: 0,

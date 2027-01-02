@@ -649,6 +649,7 @@ impl EngawaApp {
         match &mut drag {
             DragState::ColumnResize {
                 index,
+                source_column: _,
                 direction,
                 start_x,
                 start_weights,

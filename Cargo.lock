@@ -112,7 +112,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "canvat"
 version = "0.14.0"
-source = "git+https://github.com/chemPolonium/canvat.git?rev=86e9e43134e24accc4410d271dbd40f8552f0da5#86e9e43134e24accc4410d271dbd40f8552f0da5"
+source = "git+https://github.com/chemPolonium/canvat.git?rev=8635dd169086f00a3e53235e553a4d05c93b1a78#8635dd169086f00a3e53235e553a4d05c93b1a78"
 dependencies = [
  "windows",
  "windows-sys 0.61.2",

@@ -1,6 +1,42 @@
 use super::*;
 
 impl EngawaApp {
+    fn column_grip_state(&self, column: ColumnId) -> ResizeGripState {
+        if matches!(
+            &self.drag,
+            Some(DragState::ColumnResize { source_column, .. }) if *source_column == column
+        ) || matches!(
+            &self.drag,
+            Some(DragState::ColumnMove { column: moved, .. }) if *moved == column
+        ) || matches!(self.drag, Some(DragState::ColumnBalance))
+        {
+            ResizeGripState::Dragging
+        } else if self.hovered_grip == Some(GripHover::Column(column)) {
+            ResizeGripState::Hovered
+        } else {
+            ResizeGripState::Normal
+        }
+    }
+
+    fn panel_grip_state(&self, panel: PanelId, column: ColumnId) -> ResizeGripState {
+        if matches!(
+            &self.drag,
+            Some(DragState::PanelDrag { panel: dragged, .. }) if *dragged == panel
+        ) || matches!(
+            &self.drag,
+            Some(DragState::PanelSwap { panel: dragged, .. }) if *dragged == panel
+        ) || matches!(
+            &self.drag,
+            Some(DragState::PanelBalance { column: balanced }) if *balanced == column
+        ) {
+            ResizeGripState::Dragging
+        } else if self.hovered_grip == Some(GripHover::Panel(panel)) {
+            ResizeGripState::Hovered
+        } else {
+            ResizeGripState::Normal
+        }
+    }
+
     fn draw_modal(&mut self, view: &mut View<'_>, width: u16, height: u16) {
         let theme = self.palette();
         let p = theme.palette;
@@ -429,12 +465,8 @@ impl App for EngawaApp {
                 );
             }
             if !col_geom.grip.is_empty() {
-                view.print(
-                    col_geom.grip.x,
-                    col_geom.grip.y,
-                    "■",
-                    Style::new().fg(p.accent).bg(p.status_bar).bold(),
-                );
+                let _ =
+                    render_resize_grip(view, col_geom.grip, self.column_grip_state(col_geom.id));
             }
             if col_geom.panels.is_empty() && col_geom.body.h > 0 {
                 view.fill_style(col_geom.body, Style::new().fg(p.muted).bg(p.background));
@@ -458,6 +490,7 @@ impl App for EngawaApp {
                 let hovered = !focused && self.hovered_panel == Some(panel_geom.id);
                 let cmd_focused = mode == CommandMode::Edit
                     && self.workspace.focus_command == Some(CommandTarget::Panel(panel_geom.id));
+                let panel_grip_state = self.panel_grip_state(panel_geom.id, col_geom.id);
                 let panel = &mut self.workspace.columns[col_index].panels[pi];
                 let title = panel.title();
                 let header_bg = if focused || hovered {
@@ -487,14 +520,9 @@ impl App for EngawaApp {
                     cmd_focused,
                     self.ticks,
                 );
-                // Drag square at the top-right corner.
+                // Default Canvat 3×1 resize grip at the top-right corner.
                 if !panel_geom.grip.is_empty() {
-                    view.print(
-                        panel_geom.grip.x,
-                        panel_geom.grip.y,
-                        "■",
-                        Style::new().fg(p.accent).bg(header_bg).bold(),
-                    );
+                    let _ = render_resize_grip(view, panel_geom.grip, panel_grip_state);
                 }
                 // Panel content.
                 match &mut panel.content {

@@ -1868,8 +1868,8 @@ mod tests {
         assert_eq!(layout.columns.len(), 2);
         assert_eq!(layout.columns[0].rect.w + layout.columns[1].rect.w, 120);
         let grip = layout.columns[0].panels[0].grip;
-        assert_eq!(grip.x, layout.columns[0].panels[0].rect.right() - 2);
-        assert_eq!(grip.w, 2);
+        assert_eq!(grip.x, layout.columns[0].panels[0].rect.right() - 3);
+        assert_eq!(grip.w, 3);
         assert!(layout.dividers[0].boundary_x > 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
