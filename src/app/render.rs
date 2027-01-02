@@ -432,7 +432,7 @@ impl App for EngawaApp {
                 view.print(
                     col_geom.grip.x,
                     col_geom.grip.y,
-                    "█",
+                    "■",
                     Style::new().fg(p.accent).bg(p.status_bar).bold(),
                 );
             }
@@ -492,7 +492,7 @@ impl App for EngawaApp {
                     view.print(
                         panel_geom.grip.x,
                         panel_geom.grip.y,
-                        "█",
+                        "■",
                         Style::new().fg(p.accent).bg(header_bg).bold(),
                     );
                 }

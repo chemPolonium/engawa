@@ -710,14 +710,14 @@ impl EngawaApp {
                 _ => "",
             };
             self.hover_hint = Some(format!(
-                "Panel █ — left-drag: move/resize · right-drag: swap · both: equalize · double-click: maximize/restore · middle-click: collapse · Esc cancels{state_hint}"
+                "Panel ■ — left-drag: move/resize · right-drag: swap · both: equalize · double-click: maximize/restore · middle-click: collapse · Esc cancels{state_hint}"
             ));
             ctx.set_cursor(PointerShape::ResizeVertical);
             return;
         }
         if layout.column_grip_at(m.x, m.y).is_some() {
             self.hover_hint = Some(
-                "Column █ — left-drag: resize · right-drag: reorder · both: equalize · Esc cancels"
+                "Column ■ — left-drag: resize · right-drag: reorder · both: equalize · Esc cancels"
                     .into(),
             );
             ctx.set_cursor(PointerShape::ResizeHorizontal);

@@ -4912,7 +4912,7 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
         test_mouse(col_grip.x, col_grip.y, MouseKind::Move),
     );
     let hint = app.hover_hint.clone().expect("column grip hint");
-    assert!(hint.contains("Column █"), "{hint}");
+    assert!(hint.contains("Column ■"), "{hint}");
     assert!(
         hint.contains("left-drag: resize")
             && hint.contains("right-drag: reorder")
@@ -4920,12 +4920,14 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
             && hint.contains("Esc cancels"),
         "{hint}"
     );
+    assert_eq!(col_grip.w, 2);
+    assert!(layout.column_grip_at(col_grip.x + 1, col_grip.y).is_some());
     let mut view = screen.view();
     app.draw(&mut view);
     let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
         .map(|x| screen.cell(x, 0).ch)
         .collect();
-    assert!(strip.contains("Column █"), "{strip:?}");
+    assert!(strip.contains("Column ■"), "{strip:?}");
     let footer: String = (0..120).map(|x| screen.cell(x, 29).ch).collect();
     assert!(footer.contains("Persistent status"), "{footer:?}");
 
@@ -4935,7 +4937,7 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
         test_mouse(panel_grip.x, panel_grip.y, MouseKind::Move),
     );
     let hint = app.hover_hint.clone().expect("panel grip hint");
-    assert!(hint.contains("Panel █"), "{hint}");
+    assert!(hint.contains("Panel ■"), "{hint}");
     assert!(
         hint.contains("left-drag: move/resize")
             && hint.contains("right-drag: swap")
@@ -4943,13 +4945,15 @@ fn grip_hover_hints_describe_drag_actions_without_overwriting_status() {
             && hint.contains("Esc cancels"),
         "{hint}"
     );
+    assert_eq!(panel_grip.w, 2);
+    assert!(layout.grip_at(panel_grip.x + 1, panel_grip.y).is_some());
     let mut screen = Buffer::new(120, 30);
     let mut view = screen.view();
     app.draw(&mut view);
     let strip: String = (layout.drag_rect.x..layout.drag_rect.right())
         .map(|x| screen.cell(x, 0).ch)
         .collect();
-    assert!(strip.contains("Panel █"), "{strip:?}");
+    assert!(strip.contains("Panel ■"), "{strip:?}");
     let footer: String = (0..120).map(|x| screen.cell(x, 29).ch).collect();
     assert!(footer.contains("Persistent status"), "{footer:?}");
 

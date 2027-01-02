@@ -313,12 +313,8 @@ fn panel_geometry_for(
     index_in_column: usize,
     rect: Rect,
 ) -> PanelGeometry {
-    let has_grip = rect.w > 0 && rect.h > 0;
-    let tag_w = if rect.w > 0 {
-        rect.w.saturating_sub(1)
-    } else {
-        0
-    };
+    let has_grip = rect.w >= 2 && rect.h > 0;
+    let tag_w = rect.w.saturating_sub(2);
     let (header_h, content_h) = if rect.w == 0 || rect.h == 0 {
         (0, 0)
     } else if panel.state == PanelState::Collapsed {
@@ -342,7 +338,7 @@ fn panel_geometry_for(
     };
     let header = Rect::new(rect.x, rect.y, rect.w, header_h);
     let grip = if has_grip && header_h > 0 {
-        Rect::new(header.right().saturating_sub(1), header.y, 1, 1)
+        Rect::new(header.right().saturating_sub(2), header.y, 2, 1)
     } else {
         Rect::default()
     };
@@ -488,9 +484,10 @@ pub fn compute_layout(
 
     for (index, (column, rect)) in columns.iter().zip(column_rects.iter().copied()).enumerate() {
         let has_cmd = rect.h > 0 && rect.w > 0;
-        // Reserve the rightmost cell of the first row for the grip; the column
-        // command menu wraps across as many rows as its text needs.
-        let cmd_w = if has_cmd { rect.w.saturating_sub(1) } else { 0 };
+        // Reserve the rightmost two cells of the first row for the fullwidth
+        // U+25A0 grip; the column command menu wraps across as many rows as its
+        // text needs.
+        let cmd_w = if has_cmd { rect.w.saturating_sub(2) } else { 0 };
         let needed_cmd_h = wrapped_line_count(column.command_width, cmd_w).max(1);
         let max_cmd_h = if rect.h > 0 {
             rect.h.saturating_sub(1).max(1)
@@ -503,8 +500,8 @@ pub fn compute_layout(
             0
         };
         let command_bar = Rect::new(rect.x, rect.y, cmd_w, cmd_h);
-        let grip = if has_cmd {
-            Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1)
+        let grip = if rect.w >= 2 && rect.h > 0 {
+            Rect::new(rect.right().saturating_sub(2), rect.y, 2, 1)
         } else {
             Rect::default()
         };
@@ -639,10 +636,12 @@ mod tests {
         // Column command bars, resize grips and panel header layout.
         assert_eq!(
             left.command_bar,
-            Rect::new(0, 1, left.rect.w.saturating_sub(1), 1)
+            Rect::new(0, 1, left.rect.w.saturating_sub(2), 1)
         );
-        assert_eq!(left.grip, Rect::new(left.rect.right() - 1, 1, 1, 1));
+        assert_eq!(left.grip, Rect::new(left.rect.right() - 2, 1, 2, 1));
+        assert!(layout.column_grip_at(left.rect.right() - 2, 1).is_some());
         assert!(layout.column_grip_at(left.rect.right() - 1, 1).is_some());
+        assert!(layout.column_grip_at(right.rect.right() - 2, 1).is_some());
         assert!(layout.column_grip_at(right.rect.right() - 1, 1).is_some());
         let panel = layout.columns[0].panels[0];
         assert_eq!(panel.rect.x, left.rect.x);
@@ -650,10 +649,10 @@ mod tests {
         assert_eq!(panel.header.y, panel.rect.y);
         assert_eq!(
             panel.grip,
-            Rect::new(panel.rect.right() - 1, panel.rect.y, 1, 1)
+            Rect::new(panel.rect.right() - 2, panel.rect.y, 2, 1)
         );
         assert_eq!(panel.command_bar.x, panel.rect.x);
-        assert_eq!(panel.command_bar.w, panel.rect.w - 1);
+        assert_eq!(panel.command_bar.w, panel.rect.w - 2);
         assert!(panel.content.h >= 1);
         assert!(right.panels.is_empty());
     }
@@ -692,10 +691,10 @@ mod tests {
         let layout = compute_layout(30, 20, 0, 0, &columns);
         let column = &layout.columns[0];
         assert!(column.command_bar.h > 1);
-        assert_eq!(column.command_bar.w, column.rect.w - 1);
+        assert_eq!(column.command_bar.w, column.rect.w - 2);
         assert_eq!(column.rect.h, column.command_bar.h + column.body.h);
         assert_eq!(column.panels[0].rect.y, column.body.y);
-        assert_eq!(column.grip, Rect::new(column.rect.right() - 1, 1, 1, 1));
+        assert_eq!(column.grip, Rect::new(column.rect.right() - 2, 1, 2, 1));
     }
 
     #[test]
@@ -718,11 +717,11 @@ mod tests {
         assert!(panel.header.h > 1);
         assert_eq!(panel.rect.h, panel.header.h + panel.content.h);
         assert_eq!(panel.command_bar.x, panel.rect.x);
-        assert_eq!(panel.command_bar.w, panel.rect.w - 1);
+        assert_eq!(panel.command_bar.w, panel.rect.w - 2);
         assert_eq!(panel.command_bar.h, panel.header.h);
         assert_eq!(
             panel.grip,
-            Rect::new(panel.rect.right() - 1, panel.rect.y, 1, 1)
+            Rect::new(panel.rect.right() - 2, panel.rect.y, 2, 1)
         );
         assert!(panel.content.h >= 1);
     }
@@ -809,7 +808,7 @@ mod tests {
         let layout = compute_layout(24, 20, 0, 0, &columns);
         let column = &layout.columns[0];
         assert_eq!(column.rect.w, 24);
-        assert_eq!(column.command_bar.w, 23);
+        assert_eq!(column.command_bar.w, 22);
         assert!(
             column.command_bar.h > 1,
             "narrow column menu must wrap: {:?}",
@@ -836,7 +835,7 @@ mod tests {
         let panel = &column.panels[0];
         assert_eq!(panel.rect.x, column.rect.x);
         assert_eq!(panel.rect.y, column.body.y);
-        assert_eq!(panel.command_bar.w, 23);
+        assert_eq!(panel.command_bar.w, 22);
         assert!(
             panel.header.h > 1,
             "narrow panel title+commands must wrap: {:?}",
@@ -856,8 +855,9 @@ mod tests {
             layout.grip_at(panel.grip.x, panel.grip.y).unwrap().id,
             PanelId(70)
         );
-        assert_eq!(panel.grip.x, panel.rect.right() - 1);
+        assert_eq!(panel.grip.x, panel.rect.right() - 2);
         assert_eq!(panel.grip.y, panel.rect.y);
+        assert_eq!(panel.grip.w, 2);
     }
 
     #[test]
@@ -911,14 +911,14 @@ mod tests {
                 for column in &layout.columns {
                     assert!(column.rect.right() <= width, "{width}x{height}");
                     assert!(column.rect.bottom() <= height, "{width}x{height}");
-                    if column.rect.w > 0 {
-                        assert_eq!(column.command_bar.w, column.rect.w.saturating_sub(1));
-                        assert_eq!(
-                            column.command_bar.right(),
-                            column.rect.right().saturating_sub(1)
-                        );
+                    assert_eq!(column.command_bar.w, column.rect.w.saturating_sub(2));
+                    if column.rect.w >= 2 {
+                        assert_eq!(column.command_bar.right(), column.rect.right() - 2);
+                        assert_eq!(column.grip.w, 2);
+                        assert_eq!(column.grip.x, column.rect.right() - 2);
+                        assert_eq!(column.grip.right(), column.rect.right());
                     } else {
-                        assert_eq!(column.command_bar.w, 0);
+                        assert!(column.grip.is_empty());
                     }
                     assert!(column.body.y >= column.command_bar.bottom());
                     for panel in &column.panels {
@@ -930,7 +930,10 @@ mod tests {
                         assert!(panel.content.bottom() <= panel.rect.bottom());
                         if !panel.grip.is_empty() {
                             assert_eq!(panel.grip.y, panel.rect.y);
-                            assert_eq!(panel.grip.x, panel.rect.right() - 1);
+                            assert_eq!(panel.grip.x, panel.rect.right() - 2);
+                            assert_eq!(panel.grip.w, 2);
+                        } else {
+                            assert!(panel.rect.w < 2 || panel.rect.h == 0);
                         }
                     }
                 }
@@ -955,7 +958,7 @@ mod tests {
         assert_eq!(collapsed.command_bar.h, 1);
         assert_eq!(
             collapsed.grip,
-            Rect::new(collapsed.rect.right() - 1, collapsed.rect.y, 1, 1)
+            Rect::new(collapsed.rect.right() - 2, collapsed.rect.y, 2, 1)
         );
         assert!(column.panels[0].rect.h > 3);
         assert!(column.panels[2].rect.h > 3);
